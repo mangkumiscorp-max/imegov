@@ -1,0 +1,186 @@
+{
+  "entities": {
+    "Employee": {
+      "title": "Employee",
+      "description": "Data kepegawaian, jabatan, jam duty, poin kode etik, hasil DISC, dan skor kompetensi pegawai Pemerintah San Andreas.",
+      "type": "object",
+      "properties": {
+        "nip": { "type": "string", "minLength": 3, "maxLength": 32, "pattern": "^[A-Z0-9\\-]+$" },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "rankId": {
+          "type": "string",
+          "enum": [
+            "inspector_general", "deputy_inspector_general", "president", "vice_president",
+            "executive_secretary", "deputy_executive_secretary", "director_hr", "deputy_hr",
+            "head_of_ministry", "deputy_of_ministry", "secretary_department",
+            "chief_executive", "senior_staff", "staff_office", "intern"
+          ]
+        },
+        "departmentId": {
+          "type": ["string", "null"]
+        },
+        "joinDate": { "type": "string", "minLength": 8, "maxLength": 20 },
+        "activeDaysInRank": { "type": "number" },
+        "weeklyDutyHours": { "type": "number" },
+        "ethicsDeductionPoints": { "type": "number" },
+        "activeSP": { "type": "string", "enum": ["None", "SP1", "SP2", "SP3"] },
+        "fitAndProperStatus": { "type": "string", "enum": ["Belum Tes", "Lulus", "Lulus Bersyarat", "Tidak Lulus"] },
+        "prokerPresented": { "type": "boolean" },
+        "homRecommendation": { "type": "string", "enum": ["Belum Ada", "Direkomendasikan", "Revisi Proker"] },
+        "discResult": { "type": "object" },
+        "competencyScores": { "type": "object" },
+        "recommendedDepartmentId": { "type": "string", "maxLength": 40 },
+        "infractionHistory": { "type": "array" },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "nip", "fullName", "rankId", "departmentId", "joinDate",
+        "activeDaysInRank", "weeklyDutyHours", "ethicsDeductionPoints",
+        "activeSP", "fitAndProperStatus", "prokerPresented", "homRecommendation",
+        "competencyScores", "infractionHistory", "notes", "ownerUid", "createdAt", "updatedAt"
+      ]
+    },
+    "AssessmentSession": {
+      "title": "AssessmentSession",
+      "description": "Riwayat hasil asesmen DISC dan uji kompetensi karyawan baru berbasis Buku Pedoman.",
+      "type": "object",
+      "properties": {
+        "employeeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "employeeName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "nip": { "type": "string", "minLength": 3, "maxLength": 32 },
+        "discResult": { "type": "object" },
+        "competencyScores": { "type": "object" },
+        "recommendedDepartmentId": { "type": ["string", "null"], "maxLength": 40 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "employeeId", "employeeName", "nip", "discResult",
+        "competencyScores", "recommendedDepartmentId", "ownerUid", "createdAt"
+      ]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Daftar administrator HR terverifikasi.",
+      "type": "object",
+      "properties": {
+        "role": { "type": "string", "enum": ["admin"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["role", "createdAt"]
+    },
+    "AttendanceLog": {
+      "title": "AttendanceLog",
+      "description": "Log presensi absen masuk dan pulang pegawai via Tap ID Government.",
+      "type": "object",
+      "properties": {
+        "employeeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "nip": { "type": "string", "minLength": 3, "maxLength": 32 },
+        "employeeName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "departmentId": { "type": ["string", "null"] },
+        "rankId": { "type": "string" },
+        "date": { "type": "string", "minLength": 8, "maxLength": 20 },
+        "clockInIso": { "type": "string", "minLength": 10, "maxLength": 40 },
+        "clockOutIso": { "type": ["string", "null"] },
+        "durationHours": { "type": "number" },
+        "status": { "type": "string", "enum": ["on_duty", "completed"] },
+        "tapMethod": { "type": "string", "enum": ["copy_paste", "camera", "upload", "manual_hr"] },
+        "rawTapSummary": { "type": "string", "maxLength": 240 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "employeeId", "nip", "employeeName", "departmentId", "rankId",
+        "date", "clockInIso", "clockOutIso", "durationHours", "status",
+        "tapMethod", "rawTapSummary", "ownerUid", "createdAt", "updatedAt"
+      ]
+    },
+    "PublicRoster": {
+      "title": "PublicRoster",
+      "description": "Daftar ringkas pegawai terdaftar (non-sensitif) untuk verifikasi terminal absensi Tap ID saat HR tidak login.",
+      "type": "object",
+      "properties": {
+        "nip": { "type": "string", "minLength": 3, "maxLength": 32, "pattern": "^[A-Z0-9\\-]+$" },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "rankId": { "type": "string" },
+        "departmentId": { "type": ["string", "null"] },
+        "weeklyDutyHours": { "type": "number" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["nip", "fullName", "rankId", "departmentId", "weeklyDutyHours", "ownerUid", "updatedAt"]
+    },
+    "WorkspaceConfig": {
+      "title": "WorkspaceConfig",
+      "description": "Referensi ID dan URL Google Spreadsheet di Google Drive admin.",
+      "type": "object",
+      "properties": {
+        "spreadsheetId": { "type": "string", "minLength": 10, "maxLength": 128 },
+        "spreadsheetTitle": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "spreadsheetUrl": { "type": "string", "minLength": 10, "maxLength": 500 },
+        "autoPullEnabled": { "type": "boolean" },
+        "lastSyncedAt": { "type": "string", "maxLength": 64 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "spreadsheetId", "spreadsheetTitle", "spreadsheetUrl",
+        "autoPullEnabled", "lastSyncedAt", "ownerUid", "createdAt", "updatedAt"
+      ]
+    },
+    "HrAccount": {
+      "title": "HrAccount",
+      "description": "Akun dan hash password HR/Admin yang dikelola khusus oleh Admin dan disinkronkan ke Google Drive.",
+      "type": "object",
+      "properties": {
+        "username": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "role": { "type": "string", "enum": ["admin", "hr"] },
+        "passwordHash": { "type": "string", "minLength": 40, "maxLength": 256 },
+        "active": { "type": "boolean" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "username", "displayName", "role", "passwordHash",
+        "active", "ownerUid", "createdAt", "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/employees/{employeeId}": {
+      "schema": { "$ref": "#/entities/Employee" },
+      "description": "Profil pegawai, jam duty, riwayat etik, hasil DISC, dan metrik promosi."
+    },
+    "/assessments/{assessmentId}": {
+      "schema": { "$ref": "#/entities/AssessmentSession" },
+      "description": "Log hasil tes kepribadian DISC dan uji kompetensi Buku Pedoman."
+    },
+    "/attendanceLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AttendanceLog" },
+      "description": "Log absen masuk dan pulang pegawai melalui Tap ID Government."
+    },
+    "/publicRoster/{employeeId}": {
+      "schema": { "$ref": "#/entities/PublicRoster" },
+      "description": "Daftar ringkas non-sensitif pegawai terdaftar untuk terminal absensi saat HR tidak login."
+    },
+    "/workspaceConfigs/{configId}": {
+      "schema": { "$ref": "#/entities/WorkspaceConfig" },
+      "description": "Konfigurasi tautan file Google Spreadsheet di Google Drive admin (khusus Admin)."
+    },
+    "/hrAccounts/{accountId}": {
+      "schema": { "$ref": "#/entities/HrAccount" },
+      "description": "Kredensial akun HR ter-hash (khusus Admin) yang disinkronkan ke tab Akun_HR Google Drive."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Dokumen kontrol akses administrator sistem HR."
+    }
+  }
+}

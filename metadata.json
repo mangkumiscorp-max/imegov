@@ -1,0 +1,6 @@
+{
+  "name": "Portal SDM & Pemetaan Karir — Pemerintah San Andreas",
+  "description": "Sistem penilaian kompetensi karyawan, asesmen kepribadian dan gaya komunikasi DISC, serta pemetaan jenjang karir terintegrasi berdasarkan Buku Pedoman Pemerintah San Andreas.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
