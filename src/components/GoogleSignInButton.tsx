@@ -16,7 +16,7 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({
       type="button"
       disabled={disabled}
       onClick={onClick}
-      className="w-full inline-flex items-center justify-center gap-3 px-4 py-2.5 bg-white border border-slate-300 text-slate-800 text-sm font-semibold hover:bg-slate-50 hover:border-slate-400 active:bg-slate-100 transition-colors cursor-pointer disabled:opacity-50 shadow-xs"
+      className="w-full inline-flex items-center justify-center gap-3 px-4 py-3 bg-transparent border border-[#111113] text-[#111113] font-display uppercase tracking-wider text-sm font-bold hover:bg-[#111113] hover:text-[#F8F7F4] active:translate-x-[1px] active:translate-y-[1px] transition-colors cursor-pointer disabled:opacity-50"
     >
       <span className="w-5 h-5 shrink-0 inline-flex items-center justify-center">
         <svg

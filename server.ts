@@ -2,6 +2,7 @@ import 'dotenv/config';
 import crypto from 'crypto';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
@@ -10,9 +11,46 @@ import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+interface FirebaseConfigFile {
+  projectId?: string;
+  appId?: string;
+  apiKey?: string;
+  firestoreDatabaseId?: string;
+}
+
+let firebaseConfigJson: FirebaseConfigFile = {};
+try {
+  const cfgText = fs.readFileSync(
+    path.resolve(__dirname, 'firebase-applet-config.json'),
+    'utf8'
+  );
+  firebaseConfigJson = JSON.parse(cfgText) as FirebaseConfigFile;
+} catch {
+  firebaseConfigJson = {};
+}
+
+const FB_PROJECT_ID = firebaseConfigJson.projectId || 'summer-grail-fw2pc';
+const FB_API_KEY = firebaseConfigJson.apiKey || '';
+const FB_DATABASE_ID =
+  firebaseConfigJson.firestoreDatabaseId ||
+  'ai-studio-f0adb2c7-02dd-413a-9002-40cec4b27e81';
+const DETERMINISTIC_SEED = `${FB_PROJECT_ID}|${firebaseConfigJson.appId || ''}|${FB_API_KEY}`;
+
 const PORT = Number(process.env.PORT || 3000);
 const SESSION_SECRET =
-  process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+  process.env.SESSION_SECRET ||
+  crypto
+    .createHmac('sha256', 'sa-hr-portal-session-secret-v1')
+    .update(DETERMINISTIC_SEED)
+    .digest('hex');
+
+const PORTAL_SYNC_KEY =
+  process.env.PORTAL_SYNC_KEY ||
+  crypto
+    .createHmac('sha256', 'sa-hr-portal-sync-key-v1')
+    .update(DETERMINISTIC_SEED)
+    .digest('hex')
+    .slice(0, 48);
 
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
@@ -103,10 +141,108 @@ function verifyEnvPasscode(rawPassword: string, envPasscode: string): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
+function decodeFirestoreValue(val: Record<string, unknown> | undefined): unknown {
+  if (!val) return null;
+  if ('stringValue' in val) return String(val.stringValue ?? '');
+  if ('integerValue' in val) return Number(val.integerValue);
+  if ('doubleValue' in val) return Number(val.doubleValue);
+  if ('booleanValue' in val) return Boolean(val.booleanValue);
+  if ('nullValue' in val) return null;
+  if ('timestampValue' in val) return String(val.timestampValue ?? '');
+  if ('mapValue' in val && val.mapValue && typeof val.mapValue === 'object') {
+    const fields = (val.mapValue as { fields?: Record<string, Record<string, unknown>> }).fields ?? {};
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(fields)) {
+      out[k] = decodeFirestoreValue(v);
+    }
+    return out;
+  }
+  if ('arrayValue' in val && val.arrayValue && typeof val.arrayValue === 'object') {
+    const values = (val.arrayValue as { values?: Array<Record<string, unknown>> }).values ?? [];
+    return values.map((v) => decodeFirestoreValue(v));
+  }
+  return null;
+}
+
+function decodeFirestoreDocument(docObj: {
+  name?: string;
+  fields?: Record<string, Record<string, unknown>>;
+}): Record<string, unknown> {
+  const nameParts = typeof docObj.name === 'string' ? docObj.name.split('/') : [];
+  const docId = nameParts[nameParts.length - 1] || '';
+  const decoded: Record<string, unknown> = { id: docId };
+  const fields = docObj.fields ?? {};
+  for (const [k, v] of Object.entries(fields)) {
+    decoded[k] = decodeFirestoreValue(v);
+  }
+  return decoded;
+}
+
+async function fetchFirestoreDocRest(docPath: string): Promise<Record<string, unknown> | null> {
+  if (!FB_API_KEY) return null;
+  try {
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      FB_PROJECT_ID
+    )}/databases/${encodeURIComponent(FB_DATABASE_ID)}/documents/${docPath}?key=${encodeURIComponent(
+      FB_API_KEY
+    )}`;
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    const json = (await res.json()) as {
+      name?: string;
+      fields?: Record<string, Record<string, unknown>>;
+    };
+    if (!json?.fields) return null;
+    return decodeFirestoreDocument(json);
+  } catch {
+    return null;
+  }
+}
+
+async function queryPublicFirestoreRest(
+  collectionId: 'publicRoster' | 'publicAttendance'
+): Promise<Record<string, unknown>[]> {
+  if (!FB_API_KEY) return [];
+  try {
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      FB_PROJECT_ID
+    )}/databases/${encodeURIComponent(FB_DATABASE_ID)}/documents:runQuery?key=${encodeURIComponent(
+      FB_API_KEY
+    )}`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath: 'visibility' },
+              op: 'EQUAL',
+              value: { stringValue: 'public' },
+            },
+          },
+          limit: 200,
+        },
+      }),
+    });
+    if (!res.ok) return [];
+    const rows = (await res.json()) as Array<{
+      document?: { name?: string; fields?: Record<string, Record<string, unknown>> };
+    }>;
+    if (!Array.isArray(rows)) return [];
+    return rows
+      .filter((r) => Boolean(r?.document?.fields))
+      .map((r) => decodeFirestoreDocument(r.document!));
+  } catch {
+    return [];
+  }
+}
+
 function signSessionToken(claims: Omit<SessionClaims, 'exp'>): string {
   const fullClaims: SessionClaims = {
     ...claims,
-    exp: Date.now() + 12 * 60 * 60 * 1000,
+    exp: Date.now() + 30 * 24 * 60 * 60 * 1000,
   };
   const payload = Buffer.from(JSON.stringify(fullClaims), 'utf8').toString('base64url');
   const sig = crypto
@@ -183,32 +319,92 @@ function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '12mb' }));
+  app.use(express.json({ limit: '25mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
   });
 
   // Public non-sensitive auth setup check
-  app.get('/api/auth/status', (_req, res) => {
+  app.get('/api/auth/status', async (_req, res) => {
     const hasEnvAdminPasscode = Boolean((process.env.ADMIN_PASSCODE || '').trim());
     const hasSyncedAdminRow = hrAccountsStore.some(
       (a) => a.active && a.role === 'admin' && a.passwordHash.startsWith('scrypt$')
     );
+    let adminClaimed = Boolean(claimedAdminHash) || hasSyncedAdminRow;
+    if (!adminClaimed) {
+      const firestoreAdmin = await fetchFirestoreDocRest('authLookup/admin');
+      if (
+        firestoreAdmin &&
+        firestoreAdmin.active === true &&
+        firestoreAdmin.role === 'admin' &&
+        typeof firestoreAdmin.passwordHash === 'string' &&
+        firestoreAdmin.passwordHash.startsWith('scrypt$')
+      ) {
+        claimedAdminHash = firestoreAdmin.passwordHash;
+        adminClaimed = true;
+      }
+    }
     res.json({
-      adminClaimed: Boolean(claimedAdminHash) || hasSyncedAdminRow,
+      adminClaimed,
       hasEnvAdminPasscode,
       hrAccountCount: hrAccountsStore.filter((a) => a.active && a.role === 'hr').length,
     });
   });
 
+  // Verify persisted session token & return live portalSyncKey
+  app.get('/api/auth/session', requireAuth, async (req: AuthedRequest, res) => {
+    const session = req.session!;
+    let workspaceOwnerUid = 'workspace_mirror';
+    const lookupKey = session.username.toLowerCase();
+    if (/^[a-z0-9._-]+$/.test(lookupKey)) {
+      const fsAcc = await fetchFirestoreDocRest(`authLookup/${encodeURIComponent(lookupKey)}`);
+      if (session.role === 'hr' && fsAcc && fsAcc.active === false) {
+        res.status(401).json({ error: 'Akun HR Anda telah dinonaktifkan oleh Administrator.' });
+        return;
+      }
+      if (fsAcc && typeof fsAcc.ownerUid === 'string' && fsAcc.ownerUid) {
+        workspaceOwnerUid = fsAcc.ownerUid;
+      }
+    }
+    res.json({
+      user: {
+        id: session.sub,
+        username: session.username,
+        displayName: session.displayName,
+        role: session.role,
+      },
+      portalSyncKey: PORTAL_SYNC_KEY,
+      workspaceOwnerUid,
+    });
+  });
+
   // First-run inline Admin password claim (only when ADMIN_PASSCODE unset and unclaimed)
-  app.post('/api/auth/claim-admin', (req, res) => {
+  app.post('/api/auth/claim-admin', async (req, res) => {
     const envPasscode = (process.env.ADMIN_PASSCODE || '').trim();
     const hasSyncedAdmin = hrAccountsStore.some(
       (a) => a.active && a.role === 'admin' && a.passwordHash.startsWith('scrypt$')
     );
-    if (envPasscode || claimedAdminHash || hasSyncedAdmin) {
+    const firestoreAdmin =
+      !envPasscode && !claimedAdminHash && !hasSyncedAdmin
+        ? await fetchFirestoreDocRest('authLookup/admin')
+        : null;
+    if (
+      envPasscode ||
+      claimedAdminHash ||
+      hasSyncedAdmin ||
+      (firestoreAdmin &&
+        firestoreAdmin.active === true &&
+        typeof firestoreAdmin.passwordHash === 'string' &&
+        firestoreAdmin.passwordHash.startsWith('scrypt$'))
+    ) {
+      if (
+        firestoreAdmin &&
+        typeof firestoreAdmin.passwordHash === 'string' &&
+        firestoreAdmin.passwordHash.startsWith('scrypt$')
+      ) {
+        claimedAdminHash = firestoreAdmin.passwordHash;
+      }
       res.status(409).json({
         error: 'Password Admin sudah dikonfigurasi. Silakan masuk menggunakan password Admin.',
       });
@@ -247,11 +443,12 @@ async function startServer() {
       token,
       user,
       adminAccountHash: claimedAdminHash,
+      portalSyncKey: PORTAL_SYNC_KEY,
     });
   });
 
-  // Password login for Admin or HR
-  app.post('/api/auth/login', (req, res) => {
+  // Password login for Admin or HR (checks RAM store + Firestore authLookup across computers)
+  app.post('/api/auth/login', async (req, res) => {
     const body = req.body as {
       username?: string;
       password?: string;
@@ -293,6 +490,29 @@ async function startServer() {
         }
       }
 
+      if (!authenticated && !envPasscode) {
+        const lookupKey = (username || 'admin').toLowerCase();
+        if (/^[a-z0-9._-]+$/.test(lookupKey)) {
+          const fsAdmin = await fetchFirestoreDocRest(`authLookup/${encodeURIComponent(lookupKey)}`);
+          if (
+            fsAdmin &&
+            fsAdmin.active === true &&
+            fsAdmin.role === 'admin' &&
+            typeof fsAdmin.passwordHash === 'string' &&
+            verifyScryptHash(password, fsAdmin.passwordHash)
+          ) {
+            authenticated = true;
+            displayName =
+              typeof fsAdmin.displayName === 'string' && fsAdmin.displayName
+                ? fsAdmin.displayName
+                : 'Administrator Utama';
+            if (lookupKey === 'admin') {
+              claimedAdminHash = fsAdmin.passwordHash;
+            }
+          }
+        }
+      }
+
       if (!authenticated) {
         res.status(401).json({ error: 'Username atau password Admin tidak valid.' });
         return;
@@ -310,24 +530,57 @@ async function startServer() {
         displayName: user.displayName,
         role: 'admin',
       });
-      res.json({ token, user });
+      res.json({ token, user, portalSyncKey: PORTAL_SYNC_KEY });
       return;
     }
 
-    // HR Login
+    // HR Login: check Firestore authLookup first so updates/revocations propagate across computers, then RAM mirror
     if (!username) {
       res.status(400).json({ error: 'Username HR wajib diisi.' });
       return;
     }
 
-    const matchedHr = hrAccountsStore.find(
-      (a) =>
-        a.active &&
-        a.role === 'hr' &&
-        a.username.toLowerCase() === username.toLowerCase()
-    );
+    const lowerUser = username.toLowerCase();
+    let matchedHr: {
+      id: string;
+      username: string;
+      displayName: string;
+      role: 'admin' | 'hr';
+      passwordHash: string;
+      active: boolean;
+      ownerUid?: string;
+    } | null = null;
 
-    if (!matchedHr || !verifyScryptHash(password, matchedHr.passwordHash)) {
+    if (/^[a-z0-9._-]+$/.test(lowerUser)) {
+      const fsAcc = await fetchFirestoreDocRest(`authLookup/${encodeURIComponent(lowerUser)}`);
+      if (
+        fsAcc &&
+        fsAcc.role === 'hr' &&
+        typeof fsAcc.passwordHash === 'string' &&
+        fsAcc.passwordHash.startsWith('scrypt$')
+      ) {
+        matchedHr = {
+          id: `hr_${lowerUser}`,
+          username: typeof fsAcc.username === 'string' ? fsAcc.username : lowerUser,
+          displayName: typeof fsAcc.displayName === 'string' ? fsAcc.displayName : username,
+          role: 'hr',
+          passwordHash: fsAcc.passwordHash,
+          active: fsAcc.active === true,
+          ownerUid: typeof fsAcc.ownerUid === 'string' ? fsAcc.ownerUid : undefined,
+        };
+      }
+    }
+
+    if (!matchedHr) {
+      const localHr = hrAccountsStore.find(
+        (a) => a.role === 'hr' && a.username.toLowerCase() === lowerUser
+      );
+      if (localHr) {
+        matchedHr = localHr;
+      }
+    }
+
+    if (!matchedHr || !matchedHr.active || !verifyScryptHash(password, matchedHr.passwordHash)) {
       res.status(401).json({ error: 'Username atau password HR tidak valid atau akun nonaktif.' });
       return;
     }
@@ -344,7 +597,12 @@ async function startServer() {
       displayName: user.displayName,
       role: 'hr',
     });
-    res.json({ token, user });
+    res.json({
+      token,
+      user,
+      portalSyncKey: PORTAL_SYNC_KEY,
+      workspaceOwnerUid: matchedHr.ownerUid || 'workspace_mirror',
+    });
   });
 
   // Admin-only: hash password on server before saving to Firestore & Drive Akun_HR
@@ -478,10 +736,30 @@ async function startServer() {
   });
 
   // Public non-sensitive Tap ID terminal endpoints (works when HR/Admin is not logged in)
-  app.get('/api/public/terminal-data', (_req, res) => {
+  app.get('/api/public/terminal-data', async (_req, res) => {
+    let rosterList = workspaceMirror.employees.map(toPublicRosterItem);
+    if (rosterList.length === 0) {
+      const fsRoster = await queryPublicFirestoreRest('publicRoster');
+      if (fsRoster.length > 0) {
+        workspaceMirror.employees = fsRoster;
+        rosterList = fsRoster.map(toPublicRosterItem);
+      }
+    }
+
+    let logsList = workspaceMirror.attendanceLogs;
+    if (logsList.length === 0) {
+      const fsAtt = await queryPublicFirestoreRest('publicAttendance');
+      if (fsAtt.length > 0) {
+        logsList = fsAtt.sort((a, b) =>
+          String(b.clockInIso ?? '').localeCompare(String(a.clockInIso ?? ''))
+        );
+        workspaceMirror.attendanceLogs = logsList;
+      }
+    }
+
     res.json({
-      employees: workspaceMirror.employees.map(toPublicRosterItem),
-      attendanceLogs: workspaceMirror.attendanceLogs,
+      employees: rosterList,
+      attendanceLogs: logsList,
       updatedAt: workspaceMirror.updatedAt,
     });
   });
@@ -572,7 +850,7 @@ async function startServer() {
 
     const now = new Date();
     const nowIso = now.toISOString();
-    const logId = `att_${Date.now()}`;
+    const logId = `att_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const newLog: Record<string, unknown> = {
       id: logId,
       employeeId,
@@ -766,22 +1044,92 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  const extractNipFromRawText = (rawText: string): string => {
+    if (!rawText) return '';
+    const ignored = new Set([
+      'LAST',
+      'NAME',
+      'FIRST',
+      'DOB',
+      'SEX',
+      'MALE',
+      'FEMALE',
+      'POSITION',
+      'STAFF',
+      'INTERN',
+      'CITIZEN',
+      'SAN',
+      'ANDREAS',
+      'GOVERNMENT',
+      'NONE',
+      'TIDAK',
+      'TERBACA',
+    ]);
+    const labeledSameLineMatch = rawText.match(
+      /(?:CITIZEN[ \t]*ID|CITIZENID|NIP|NO\.?[ \t]*PEGAWAI|STATE[ \t]*ID|ID[ \t]*NUMBER|ID[ \t]*NO|CID)[ \t]*[:=\-]?[ \t]+([A-Z0-9][A-Z0-9 \t-]{2,28})/i
+    );
+    if (labeledSameLineMatch?.[1]) {
+      const candidate = labeledSameLineMatch[1].toUpperCase().replace(/[^A-Z0-9-]/g, '');
+      if (candidate.length >= 3 && !ignored.has(candidate)) {
+        return candidate;
+      }
+    }
+    const sagovMatch = rawText.match(/\b(SA-GOV-[A-Z0-9-]+)\b/i);
+    if (sagovMatch?.[1]) {
+      return sagovMatch[1].toUpperCase().replace(/[^A-Z0-9-]/g, '');
+    }
+    const tokens = rawText.toUpperCase().split(/[^A-Z0-9-]+/);
+    for (const token of tokens) {
+      if (
+        token.length >= 6 &&
+        token.length <= 16 &&
+        /[A-Z]/.test(token) &&
+        /\d/.test(token) &&
+        !/^\d{4}-\d{2}-\d{2}$/.test(token) &&
+        !ignored.has(token)
+      ) {
+        return token;
+      }
+    }
+    return '';
+  };
+
+  const toTitleCase = (str: string): string =>
+    str
+      .trim()
+      .toLowerCase()
+      .replace(/\b\w/g, (ch) => ch.toUpperCase());
+
   app.post('/api/ocr-gov-id', async (req, res) => {
     try {
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(503).json({
+          error: 'GEMINI_API_KEY belum dikonfigurasi.',
+          code: 'GEMINI_KEY_MISSING',
+        });
+        return;
+      }
       const body = req.body as { imageBase64?: string; mimeType?: string };
       if (!body || typeof body.imageBase64 !== 'string' || body.imageBase64.trim().length === 0) {
         res.status(400).json({ error: 'Data gambar kartu ID tidak ditemukan.' });
         return;
       }
 
-      const rawBase64 = body.imageBase64.includes(',')
+      const dataUrlMatch = body.imageBase64.match(
+        /^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/s
+      );
+      const rawBase64 = dataUrlMatch
+        ? dataUrlMatch[2]
+        : body.imageBase64.includes(',')
         ? body.imageBase64.split(',')[1]
         : body.imageBase64;
 
+      const candidateMime = (dataUrlMatch?.[1] || body.mimeType || 'image/jpeg').toLowerCase();
       const mimeType =
-        typeof body.mimeType === 'string' &&
-        /^image\/(png|jpeg|jpg|webp)$/i.test(body.mimeType)
-          ? body.mimeType
+        candidateMime === 'image/jpg'
+          ? 'image/jpeg'
+          : /^image\/(png|jpeg|webp|gif)$/.test(candidateMime)
+          ? candidateMime
           : 'image/jpeg';
 
       const response = await ai.models.generateContent({
@@ -796,20 +1144,20 @@ async function startServer() {
             },
             {
               text:
-                'Ekstrak informasi dari Kartu ID Pemerintah San Andreas (SAN ANDREAS GOVERNMENT). Pada kartu resmi biasanya terdapat label: LAST NAME, FIRST NAME, DOB, SEX, POSITION, dan CITIZEN ID (atau NIP seperti SA-GOV-101). Gunakan CITIZEN ID (contoh: ETVWV64O) atau NIP sebagai field "nip" dalam huruf kapital tanpa spasi. Gabungkan FIRST NAME dan LAST NAME menjadi "fullName" dengan format Title Case (contoh jika FIRST NAME: LUCIO KALYCA dan LAST NAME: FERNANDES, maka fullName adalah "Lucio Kalyca Fernandes"). Ekstrak POSITION ke "rankTitle" (contoh: STAFF, INTERN, SENIOR STAFF). Jika divisi tidak tertera pada kartu, biarkan departmentName kosong "".',
+                'Lakukan OCR presisi tinggi pada Kartu ID Pemerintah San Andreas (SAN ANDREAS GOVERNMENT) atau kartu identitas pegawai. Langkah 1: Transkripsikan SEMUA baris teks yang terlihat pada gambar ke dalam field "rawText" dari atas ke bawah, termasuk label di kolom kiri dan nilai sejajar di kolom kanan (LAST NAME, FIRST NAME, DOB, SEX, POSITION, CITIZEN ID / NIP). Langkah 2: Pada kartu resmi San Andreas Government, baris paling bawah berisi label "CITIZEN ID" di tengah-kiri dan kode alfanumerik (contoh: ETVWV64O) sejajar di paling kanan — pastikan kode tersebut diekstrak utuh tanpa spasi dan tanpa mengubah huruf/angka ke field "nip" (juga mendukung format NIP seperti SA-GOV-101). Langkah 3: Gabungkan FIRST NAME + LAST NAME ke "fullName" dalam format Title Case (contoh: FIRST NAME "LUCIO KALYCA" + LAST NAME "FERNANDES" -> "Lucio Kalyca Fernandes"). Langkah 4: Ekstrak POSITION ke "rankTitle" (contoh: STAFF, INTERN, SENIOR STAFF). Jika divisi tidak tertera, biarkan "departmentName" kosong "".',
             },
           ],
         },
         config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
             properties: {
-              nip: {
+              rawText: {
                 type: Type.STRING,
                 description:
-                  'CITIZEN ID atau NIP pegawai dalam huruf kapital tanpa spasi (contoh: ETVWV64O atau SA-GOV-101), kosong jika tidak terbaca.',
+                  'Transkripsi lengkap seluruh teks yang terlihat pada kartu ID baris demi baris termasuk baris CITIZEN ID / NIP.',
               },
               firstName: {
                 type: Type.STRING,
@@ -824,14 +1172,6 @@ async function startServer() {
                 description:
                   'Nama lengkap pegawai (gabungan First Name + Last Name dalam format Title Case).',
               },
-              rankTitle: {
-                type: Type.STRING,
-                description: 'POSITION atau jabatan/pangkat pada kartu ID (contoh: STAFF, INTERN).',
-              },
-              departmentName: {
-                type: Type.STRING,
-                description: 'Nama divisi atau kementerian jika tertera pada kartu ID, kosong jika tidak ada.',
-              },
               dob: {
                 type: Type.STRING,
                 description: 'Tanggal lahir (DOB) pada kartu ID jika tertera.',
@@ -840,9 +1180,18 @@ async function startServer() {
                 type: Type.STRING,
                 description: 'Jenis kelamin (SEX) pada kartu ID jika tertera.',
               },
-              rawText: {
+              rankTitle: {
                 type: Type.STRING,
-                description: 'Ringkasan teks utama yang terbaca pada kartu.',
+                description: 'POSITION atau jabatan/pangkat pada kartu ID (contoh: STAFF, INTERN).',
+              },
+              departmentName: {
+                type: Type.STRING,
+                description: 'Nama divisi atau kementerian jika tertera pada kartu ID, kosong jika tidak ada.',
+              },
+              nip: {
+                type: Type.STRING,
+                description:
+                  'Kode CITIZEN ID (baris bawah di kanan) atau NIP pada kartu ID dalam huruf kapital tanpa spasi (contoh: ETVWV64O atau SA-GOV-101).',
               },
               confidence: {
                 type: Type.STRING,
@@ -850,15 +1199,15 @@ async function startServer() {
               },
             },
             required: [
-              'nip',
+              'rawText',
               'firstName',
               'lastName',
               'fullName',
-              'rankTitle',
-              'departmentName',
               'dob',
               'sex',
-              'rawText',
+              'rankTitle',
+              'departmentName',
+              'nip',
               'confidence',
             ],
           },
@@ -866,8 +1215,31 @@ async function startServer() {
       });
 
       const jsonStr = (response.text ?? '{}').trim();
-      const parsed = JSON.parse(jsonStr);
-      res.json(parsed);
+      const parsed = JSON.parse(jsonStr) as Record<string, string>;
+
+      let cleanNip = (parsed.nip || '')
+        .trim()
+        .toUpperCase()
+        .replace(/^(CITIZEN\s*ID|CITIZENID|NIP|CID|ID)\s*[:=\-]?\s*/i, '')
+        .replace(/[^A-Z0-9-]/g, '');
+
+      if (cleanNip.length < 3) {
+        const fromRaw = extractNipFromRawText(parsed.rawText || '');
+        if (fromRaw.length >= 3) {
+          cleanNip = fromRaw;
+        }
+      }
+
+      let cleanFullName = (parsed.fullName || '').trim();
+      if (!cleanFullName && (parsed.firstName || parsed.lastName)) {
+        cleanFullName = toTitleCase(`${parsed.firstName || ''} ${parsed.lastName || ''}`);
+      }
+
+      res.json({
+        ...parsed,
+        nip: cleanNip,
+        fullName: cleanFullName,
+      });
     } catch (err) {
       console.error('OCR Government ID error:', err);
       res.status(500).json({

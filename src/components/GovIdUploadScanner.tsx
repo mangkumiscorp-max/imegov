@@ -1,6 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Camera, CheckCircle2, CreditCard, Sparkles, Upload, VideoOff, X } from 'lucide-react';
 import { RankId } from '../types/hr';
+import { extractGovIdData, mapPositionToRankId } from '../utils/govIdOcr';
+
+export { mapPositionToRankId };
 
 export interface GovIdOcrPayload {
   nip: string;
@@ -14,26 +17,6 @@ export interface GovIdOcrPayload {
   rawText: string;
   confidence: string;
   mappedRankId: RankId;
-}
-
-export function mapPositionToRankId(positionText: string): RankId {
-  const norm = positionText.trim().toLowerCase();
-  if (!norm) return 'intern';
-  if (norm.includes('inspector general') && norm.includes('deputy')) return 'deputy_inspector_general';
-  if (norm.includes('inspector general')) return 'inspector_general';
-  if (norm.includes('vice president')) return 'vice_president';
-  if (norm.includes('president')) return 'president';
-  if (norm.includes('executive secretary') && norm.includes('deputy')) return 'deputy_executive_secretary';
-  if (norm.includes('executive secretary')) return 'executive_secretary';
-  if (norm.includes('director') && norm.includes('hr')) return 'director_hr';
-  if (norm.includes('deputy') && norm.includes('hr')) return 'deputy_hr';
-  if (norm.includes('head of ministry') || norm === 'hom') return 'head_of_ministry';
-  if (norm.includes('deputy of ministry')) return 'deputy_of_ministry';
-  if (norm.includes('secretary')) return 'secretary_department';
-  if (norm.includes('chief')) return 'chief_executive';
-  if (norm.includes('senior')) return 'senior_staff';
-  if (norm.includes('staff')) return 'staff_office';
-  return 'intern';
 }
 
 interface GovIdUploadScannerProps {
@@ -77,26 +60,10 @@ export const GovIdUploadScanner: React.FC<GovIdUploadScannerProps> = ({
     setError(null);
     setResult(null);
     try {
-      const res = await fetch('/api/ocr-gov-id', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ imageBase64: dataUrl, mimeType }),
-      });
-      const json = (await res.json()) as Omit<GovIdOcrPayload, 'mappedRankId'> & {
-        error?: string;
-      };
-      if (!res.ok) {
-        throw new Error(json.error || 'Gagal memindai kartu ID Government.');
-      }
-
-      const cleanNip = (json.nip || '').trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
-      const cleanName = (json.fullName || '').trim();
-      const mappedRankId = mapPositionToRankId(json.rankTitle || '');
-
+      const ocr = await extractGovIdData(dataUrl, mimeType);
+      const mappedRankId = mapPositionToRankId(ocr.rankTitle || '');
       const payload: GovIdOcrPayload = {
-        ...json,
-        nip: cleanNip,
-        fullName: cleanName,
+        ...ocr,
         mappedRankId,
       };
       setResult(payload);
@@ -112,8 +79,9 @@ export const GovIdUploadScanner: React.FC<GovIdUploadScannerProps> = ({
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
-    if (!file.type.startsWith('image/')) {
+    if (file.type && !file.type.startsWith('image/')) {
       setError('Lampiran harus berupa gambar kartu ID (PNG, JPG, atau WEBP).');
       return;
     }
@@ -123,7 +91,7 @@ export const GovIdUploadScanner: React.FC<GovIdUploadScannerProps> = ({
       const dataUrl = typeof reader.result === 'string' ? reader.result : '';
       if (!dataUrl) return;
       setPreviewUrl(dataUrl);
-      await scanImage(dataUrl, file.type);
+      await scanImage(dataUrl, file.type || 'image/png');
     };
     reader.readAsDataURL(file);
   };
@@ -174,19 +142,19 @@ export const GovIdUploadScanner: React.FC<GovIdUploadScannerProps> = ({
   };
 
   return (
-    <div className="border border-slate-200 bg-slate-50/70 p-3.5 space-y-3">
+    <div className="border-2 border-[#111113] bg-[#F8F7F4] p-4 space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-xs font-semibold text-slate-900">
-          <CreditCard className="w-4 h-4 text-slate-800 shrink-0" />
-          <span>Pindai Kartu ID Government (Otomatis Isi Nama, Citizen ID / NIP &amp; Jabatan)</span>
+        <div className="flex items-center gap-2 font-mono text-[11px] uppercase tracking-wider font-bold text-[#111113]">
+          <CreditCard className="w-4 h-4 text-[#d35400] shrink-0" />
+          <span>Pindai Kartu ID Government (Otomatis Isi Nama, Citizen ID &amp; Jabatan)</span>
         </div>
 
-        <div className="inline-flex border border-slate-300 bg-white text-[11px] font-semibold">
+        <div className="inline-flex border border-[#111113] bg-white font-mono text-[10px] uppercase tracking-wider font-bold">
           <button
             type="button"
             onClick={() => setMode('upload')}
             className={`px-2.5 py-1 inline-flex items-center gap-1 cursor-pointer ${
-              mode === 'upload' ? 'bg-slate-900 text-white' : 'text-slate-600 hover:bg-slate-50'
+              mode === 'upload' ? 'bg-[#111113] text-[#F8F7F4]' : 'text-[#111113]/70 hover:bg-[#F8F7F4]'
             }`}
           >
             <Upload className="w-3 h-3" />
@@ -195,8 +163,8 @@ export const GovIdUploadScanner: React.FC<GovIdUploadScannerProps> = ({
           <button
             type="button"
             onClick={() => setMode('camera')}
-            className={`px-2.5 py-1 inline-flex items-center gap-1 cursor-pointer ${
-              mode === 'camera' ? 'bg-slate-900 text-white' : 'text-slate-600 hover:bg-slate-50'
+            className={`px-2.5 py-1 inline-flex items-center gap-1 border-l border-[#111113] cursor-pointer ${
+              mode === 'camera' ? 'bg-[#111113] text-[#F8F7F4]' : 'text-[#111113]/70 hover:bg-[#F8F7F4]'
             }`}
           >
             <Camera className="w-3 h-3" />
@@ -207,15 +175,15 @@ export const GovIdUploadScanner: React.FC<GovIdUploadScannerProps> = ({
 
       {mode === 'upload' ? (
         <label
-          className={`block border border-dashed border-slate-300 bg-white hover:bg-slate-50 transition-colors text-center cursor-pointer ${
+          className={`block border border-dashed border-[#111113] bg-white hover:bg-[#F8F7F4] transition-colors text-center cursor-pointer ${
             compact ? 'p-3' : 'p-4'
           }`}
         >
-          <Upload className="w-4 h-4 text-slate-500 mx-auto mb-1" />
-          <div className="text-xs font-semibold text-slate-800">
+          <Upload className="w-4 h-4 text-[#d35400] mx-auto mb-1" />
+          <div className="font-display uppercase tracking-wider text-xs font-bold text-[#111113]">
             Lampirkan Foto / Screenshot Kartu San Andreas Government ID
           </div>
-          <div className="text-[11px] text-slate-500 mt-0.5">
+          <div className="font-mono text-[10px] text-[#111113]/60 mt-0.5">
             Otomatis membaca First/Last Name, Citizen ID, dan Position (PNG, JPG, WEBP)
           </div>
           <input
@@ -227,12 +195,12 @@ export const GovIdUploadScanner: React.FC<GovIdUploadScannerProps> = ({
         </label>
       ) : (
         <div className="space-y-2">
-          <div className="aspect-video max-h-44 w-full bg-slate-950 border border-slate-300 flex items-center justify-center overflow-hidden">
+          <div className="aspect-video max-h-44 w-full bg-[#111113] border border-[#111113] flex items-center justify-center overflow-hidden">
             {cameraActive ? (
               <video ref={videoRef} autoPlay playsInline muted className="w-full h-full object-cover" />
             ) : (
-              <div className="text-center text-slate-400 text-xs p-3">
-                <VideoOff className="w-6 h-6 mx-auto mb-1 text-slate-500" />
+              <div className="text-center text-[#F8F7F4]/70 font-mono text-xs p-3">
+                <VideoOff className="w-6 h-6 mx-auto mb-1 text-[#F8F7F4]/50" />
                 Nyalakan kamera untuk memotret kartu ID Government.
               </div>
             )}
@@ -242,7 +210,7 @@ export const GovIdUploadScanner: React.FC<GovIdUploadScannerProps> = ({
               <button
                 type="button"
                 onClick={startCamera}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 text-white text-xs font-semibold cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#111113] text-[#F8F7F4] font-display uppercase tracking-wider text-xs font-bold hover:bg-[#d35400] cursor-pointer"
               >
                 <Camera className="w-3.5 h-3.5" />
                 Nyalakan Kamera
@@ -253,7 +221,7 @@ export const GovIdUploadScanner: React.FC<GovIdUploadScannerProps> = ({
                   type="button"
                   disabled={scanning}
                   onClick={captureFromCamera}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#d35400] text-white font-display uppercase tracking-wider text-xs font-bold cursor-pointer disabled:opacity-50"
                 >
                   <Sparkles className="w-3.5 h-3.5" />
                   Ambil Foto &amp; Isi Data
@@ -261,7 +229,7 @@ export const GovIdUploadScanner: React.FC<GovIdUploadScannerProps> = ({
                 <button
                   type="button"
                   onClick={stopCamera}
-                  className="px-3 py-1.5 border border-slate-300 bg-white text-xs text-slate-700 cursor-pointer"
+                  className="px-3 py-1.5 border border-[#111113] bg-white font-display uppercase tracking-wider text-xs font-bold text-[#111113] cursor-pointer"
                 >
                   Matikan
                 </button>
@@ -272,7 +240,7 @@ export const GovIdUploadScanner: React.FC<GovIdUploadScannerProps> = ({
       )}
 
       {previewUrl && (
-        <div className="relative border border-slate-200 bg-slate-900 p-1.5 flex items-center justify-center">
+        <div className="relative border border-[#111113] bg-[#111113] p-1.5 flex items-center justify-center">
           <img
             src={previewUrl}
             alt="Lampiran Kartu ID Government"
@@ -286,7 +254,7 @@ export const GovIdUploadScanner: React.FC<GovIdUploadScannerProps> = ({
               setError(null);
             }}
             title="Hapus pratinjau"
-            className="absolute top-1.5 right-1.5 p-1 bg-slate-900/80 text-white hover:bg-slate-900 cursor-pointer"
+            className="absolute top-1.5 right-1.5 p-1 bg-[#111113] border border-[#F8F7F4] text-[#F8F7F4] hover:bg-[#d35400] cursor-pointer"
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -294,21 +262,23 @@ export const GovIdUploadScanner: React.FC<GovIdUploadScannerProps> = ({
       )}
 
       {scanning && (
-        <div className="p-2 bg-white border border-slate-200 text-xs text-slate-700 flex items-center gap-2">
-          <Sparkles className="w-3.5 h-3.5 animate-pulse text-slate-900" />
+        <div className="p-2.5 bg-white border border-[#111113] font-mono text-xs text-[#111113] flex items-center gap-2">
+          <Sparkles className="w-3.5 h-3.5 animate-pulse text-[#d35400]" />
           Membaca Citizen ID, Nama, dan Jabatan dari Kartu ID Government...
         </div>
       )}
 
       {error && (
-        <div className="p-2 bg-red-50 border border-red-200 text-xs text-red-800">{error}</div>
+        <div className="p-2.5 bg-red-50 border border-[#b91c1c] font-mono text-xs text-[#991b1b]">
+          {error}
+        </div>
       )}
 
       {result && (
-        <div className="p-2.5 bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-start gap-2">
+        <div className="p-2.5 bg-emerald-50 border border-[#15803d] text-xs text-emerald-950 flex items-start gap-2">
           <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-700" />
           <div className="space-y-0.5">
-            <div className="font-semibold">
+            <div className="font-mono font-bold uppercase text-[11px]">
               Data ID Terbaca (Akurasi: {result.confidence})
             </div>
             <div className="font-mono text-[11px]">

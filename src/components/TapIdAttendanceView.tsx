@@ -6,7 +6,7 @@ import {
   CreditCard,
   LogIn,
   LogOut,
-  Search,
+  RotateCcw,
   ShieldAlert,
   Sparkles,
   Upload,
@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { DEPARTMENT_MAP, RANK_MAP } from '../data/handbookData';
 import { AttendanceMethod, AttendanceRecord, EmployeeRecord } from '../types/hr';
+import { cleanNipValue, extractGovIdData, extractNipFromRawText } from '../utils/govIdOcr';
 
 interface OcrExtractedResult {
   nip: string;
@@ -46,6 +47,17 @@ function normalizeNameTokens(name: string): string[] {
     .filter((t) => t.length >= 2);
 }
 
+function normalizeConfusableNip(nip: string): string {
+  return nip
+    .toUpperCase()
+    .replace(/[^A-Z0-9-]/g, '')
+    .replace(/0/g, 'O')
+    .replace(/[1L]/g, 'I')
+    .replace(/5/g, 'S')
+    .replace(/8/g, 'B')
+    .replace(/2/g, 'Z');
+}
+
 function formatDurationClock(clockInIso: string, nowMs: number): string {
   const start = new Date(clockInIso).getTime();
   if (Number.isNaN(start)) return '00:00:00';
@@ -72,7 +84,6 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
   onSwitchToAdminLogin,
 }) => {
   const [tapMethod, setTapMethod] = useState<AttendanceMethod>('upload');
-  const [rosterSearch, setRosterSearch] = useState('');
 
   // Camera state
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -153,15 +164,7 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
     setOcrError(null);
     setOcrResult(null);
     try {
-      const res = await fetch('/api/ocr-gov-id', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ imageBase64: imageDataUrl, mimeType }),
-      });
-      const data = (await res.json()) as OcrExtractedResult & { error?: string };
-      if (!res.ok) {
-        throw new Error(data.error || 'Gagal memindai kartu ID.');
-      }
+      const data = await extractGovIdData(imageDataUrl, mimeType);
       setOcrResult(data);
     } catch (err) {
       setOcrError(
@@ -192,9 +195,10 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     setOcrError(null);
-    if (!file.type.startsWith('image/')) {
+    if (file.type && !file.type.startsWith('image/')) {
       setOcrError('File harus berupa gambar kartu ID (PNG, JPG, atau WEBP).');
       return;
     }
@@ -203,17 +207,21 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
       const result = typeof reader.result === 'string' ? reader.result : '';
       if (!result) return;
       setUploadPreview(result);
-      await runOcrRequest(result, file.type);
+      await runOcrRequest(result, file.type || 'image/png');
     };
     reader.readAsDataURL(file);
   };
 
   const activeQuery = useMemo(() => {
     if (ocrResult) {
+      let cleanNip = cleanNipValue(ocrResult.nip || '');
+      if (cleanNip.length < 3 && ocrResult.rawText) {
+        cleanNip = extractNipFromRawText(ocrResult.rawText);
+      }
       return {
-        nip: (ocrResult.nip || '').trim().toUpperCase(),
+        nip: cleanNip,
         name: (ocrResult.fullName || '').trim(),
-        summary: `OCR (${ocrResult.confidence}): ${ocrResult.nip || '-'} · ${ocrResult.fullName || '-'}`,
+        summary: `OCR (${ocrResult.confidence}): ${cleanNip || '-'} · ${ocrResult.fullName || '-'}`,
       };
     }
     return { nip: '', name: '', summary: '' };
@@ -230,6 +238,14 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
         e.nip.toUpperCase().includes(activeQuery.nip)
       );
       if (partialNip) return partialNip;
+
+      const confusableQuery = normalizeConfusableNip(activeQuery.nip);
+      if (confusableQuery.length >= 4) {
+        const fuzzyNip = employees.find(
+          (e) => normalizeConfusableNip(e.nip) === confusableQuery
+        );
+        if (fuzzyNip) return fuzzyNip;
+      }
     }
     if (activeQuery.name && activeQuery.name.length >= 2) {
       const q = activeQuery.name.toLowerCase();
@@ -268,20 +284,20 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
     return map;
   }, [attendanceLogs]);
 
-  const filteredRoster = useMemo(() => {
-    const q = rosterSearch.trim().toLowerCase();
-    if (!q) return employees;
-    return employees.filter((e) => {
-      const deptLabel = e.departmentId
-        ? DEPARTMENT_MAP[e.departmentId]?.shortName.toLowerCase() ?? ''
-        : 'belum ditentukan kosong';
-      return (
-        e.fullName.toLowerCase().includes(q) ||
-        e.nip.toLowerCase().includes(q) ||
-        deptLabel.includes(q)
-      );
-    });
-  }, [employees, rosterSearch]);
+  // Filter attendance logs strictly for the verified Government ID employee only
+  const matchedEmployeeLogs = useMemo(() => {
+    if (!matchedEmployee) return [];
+    return attendanceLogs.filter((log) => log.employeeId === matchedEmployee.id);
+  }, [attendanceLogs, matchedEmployee]);
+
+  const handleClearScannedId = () => {
+    setOcrResult(null);
+    setOcrError(null);
+    setUploadPreview(null);
+    setCapturedPreview(null);
+    setStatusBanner(null);
+    setCameraError(null);
+  };
 
   const handleTriggerClockIn = async (emp: EmployeeRecord, method: AttendanceMethod, summary: string) => {
     setStatusBanner(null);
@@ -321,43 +337,54 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
     }
   };
 
-  const onDutyCount = activeLogByEmployeeId.size;
+  const matchedActiveLog = matchedEmployee
+    ? activeLogByEmployeeId.get(matchedEmployee.id)
+    : undefined;
 
   return (
-    <div className="space-y-5">
-      {/* Tap ID Government Card Scanner */}
-      <div className="bg-white border border-slate-200 p-5 space-y-5">
-        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 pb-4">
+    <div className="space-y-6">
+      {/* Absensi Goverment ID Card Scanner */}
+      <div className="bg-white border-2 border-[#111113] shadow-[6px_6px_0px_#111113] p-6 space-y-5">
+        <div className="flex flex-wrap items-start justify-between gap-3 border-b-2 border-[#111113] pb-4">
           <div className="flex items-start gap-3">
-            <div className="w-9 h-9 bg-slate-900 text-white flex items-center justify-center shrink-0">
-              <CreditCard className="w-4 h-4" />
+            <div className="w-10 h-10 bg-[#111113] text-[#F8F7F4] flex items-center justify-center shrink-0">
+              <CreditCard className="w-5 h-5" />
             </div>
             <div>
-              <h2 className="text-sm font-bold text-slate-900">
-                Terminal Tap ID Government — Presensi Pegawai
+              <h2 className="text-lg font-bold text-[#111113]">
+                Absensi Goverment — Presensi Pegawai
               </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Unggah foto / screenshot Kartu ID San Andreas Government atau ambil foto langsung dengan kamera untuk Absen Masuk &amp; Pulang.
+              <p className="text-xs text-[#111113]/70 mt-0.5">
+                Unggah foto / screenshot Kartu ID San Andreas Government atau ambil foto langsung dengan kamera untuk menampilkan profil &amp; Absen Masuk / Pulang.
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-3 text-xs">
-            <div className="px-2.5 py-1 bg-slate-100 border border-slate-200 font-mono text-slate-800">
-              On Duty: <strong>{onDutyCount}</strong> / {employees.length}
-            </div>
+            {matchedEmployee ? (
+              <div className="px-3 py-1.5 bg-[#F8F7F4] border border-[#111113] font-mono text-[#111113] font-bold">
+                STATUS:{' '}
+                <span className={matchedActiveLog ? 'text-[#15803d]' : 'text-[#d35400]'}>
+                  {matchedActiveLog ? 'SEDANG BERTUGAS' : 'OFF DUTY'}
+                </span>
+              </div>
+            ) : (
+              <div className="px-3 py-1.5 bg-[#F8F7F4] border border-[#111113] font-mono text-[#111113]/75 font-bold">
+                MENUNGGU ID GOVERMENT
+              </div>
+            )}
           </div>
         </div>
 
         {/* 2 Tap Method Switcher (Upload & Camera) */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <button
             type="button"
             onClick={() => setTapMethod('upload')}
-            className={`flex items-center justify-center gap-2 px-3 py-2.5 border text-xs font-semibold transition-colors cursor-pointer ${
+            className={`flex items-center justify-center gap-2 px-4 py-3 border border-[#111113] font-display uppercase tracking-wider text-xs font-bold transition-colors cursor-pointer ${
               tapMethod === 'upload'
-                ? 'bg-slate-900 text-white border-slate-900'
-                : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                ? 'bg-[#111113] text-[#F8F7F4] shadow-[3px_3px_0px_#d35400]'
+                : 'bg-white text-[#111113] hover:bg-[#F8F7F4]'
             }`}
           >
             <Upload className="w-4 h-4" />
@@ -366,10 +393,10 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
           <button
             type="button"
             onClick={() => setTapMethod('camera')}
-            className={`flex items-center justify-center gap-2 px-3 py-2.5 border text-xs font-semibold transition-colors cursor-pointer ${
+            className={`flex items-center justify-center gap-2 px-4 py-3 border border-[#111113] font-display uppercase tracking-wider text-xs font-bold transition-colors cursor-pointer ${
               tapMethod === 'camera'
-                ? 'bg-slate-900 text-white border-slate-900'
-                : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                ? 'bg-[#111113] text-[#F8F7F4] shadow-[3px_3px_0px_#d35400]'
+                : 'bg-white text-[#111113] hover:bg-[#F8F7F4]'
             }`}
           >
             <Camera className="w-4 h-4" />
@@ -380,10 +407,9 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
         {/* Input Zone + Matched Employee Card */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
           <div className="lg:col-span-6 space-y-3">
-
             {tapMethod === 'camera' && (
               <div className="space-y-3">
-                <div className="aspect-video bg-slate-950 border border-slate-300 relative overflow-hidden flex items-center justify-center">
+                <div className="aspect-video bg-[#111113] border-2 border-[#111113] relative overflow-hidden flex items-center justify-center">
                   {cameraActive ? (
                     <video
                       ref={videoRef}
@@ -396,19 +422,19 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
                     <img
                       src={capturedPreview}
                       alt="Hasil Foto ID Government"
-                      className="w-full h-full object-contain bg-slate-900"
+                      className="w-full h-full object-contain bg-[#111113]"
                     />
                   ) : (
                     <div className="text-center p-6 space-y-2">
-                      <VideoOff className="w-8 h-8 text-slate-500 mx-auto" />
-                      <p className="text-xs text-slate-400">
+                      <VideoOff className="w-8 h-8 text-[#F8F7F4]/50 mx-auto" />
+                      <p className="font-mono text-xs text-[#F8F7F4]/70">
                         Aktifkan kamera untuk memotret kartu ID Government San Andreas.
                       </p>
                     </div>
                   )}
                   {cameraActive && (
-                    <div className="absolute inset-6 border-2 border-dashed border-white/60 pointer-events-none flex items-end justify-center pb-2">
-                      <span className="bg-slate-900/80 text-white text-[10px] px-2 py-0.5 font-mono">
+                    <div className="absolute inset-6 border-2 border-dashed border-[#d35400] pointer-events-none flex items-end justify-center pb-2">
+                      <span className="bg-[#111113] text-[#F8F7F4] text-[10px] px-2 py-0.5 font-mono uppercase">
                         Posisikan Kartu ID di Dalam Bingkai
                       </span>
                     </div>
@@ -420,7 +446,7 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
                     <button
                       type="button"
                       onClick={startCamera}
-                      className="inline-flex items-center gap-2 px-4 py-2 bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 cursor-pointer"
+                      className="inline-flex items-center gap-2 px-4 py-2.5 bg-[#111113] text-[#F8F7F4] font-display uppercase tracking-wider text-xs font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer"
                     >
                       <Camera className="w-3.5 h-3.5" />
                       {capturedPreview ? 'Foto Ulang dengan Kamera' : 'Nyalakan Kamera'}
@@ -431,7 +457,7 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
                         type="button"
                         disabled={scanningOcr}
                         onClick={handleCaptureCameraPhoto}
-                        className="inline-flex items-center gap-2 px-4 py-2 bg-emerald-700 text-white text-xs font-semibold hover:bg-emerald-800 cursor-pointer disabled:opacity-50"
+                        className="inline-flex items-center gap-2 px-4 py-2.5 bg-[#d35400] text-white font-display uppercase tracking-wider text-xs font-bold hover:bg-[#111113] transition-colors cursor-pointer disabled:opacity-50"
                       >
                         <Sparkles className="w-3.5 h-3.5" />
                         {scanningOcr ? 'Memindai ID...' : 'Ambil Foto & Pindai ID'}
@@ -439,7 +465,7 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
                       <button
                         type="button"
                         onClick={stopCamera}
-                        className="px-3 py-2 border border-slate-300 text-xs font-medium text-slate-700 cursor-pointer"
+                        className="px-3.5 py-2.5 border border-[#111113] font-display uppercase tracking-wider text-xs font-bold text-[#111113] hover:bg-[#111113] hover:text-[#F8F7F4] cursor-pointer"
                       >
                         Matikan Kamera
                       </button>
@@ -448,7 +474,7 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
                 </div>
 
                 {cameraError && (
-                  <div className="p-3 bg-red-50 border border-red-200 text-xs text-red-800">
+                  <div className="p-3 bg-red-50 border border-[#b91c1c] font-mono text-xs text-[#991b1b]">
                     {cameraError}
                   </div>
                 )}
@@ -457,13 +483,13 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
 
             {tapMethod === 'upload' && (
               <div className="space-y-3">
-                <label className="block border-2 border-dashed border-slate-300 bg-slate-50 hover:bg-slate-100/80 transition-colors p-5 text-center cursor-pointer">
-                  <Upload className="w-6 h-6 text-slate-500 mx-auto mb-2" />
-                  <div className="text-xs font-semibold text-slate-800">
+                <label className="block border-2 border-dashed border-[#111113] bg-[#F8F7F4] hover:bg-white transition-colors p-6 text-center cursor-pointer">
+                  <Upload className="w-6 h-6 text-[#d35400] mx-auto mb-2" />
+                  <div className="font-display uppercase tracking-wider text-sm font-bold text-[#111113]">
                     Klik untuk Unggah Foto / Screenshot Kartu ID Government
                   </div>
-                  <div className="text-[11px] text-slate-500 mt-1">
-                    Format PNG, JPG, atau WEBP — NIP &amp; Nama dibaca otomatis
+                  <div className="font-mono text-[11px] text-[#111113]/65 mt-1">
+                    FORMAT PNG, JPG, WEBP — NIP &amp; NAMA DIBACA OTOMATIS
                   </div>
                   <input
                     type="file"
@@ -474,7 +500,7 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
                 </label>
 
                 {uploadPreview && (
-                  <div className="border border-slate-200 bg-slate-900 p-2">
+                  <div className="border-2 border-[#111113] bg-[#111113] p-2">
                     <img
                       src={uploadPreview}
                       alt="Pratinjau Kartu ID"
@@ -486,30 +512,30 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
             )}
 
             {scanningOcr && (
-              <div className="p-3 bg-slate-50 border border-slate-200 text-xs text-slate-700 flex items-center gap-2">
-                <Sparkles className="w-4 h-4 animate-pulse text-slate-900" />
+              <div className="p-3 bg-[#F8F7F4] border border-[#111113] font-mono text-xs text-[#111113] flex items-center gap-2">
+                <Sparkles className="w-4 h-4 animate-pulse text-[#d35400]" />
                 Membaca NIP &amp; identitas pada gambar Kartu ID...
               </div>
             )}
 
             {ocrError && (
-              <div className="p-3 bg-red-50 border border-red-200 text-xs text-red-800">
+              <div className="p-3 bg-red-50 border border-[#b91c1c] font-mono text-xs text-[#991b1b]">
                 {ocrError}
               </div>
             )}
 
             {ocrResult && (tapMethod === 'camera' || tapMethod === 'upload') && (
-              <div className="p-3 bg-slate-50 border border-slate-200 text-xs space-y-1">
-                <div className="font-semibold text-slate-900">
+              <div className="p-3 bg-[#F8F7F4] border border-[#111113] text-xs space-y-1">
+                <div className="v1-label">
                   Hasil Pemindaian Kartu ID (Akurasi: {ocrResult.confidence})
                 </div>
-                <div className="font-mono text-slate-700">
-                  NIP: <strong>{ocrResult.nip || 'Tidak terbaca'}</strong> · Nama:{' '}
-                  <strong>{ocrResult.fullName || 'Tidak terbaca'}</strong>
+                <div className="font-mono text-[#111113]">
+                  CITIZEN ID / NIP: <strong>{activeQuery.nip || 'Tidak terbaca'}</strong> · NAMA:{' '}
+                  <strong>{activeQuery.name || 'Tidak terbaca'}</strong>
                 </div>
                 {(ocrResult.rankTitle || ocrResult.departmentName) && (
-                  <div className="text-[11px] text-slate-500">
-                    Jabatan/Divisi tertera: {ocrResult.rankTitle || '—'} /{' '}
+                  <div className="font-mono text-[11px] text-[#111113]/65">
+                    JABATAN/DIVISI TERTERA: {ocrResult.rankTitle || '—'} /{' '}
                     {ocrResult.departmentName || '—'}
                   </div>
                 )}
@@ -518,21 +544,21 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
           </div>
 
           {/* Right Pane: Verified Tap ID Result & Instant Clock In/Out */}
-          <div className="lg:col-span-6 flex flex-col justify-between border border-slate-200 bg-slate-50/70 p-4 space-y-4">
+          <div className="lg:col-span-6 flex flex-col justify-between border-2 border-[#111113] bg-[#F8F7F4] p-5 space-y-4">
             {!stationAuthenticated ? (
               <div className="flex-1 flex flex-col justify-center items-start space-y-3 p-2">
-                <div className="inline-flex items-center gap-2 text-xs font-bold text-amber-800 bg-amber-50 border border-amber-200 px-3 py-1.5">
+                <div className="inline-flex items-center gap-2 font-mono text-xs font-bold text-[#d35400] bg-white border border-[#111113] px-3 py-1.5">
                   <ShieldAlert className="w-4 h-4" />
-                  Terminal Menunggu Koneksi Admin &amp; HR
+                  TERMINAL MENUNGGU KONEKSI ADMIN &amp; HR
                 </div>
-                <p className="text-xs text-slate-700 leading-relaxed">
-                  Untuk mengambil daftar pegawai resmi serta menyimpan absensi masuk/pulang ke database &amp; spreadsheet Google Drive, Admin/HR harus masuk terlebih dahulu di tab <strong>Admin &amp; HR</strong> atau mengaktifkan <strong>Mode Terminal Tap ID</strong>.
+                <p className="text-xs text-[#111113]/80 leading-relaxed">
+                  Untuk mengambil daftar pegawai resmi serta menyimpan absensi masuk/pulang ke database &amp; spreadsheet Google Drive, Admin/HR harus masuk terlebih dahulu di tab <strong>Admin Login</strong> atau mengaktifkan <strong>Mode Absensi Goverment</strong>.
                 </p>
                 {onSwitchToAdminLogin && (
                   <button
                     type="button"
                     onClick={onSwitchToAdminLogin}
-                    className="px-4 py-2 bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 cursor-pointer"
+                    className="px-4 py-2.5 bg-[#111113] text-[#F8F7F4] font-display uppercase tracking-wider text-xs font-bold hover:bg-[#d35400] hover:text-white cursor-pointer"
                   >
                     Buka Tab Login Admin &amp; HR
                   </button>
@@ -548,53 +574,64 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
                 const isBusy = busyEmpId === matchedEmployee.id;
                 return (
                   <div className="space-y-4">
-                    <div className="flex items-start justify-between gap-3 border-b border-slate-200 pb-3">
+                    <div className="flex items-start justify-between gap-3 border-b-2 border-[#111113] pb-3">
                       <div>
-                        <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 mb-2">
-                          <UserCheck className="w-3.5 h-3.5" />
-                          Identitas Pegawai Terverifikasi
+                        <div className="inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider font-bold text-emerald-900 bg-white border border-[#111113] px-2 py-0.5 mb-2">
+                          <UserCheck className="w-3.5 h-3.5 text-emerald-700" />
+                          Identitas Terverifikasi
                         </div>
-                        <h3 className="text-base font-bold text-slate-900">
+                        <h3 className="text-xl font-bold text-[#111113] leading-none">
                           {matchedEmployee.fullName}
                         </h3>
-                        <p className="text-xs font-mono text-slate-500">
+                        <p className="text-xs font-mono text-[#111113]/65 mt-1">
                           {matchedEmployee.nip}
                         </p>
                       </div>
-                      <span
-                        className="w-4 h-4 border border-slate-300 shrink-0 mt-1"
-                        style={{ backgroundColor: rank.tieSwatchHex }}
-                        title={`Dasi ${rank.tieColor}`}
-                      />
+                      <div className="flex items-center gap-2 shrink-0 mt-1">
+                        <span
+                          className="w-5 h-5 border border-[#111113]"
+                          style={{ backgroundColor: rank.tieSwatchHex }}
+                          title={`Dasi ${rank.tieColor}`}
+                        />
+                        <button
+                          type="button"
+                          onClick={handleClearScannedId}
+                          title="Bersihkan / Ganti ID Goverment"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 border border-[#111113] bg-white font-mono text-[10px] font-bold uppercase text-[#111113] hover:bg-[#111113] hover:text-[#F8F7F4] cursor-pointer"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          Ganti ID
+                        </button>
+                      </div>
                     </div>
 
                     <div className="grid grid-cols-2 gap-3 text-xs">
-                      <div className="bg-white border border-slate-200 p-2.5">
-                        <div className="text-[11px] text-slate-500">Jabatan</div>
-                        <div className="font-semibold text-slate-900">{rank.title}</div>
+                      <div className="bg-white border border-[#111113] p-3">
+                        <div className="v1-label">Jabatan</div>
+                        <div className="font-bold text-[#111113] mt-0.5">{rank.title}</div>
                       </div>
-                      <div className="bg-white border border-slate-200 p-2.5">
-                        <div className="text-[11px] text-slate-500">Divisi</div>
-                        <div className="font-semibold text-slate-900">
+                      <div className="bg-white border border-[#111113] p-3">
+                        <div className="v1-label">Divisi</div>
+                        <div className="font-bold text-[#111113] mt-0.5">
                           {dept ? dept.shortName : 'Belum Ditentukan'}
                         </div>
                       </div>
-                      <div className="bg-white border border-slate-200 p-2.5">
-                        <div className="text-[11px] text-slate-500">Jam Duty Mingguan</div>
-                        <div className="font-mono font-bold text-slate-900">
-                          {matchedEmployee.weeklyDutyHours.toFixed(2)} jam
+                      <div className="bg-white border border-[#111113] p-3">
+                        <div className="v1-label">Jam Duty Mingguan</div>
+                        <div className="font-mono font-bold text-[#111113] mt-0.5">
+                          {matchedEmployee.weeklyDutyHours.toFixed(2)} JAM
                         </div>
                       </div>
-                      <div className="bg-white border border-slate-200 p-2.5">
-                        <div className="text-[11px] text-slate-500">Status Shift</div>
+                      <div className="bg-white border border-[#111113] p-3">
+                        <div className="v1-label">Status Shift</div>
                         <div
-                          className={`font-semibold ${
-                            activeLog ? 'text-emerald-700' : 'text-slate-600'
+                          className={`font-mono font-bold mt-0.5 ${
+                            activeLog ? 'text-emerald-700' : 'text-[#111113]/65'
                           }`}
                         >
                           {activeLog
-                            ? `Bertugas (${formatDurationClock(activeLog.clockInIso, nowMs)})`
-                            : 'Off Duty'}
+                            ? `BERTUGAS (${formatDurationClock(activeLog.clockInIso, nowMs)})`
+                            : 'OFF DUTY'}
                         </div>
                       </div>
                     </div>
@@ -607,10 +644,10 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
                           handleTriggerClockIn(
                             matchedEmployee,
                             tapMethod,
-                            activeQuery.summary || 'Tap ID Terverifikasi'
+                            activeQuery.summary || 'Absensi Goverment Terverifikasi'
                           )
                         }
-                        className="inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-emerald-700 text-white text-xs font-semibold hover:bg-emerald-800 cursor-pointer disabled:opacity-40"
+                        className="inline-flex items-center justify-center gap-2 px-4 py-3 bg-[#15803d] text-white font-display uppercase tracking-wider text-xs font-bold hover:bg-[#111113] transition-colors cursor-pointer disabled:opacity-40"
                       >
                         <LogIn className="w-4 h-4" />
                         Absen Masuk
@@ -621,7 +658,7 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
                         onClick={() =>
                           activeLog && handleTriggerClockOut(matchedEmployee, activeLog)
                         }
-                        className="inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 cursor-pointer disabled:opacity-40"
+                        className="inline-flex items-center justify-center gap-2 px-4 py-3 bg-[#111113] text-[#F8F7F4] font-display uppercase tracking-wider text-xs font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer disabled:opacity-40"
                       >
                         <LogOut className="w-4 h-4" />
                         Absen Pulang
@@ -631,16 +668,26 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
                 );
               })()
             ) : (
-              <div className="flex-1 flex flex-col justify-center items-center text-center p-4 space-y-2">
-                <CreditCard className="w-8 h-8 text-slate-300" />
-                <div className="text-xs font-semibold text-slate-700">
+              <div className="flex-1 flex flex-col justify-center items-center text-center p-4 space-y-2.5">
+                <CreditCard className="w-8 h-8 text-[#111113]/30" />
+                <div className="font-display uppercase text-sm font-bold text-[#111113]">
                   {activeQuery.nip || activeQuery.name
-                    ? `Data pegawai untuk "${activeQuery.nip || activeQuery.name}" tidak ditemukan di basis data.`
-                    : 'Menunggu Pemindaian Kartu ID Government'}
+                    ? `Data "${activeQuery.nip || activeQuery.name}" tidak ditemukan di basis data.`
+                    : 'Masukkan Kartu ID Goverment Terlebih Dahulu'}
                 </div>
-                <p className="text-[11px] text-slate-500 max-w-sm">
-                  Unggah foto/screenshot kartu ID di sebelah kiri, pindai dengan kamera, atau langsung tekan tombol Absen Masuk / Pulang pada daftar pegawai di bawah.
+                <p className="text-xs text-[#111113]/65 max-w-sm">
+                  Unggah foto/screenshot kartu ID Goverment di sebelah kiri atau pindai dengan kamera untuk menampilkan data profil dan melakukan Absen Masuk / Pulang.
                 </p>
+                {(ocrResult || ocrError || uploadPreview || capturedPreview) && (
+                  <button
+                    type="button"
+                    onClick={handleClearScannedId}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#111113] bg-white font-mono text-[11px] font-bold uppercase text-[#111113] hover:bg-[#111113] hover:text-[#F8F7F4] cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    Bersihkan Pemindaian
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -648,10 +695,10 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
 
         {statusBanner && (
           <div
-            className={`p-3 border text-xs flex items-center justify-between gap-2 ${
+            className={`p-3.5 border-2 text-xs font-mono flex items-center justify-between gap-2 ${
               statusBanner.type === 'success'
-                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                : 'bg-red-50 border-red-200 text-red-800'
+                ? 'bg-emerald-50 border-[#15803d] text-emerald-950'
+                : 'bg-red-50 border-[#b91c1c] text-[#991b1b]'
             }`}
           >
             <span className="flex items-center gap-2">
@@ -661,7 +708,7 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
             <button
               type="button"
               onClick={() => setStatusBanner(null)}
-              className="font-semibold underline cursor-pointer"
+              className="font-display uppercase tracking-wider font-bold underline cursor-pointer shrink-0"
             >
               Tutup
             </button>
@@ -669,183 +716,60 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
         )}
       </div>
 
-      {/* Per-Employee Attendance Buttons Table */}
-      {stationAuthenticated && (
-        <div className="bg-white border border-slate-200">
-          <div className="p-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h3 className="text-sm font-bold text-slate-900">
-                Daftar Absensi Pegawai (Tombol Masuk &amp; Pulang per Pegawai)
-              </h3>
-              <p className="text-xs text-slate-500">
-                Setiap pegawai memiliki tombol Absen Masuk dan Absen Pulang yang langsung mencatat jam duty mingguan.
-              </p>
-            </div>
-            <div className="relative w-full sm:w-64">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={rosterSearch}
-                onChange={(e) => setRosterSearch(e.target.value)}
-                placeholder="Cari pegawai atau NIP..."
-                className="w-full pl-9 pr-3 py-1.5 border border-slate-300 text-xs text-slate-900 focus:outline-none focus:border-slate-900"
-              />
-            </div>
-          </div>
-
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-500 uppercase tracking-wider">
-                  <th className="py-2.5 px-4">Pegawai</th>
-                  <th className="py-2.5 px-3">Jabatan &amp; Divisi</th>
-                  <th className="py-2.5 px-3">Status Duty</th>
-                  <th className="py-2.5 px-3 text-right">Jam Duty Minggu Ini</th>
-                  <th className="py-2.5 px-4 text-right">Absen Masuk / Pulang</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200 text-xs">
-                {filteredRoster.length === 0 ? (
-                  <tr>
-                    <td colSpan={5} className="py-8 text-center text-slate-500">
-                      Belum ada data pegawai terdaftar. Tambahkan pegawai di menu Pegawai &amp; Kode Etik atau Asesmen Baru.
-                    </td>
-                  </tr>
-                ) : (
-                  filteredRoster.map((emp) => {
-                    const rank = RANK_MAP[emp.rankId];
-                    const dept = emp.departmentId ? DEPARTMENT_MAP[emp.departmentId] : null;
-                    const activeLog = activeLogByEmployeeId.get(emp.id);
-                    const isBusy = busyEmpId === emp.id;
-
-                    return (
-                      <tr key={emp.id} className="hover:bg-slate-50/70">
-                        <td className="py-3 px-4">
-                          <div className="font-semibold text-slate-900">{emp.fullName}</div>
-                          <div className="font-mono text-slate-500">{emp.nip}</div>
-                        </td>
-                        <td className="py-3 px-3">
-                          <div className="font-medium text-slate-900 flex items-center gap-1.5">
-                            <span
-                              className="w-2 h-2 shrink-0"
-                              style={{ backgroundColor: rank.tieSwatchHex }}
-                            />
-                            {rank.title}
-                          </div>
-                          <div className="text-[11px] text-slate-500">
-                            {dept ? dept.shortName : 'Belum Ditentukan'}
-                          </div>
-                        </td>
-                        <td className="py-3 px-3">
-                          {activeLog ? (
-                            <div className="space-y-0.5">
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 bg-emerald-50 border border-emerald-200 text-emerald-800 font-semibold text-[11px]">
-                                <Clock className="w-3 h-3" />
-                                Sedang Bertugas · {formatDurationClock(activeLog.clockInIso, nowMs)}
-                              </span>
-                              <div className="text-[11px] text-slate-500 font-mono">
-                                Masuk: {formatTimeShort(activeLog.clockInIso)}
-                              </div>
-                            </div>
-                          ) : (
-                            <span className="text-slate-500">Off Duty</span>
-                          )}
-                        </td>
-                        <td className="py-3 px-3 text-right font-mono tabular-nums font-semibold text-slate-900">
-                          {emp.weeklyDutyHours.toFixed(2)}j
-                        </td>
-                        <td className="py-3 px-4 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center gap-2">
-                            <button
-                              type="button"
-                              disabled={Boolean(activeLog) || isBusy}
-                              onClick={() =>
-                                handleTriggerClockIn(
-                                  emp,
-                                  tapMethod,
-                                  activeQuery.summary || `Tap ID (${emp.nip})`
-                                )
-                              }
-                              className="inline-flex items-center gap-1 px-3 py-1.5 bg-emerald-700 text-white text-[11px] font-semibold hover:bg-emerald-800 cursor-pointer disabled:opacity-35"
-                            >
-                              <LogIn className="w-3 h-3" />
-                              Masuk
-                            </button>
-                            <button
-                              type="button"
-                              disabled={!activeLog || isBusy}
-                              onClick={() => activeLog && handleTriggerClockOut(emp, activeLog)}
-                              className="inline-flex items-center gap-1 px-3 py-1.5 bg-slate-900 text-white text-[11px] font-semibold hover:bg-slate-800 cursor-pointer disabled:opacity-35"
-                            >
-                              <LogOut className="w-3 h-3" />
-                              Pulang
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
-
-      {/* Attendance Log History */}
-      {stationAuthenticated && attendanceLogs.length > 0 && (
-        <div className="bg-white border border-slate-200">
-          <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
-            <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
-              Riwayat Presensi Terakhir ({attendanceLogs.length})
+      {/* Attendance Log History — displayed strictly for the verified ID Goverment employee */}
+      {stationAuthenticated && matchedEmployee && matchedEmployeeLogs.length > 0 && (
+        <div className="bg-white border-2 border-[#111113] shadow-[6px_6px_0px_#111113]">
+          <div className="px-5 py-3.5 border-b-2 border-[#111113] flex items-center justify-between">
+            <h3 className="text-sm font-bold text-[#111113]">
+              Riwayat Presensi — {matchedEmployee.fullName} ({matchedEmployeeLogs.length})
             </h3>
           </div>
           <div className="overflow-x-auto max-h-72 overflow-y-auto">
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-500">
+                <tr className="border-b-2 border-[#111113] bg-[#F8F7F4] font-mono text-[10px] font-bold text-[#111113]/75 uppercase tracking-[0.12em]">
                   <th className="py-2 px-4">Tanggal</th>
                   <th className="py-2 px-3">Pegawai</th>
-                  <th className="py-2 px-3">Metode Tap ID</th>
+                  <th className="py-2 px-3">Metode Absensi</th>
                   <th className="py-2 px-3">Masuk</th>
                   <th className="py-2 px-3">Pulang</th>
                   <th className="py-2 px-3 text-right">Durasi</th>
                   <th className="py-2 px-4 text-right">Status</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100 text-xs">
-                {attendanceLogs.slice(0, 30).map((log) => (
-                  <tr key={log.id}>
-                    <td className="py-2 px-4 font-mono text-slate-600">{log.date}</td>
+              <tbody className="divide-y divide-[#111113]/15 text-xs">
+                {matchedEmployeeLogs.slice(0, 30).map((log) => (
+                  <tr key={log.id} className="hover:bg-[#F8F7F4]">
+                    <td className="py-2 px-4 font-mono text-[#111113]/75">{log.date}</td>
                     <td className="py-2 px-3">
-                      <span className="font-semibold text-slate-900">{log.employeeName}</span>{' '}
-                      <span className="font-mono text-slate-400">({log.nip})</span>
+                      <span className="font-semibold text-[#111113]">{log.employeeName}</span>{' '}
+                      <span className="font-mono text-[#111113]/55">({log.nip})</span>
                     </td>
-                    <td className="py-2 px-3 text-slate-600">
+                    <td className="py-2 px-3 font-mono text-[11px] text-[#111113]/75">
                       {log.tapMethod === 'camera'
-                        ? 'Foto Kamera'
+                        ? 'FOTO KAMERA'
                         : log.tapMethod === 'upload'
-                        ? 'Upload ID'
+                        ? 'UPLOAD ID'
                         : log.tapMethod === 'copy_paste'
-                        ? 'Input ID'
-                        : 'Manual HR'}
+                        ? 'INPUT ID'
+                        : 'MANUAL HR'}
                     </td>
-                    <td className="py-2 px-3 font-mono text-slate-800">
+                    <td className="py-2 px-3 font-mono text-[#111113]">
                       {formatTimeShort(log.clockInIso)}
                     </td>
-                    <td className="py-2 px-3 font-mono text-slate-800">
+                    <td className="py-2 px-3 font-mono text-[#111113]">
                       {formatTimeShort(log.clockOutIso)}
                     </td>
-                    <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-900">
+                    <td className="py-2 px-3 text-right font-mono tabular-nums font-bold text-[#111113]">
                       {log.durationHours > 0 ? `${log.durationHours.toFixed(2)}j` : '—'}
                     </td>
                     <td className="py-2 px-4 text-right">
                       <span
-                        className={`text-[11px] font-semibold ${
-                          log.status === 'on_duty' ? 'text-emerald-700' : 'text-slate-600'
+                        className={`font-mono text-[11px] font-bold ${
+                          log.status === 'on_duty' ? 'text-emerald-700' : 'text-[#111113]/65'
                         }`}
                       >
-                        {log.status === 'on_duty' ? 'Bertugas' : 'Selesai'}
+                        {log.status === 'on_duty' ? 'BERTUGAS' : 'SELESAI'}
                       </span>
                     </td>
                   </tr>

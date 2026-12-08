@@ -29,9 +29,10 @@
         "homRecommendation": { "type": "string", "enum": ["Belum Ada", "Direkomendasikan", "Revisi Proker"] },
         "discResult": { "type": "object" },
         "competencyScores": { "type": "object" },
-        "recommendedDepartmentId": { "type": "string", "maxLength": 40 },
+        "recommendedDepartmentId": { "type": ["string", "null"], "maxLength": 40 },
         "infractionHistory": { "type": "array" },
         "notes": { "type": "string", "maxLength": 1000 },
+        "syncKey": { "type": "string", "minLength": 16, "maxLength": 128 },
         "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -54,6 +55,7 @@
         "discResult": { "type": "object" },
         "competencyScores": { "type": "object" },
         "recommendedDepartmentId": { "type": ["string", "null"], "maxLength": 40 },
+        "syncKey": { "type": "string", "minLength": 16, "maxLength": 128 },
         "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
@@ -74,7 +76,7 @@
     },
     "AttendanceLog": {
       "title": "AttendanceLog",
-      "description": "Log presensi absen masuk dan pulang pegawai via Tap ID Government.",
+      "description": "Log presensi resmi absen masuk dan pulang pegawai via Tap ID Government.",
       "type": "object",
       "properties": {
         "employeeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -89,6 +91,7 @@
         "status": { "type": "string", "enum": ["on_duty", "completed"] },
         "tapMethod": { "type": "string", "enum": ["copy_paste", "camera", "upload", "manual_hr"] },
         "rawTapSummary": { "type": "string", "maxLength": 240 },
+        "syncKey": { "type": "string", "minLength": 16, "maxLength": 128 },
         "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -99,9 +102,38 @@
         "tapMethod", "rawTapSummary", "ownerUid", "createdAt", "updatedAt"
       ]
     },
+    "PublicAttendanceLog": {
+      "title": "PublicAttendanceLog",
+      "description": "Log presensi real-time lintas komputer untuk terminal Tap ID Government (termasuk saat Admin/HR tidak login).",
+      "type": "object",
+      "properties": {
+        "employeeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "nip": { "type": "string", "minLength": 3, "maxLength": 32 },
+        "employeeName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "departmentId": { "type": ["string", "null"] },
+        "rankId": { "type": "string" },
+        "date": { "type": "string", "minLength": 8, "maxLength": 20 },
+        "clockInIso": { "type": "string", "minLength": 10, "maxLength": 40 },
+        "clockOutIso": { "type": ["string", "null"] },
+        "durationHours": { "type": "number" },
+        "status": { "type": "string", "enum": ["on_duty", "completed"] },
+        "tapMethod": { "type": "string", "enum": ["copy_paste", "camera", "upload", "manual_hr"] },
+        "rawTapSummary": { "type": "string", "maxLength": 240 },
+        "visibility": { "type": "string", "enum": ["public"] },
+        "reconciled": { "type": "boolean" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "employeeId", "nip", "employeeName", "departmentId", "rankId",
+        "date", "clockInIso", "clockOutIso", "durationHours", "status",
+        "tapMethod", "rawTapSummary", "visibility", "reconciled", "ownerUid", "createdAt", "updatedAt"
+      ]
+    },
     "PublicRoster": {
       "title": "PublicRoster",
-      "description": "Daftar ringkas pegawai terdaftar (non-sensitif) untuk verifikasi terminal absensi Tap ID saat HR tidak login.",
+      "description": "Daftar ringkas pegawai terdaftar (non-sensitif) real-time untuk terminal absensi Tap ID lintas komputer.",
       "type": "object",
       "properties": {
         "nip": { "type": "string", "minLength": 3, "maxLength": 32, "pattern": "^[A-Z0-9\\-]+$" },
@@ -109,10 +141,37 @@
         "rankId": { "type": "string" },
         "departmentId": { "type": ["string", "null"] },
         "weeklyDutyHours": { "type": "number" },
+        "visibility": { "type": "string", "enum": ["public"] },
         "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["nip", "fullName", "rankId", "departmentId", "weeklyDutyHours", "ownerUid", "updatedAt"]
+      "required": ["nip", "fullName", "rankId", "departmentId", "weeklyDutyHours", "visibility", "ownerUid", "updatedAt"]
+    },
+    "AuthLookup": {
+      "title": "AuthLookup",
+      "description": "Indeks lookup autentikasi per-username (hanya hash scrypt, tanpa email/PII) untuk verifikasi login server lintas komputer.",
+      "type": "object",
+      "properties": {
+        "username": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "role": { "type": "string", "enum": ["admin", "hr"] },
+        "passwordHash": { "type": "string", "minLength": 40, "maxLength": 256 },
+        "active": { "type": "boolean" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["username", "displayName", "role", "passwordHash", "active", "ownerUid", "updatedAt"]
+    },
+    "PortalSecret": {
+      "title": "PortalSecret",
+      "description": "Kunci sinkronisasi operasional HR lintas komputer (tidak dapat dibaca langsung dari klien).",
+      "type": "object",
+      "properties": {
+        "key": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["key", "ownerUid", "updatedAt"]
     },
     "WorkspaceConfig": {
       "title": "WorkspaceConfig",
@@ -135,7 +194,7 @@
     },
     "HrAccount": {
       "title": "HrAccount",
-      "description": "Akun dan hash password HR/Admin yang dikelola khusus oleh Admin dan disinkronkan ke Google Drive.",
+      "description": "Kredensial akun HR ter-hash (khusus Admin) yang disinkronkan ke tab Akun_HR Google Drive.",
       "type": "object",
       "properties": {
         "username": { "type": "string", "minLength": 2, "maxLength": 64 },
@@ -164,11 +223,23 @@
     },
     "/attendanceLogs/{logId}": {
       "schema": { "$ref": "#/entities/AttendanceLog" },
-      "description": "Log absen masuk dan pulang pegawai melalui Tap ID Government."
+      "description": "Log resmi absen masuk dan pulang pegawai melalui Tap ID Government."
+    },
+    "/publicAttendance/{logId}": {
+      "schema": { "$ref": "#/entities/PublicAttendanceLog" },
+      "description": "Log real-time presensi terminal Tap ID lintas komputer."
     },
     "/publicRoster/{employeeId}": {
       "schema": { "$ref": "#/entities/PublicRoster" },
-      "description": "Daftar ringkas non-sensitif pegawai terdaftar untuk terminal absensi saat HR tidak login."
+      "description": "Daftar ringkas non-sensitif pegawai terdaftar real-time untuk terminal absensi lintas komputer."
+    },
+    "/authLookup/{usernameKey}": {
+      "schema": { "$ref": "#/entities/AuthLookup" },
+      "description": "Indeks hash autentikasi per-username untuk login Admin & HR lintas komputer."
+    },
+    "/portalSecrets/{secretId}": {
+      "schema": { "$ref": "#/entities/PortalSecret" },
+      "description": "Kunci sinkronisasi HR (tidak dapat dibaca langsung oleh klien)."
     },
     "/workspaceConfigs/{configId}": {
       "schema": { "$ref": "#/entities/WorkspaceConfig" },

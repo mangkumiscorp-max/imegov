@@ -35,21 +35,22 @@ export class ErrorBoundary extends React.Component<
       }
 
       return (
-        <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
-          <div className="max-w-lg w-full bg-white border border-slate-200 p-6">
+        <div className="min-h-screen bg-[#F8F7F4] flex items-center justify-center p-6">
+          <div className="max-w-lg w-full bg-white border-2 border-[#111113] shadow-[8px_8px_0px_#111113] p-8">
             <div className="flex items-start gap-3">
-              <AlertTriangle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+              <AlertTriangle className="w-5 h-5 text-[#d35400] shrink-0 mt-1" />
               <div className="space-y-2">
-                <h2 className="text-base font-semibold text-slate-900">
+                <div className="v1-label">Peringatan Sistem</div>
+                <h2 className="text-xl font-bold text-[#111113]">
                   Gangguan Sistem Terdeteksi
                 </h2>
-                <p className="text-sm text-slate-600 leading-relaxed break-words">
+                <p className="text-sm text-[#111113]/80 leading-relaxed break-words">
                   {friendlyMessage}
                 </p>
                 <button
                   type="button"
                   onClick={() => window.location.reload()}
-                  className="mt-3 inline-flex items-center gap-2 px-3.5 py-2 bg-slate-900 text-white text-xs font-medium hover:bg-slate-800 transition-colors cursor-pointer"
+                  className="mt-4 inline-flex items-center gap-2 px-4 py-2.5 bg-[#111113] text-[#F8F7F4] font-display uppercase tracking-wider text-xs font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
                   Muat Ulang Halaman

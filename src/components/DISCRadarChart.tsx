@@ -14,10 +14,10 @@ const DIM_META: {
   subtitle: string;
   barColor: string;
 }[] = [
-  { key: 'D', label: 'Dominance (D)', subtitle: 'Ketegasan & Pengambilan Keputusan', barColor: '#DC2626' },
-  { key: 'I', label: 'Influence (I)', subtitle: 'Komunikasi Persuasif & Relasi', barColor: '#D97706' },
-  { key: 'S', label: 'Steadiness (S)', subtitle: 'Kesabaran & Stabilitas Layanan', barColor: '#16A34A' },
-  { key: 'C', label: 'Conscientiousness (C)', subtitle: 'Ketelitian & Kepatuhan SOP', barColor: '#0284C7' },
+  { key: 'D', label: 'Dominance (D)', subtitle: 'Ketegasan & Pengambilan Keputusan', barColor: '#d35400' },
+  { key: 'I', label: 'Influence (I)', subtitle: 'Komunikasi Persuasif & Relasi', barColor: '#111113' },
+  { key: 'S', label: 'Steadiness (S)', subtitle: 'Kesabaran & Stabilitas Layanan', barColor: '#404048' },
+  { key: 'C', label: 'Conscientiousness (C)', subtitle: 'Ketelitian & Kepatuhan SOP', barColor: '#71717a' },
 ];
 
 export const DISCProfileBars: React.FC<DISCRadarChartProps> = ({
@@ -37,21 +37,23 @@ export const DISCProfileBars: React.FC<DISCRadarChartProps> = ({
           <div key={dim.key} className="space-y-1.5">
             <div className="flex items-baseline justify-between gap-2">
               <div>
-                <span className="text-xs font-semibold text-slate-900">{dim.label}</span>
+                <span className="font-mono text-xs font-bold uppercase tracking-wider text-[#111113]">
+                  {dim.label}
+                </span>
                 {!compact && (
-                  <span className="text-xs text-slate-500 ml-2">· {dim.subtitle}</span>
+                  <span className="text-xs text-[#111113]/65 ml-2">· {dim.subtitle}</span>
                 )}
               </div>
               <div className="flex items-center gap-3 text-xs font-mono tabular-nums">
                 {adapted !== undefined && natural !== undefined && !compact && (
-                  <span className="text-slate-400">
+                  <span className="text-[#111113]/55">
                     Adaptif {adapted} / Alami {natural}
                   </span>
                 )}
-                <span className="font-semibold text-slate-900 w-9 text-right">{val}%</span>
+                <span className="font-bold text-[#111113] w-9 text-right">{val}%</span>
               </div>
             </div>
-            <div className="h-2.5 w-full bg-slate-100 border border-slate-200 overflow-hidden relative">
+            <div className="h-3 w-full bg-[#F8F7F4] border border-[#111113] overflow-hidden relative">
               <div
                 className="h-full transition-all duration-300"
                 style={{ width: `${val}%`, backgroundColor: dim.barColor }}
@@ -101,7 +103,7 @@ export const DISCSvgLineGraph: React.FC<{
                 y1={y}
                 x2={width - padX}
                 y2={y}
-                stroke={tick === 50 ? '#94A3B8' : '#E2E8F0'}
+                stroke={tick === 50 ? '#111113' : '#d4d4d8'}
                 strokeDasharray={tick === 50 ? '3 3' : undefined}
                 strokeWidth="1"
               />
@@ -109,7 +111,7 @@ export const DISCSvgLineGraph: React.FC<{
                 x={padX - 8}
                 y={y + 3}
                 textAnchor="end"
-                className="fill-slate-400 text-[9px] font-mono"
+                className="fill-[#111113]/60 text-[9px] font-mono"
               >
                 {tick}
               </text>
@@ -121,12 +123,12 @@ export const DISCSvgLineGraph: React.FC<{
           const x = padX + (idx / 3) * plotW;
           return (
             <g key={d}>
-              <line x1={x} y1={padY} x2={x} y2={padY + plotH} stroke="#F1F5F9" strokeWidth="1" />
+              <line x1={x} y1={padY} x2={x} y2={padY + plotH} stroke="#e4e4e7" strokeWidth="1" />
               <text
                 x={x}
                 y={height - 4}
                 textAnchor="middle"
-                className="fill-slate-700 text-[11px] font-semibold font-mono"
+                className="fill-[#111113] text-[11px] font-bold font-mono"
               >
                 {d}
               </text>
@@ -136,33 +138,51 @@ export const DISCSvgLineGraph: React.FC<{
 
         <polyline
           fill="none"
-          stroke="#64748B"
+          stroke="#d35400"
           strokeWidth="1.75"
           strokeDasharray="4 3"
           points={toPolyline(naturalPts)}
         />
         <polyline
           fill="none"
-          stroke="#0F172A"
-          strokeWidth="2.25"
+          stroke="#111113"
+          strokeWidth="2.5"
           points={toPolyline(adaptedPts)}
         />
 
         {naturalPts.map((p) => (
-          <circle key={`n-${p.dim}`} cx={p.x} cy={p.y} r="3.5" fill="#FFFFFF" stroke="#64748B" strokeWidth="1.75" />
+          <rect
+            key={`n-${p.dim}`}
+            x={p.x - 3}
+            y={p.y - 3}
+            width="6"
+            height="6"
+            fill="#FFFFFF"
+            stroke="#d35400"
+            strokeWidth="1.75"
+          />
         ))}
         {adaptedPts.map((p) => (
-          <circle key={`a-${p.dim}`} cx={p.x} cy={p.y} r="4" fill="#0F172A" stroke="#FFFFFF" strokeWidth="1.5" />
+          <rect
+            key={`a-${p.dim}`}
+            x={p.x - 4}
+            y={p.y - 4}
+            width="8"
+            height="8"
+            fill="#111113"
+            stroke="#FFFFFF"
+            strokeWidth="1.5"
+          />
         ))}
       </svg>
 
-      <div className="flex items-center justify-center gap-6 mt-2 text-xs text-slate-600">
+      <div className="flex items-center justify-center gap-6 mt-2 font-mono text-[11px] uppercase tracking-wider text-[#111113]/75">
         <span className="inline-flex items-center gap-2">
-          <span className="w-4 h-0.5 bg-slate-900 inline-block" />
+          <span className="w-4 h-0.5 bg-[#111113] inline-block" />
           Perilaku Adaptif (Kerja)
         </span>
         <span className="inline-flex items-center gap-2">
-          <span className="w-4 h-0.5 border-t-2 border-dashed border-slate-500 inline-block" />
+          <span className="w-4 h-0.5 border-t-2 border-dashed border-[#d35400] inline-block" />
           Kepribadian Alami
         </span>
       </div>

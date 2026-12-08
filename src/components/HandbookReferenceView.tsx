@@ -21,7 +21,7 @@ export const HandbookReferenceView: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      <div className="bg-white border border-slate-200 px-5 py-3 flex flex-wrap items-center gap-1.5">
+      <div className="bg-white border-2 border-[#111113] shadow-[6px_6px_0px_#111113] px-5 py-3.5 flex flex-wrap items-center gap-2">
         {[
           { id: 'ranks', label: '15 Jabatan & Dasi' },
           { id: 'departments', label: '7 Divisi & DISC Ideal' },
@@ -32,10 +32,10 @@ export const HandbookReferenceView: React.FC = () => {
             key={item.id}
             type="button"
             onClick={() => setTab(item.id as RefTab)}
-            className={`px-3.5 py-1.5 text-xs font-semibold cursor-pointer ${
+            className={`px-3.5 py-2 font-mono text-[11px] font-bold uppercase tracking-wider border transition-colors cursor-pointer ${
               tab === item.id
-                ? 'bg-slate-900 text-white'
-                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+                ? 'bg-[#111113] text-[#F8F7F4] border-[#111113]'
+                : 'bg-white text-[#111113] border-[#111113] hover:bg-[#F8F7F4]'
             }`}
           >
             {item.label}
@@ -44,10 +44,10 @@ export const HandbookReferenceView: React.FC = () => {
       </div>
 
       {tab === 'ranks' && (
-        <div className="bg-white border border-slate-200 overflow-x-auto">
+        <div className="bg-white border-2 border-[#111113] shadow-[6px_6px_0px_#111113] overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
-              <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-500 uppercase tracking-wider">
+              <tr className="border-b-2 border-[#111113] bg-[#F8F7F4] font-mono text-[10px] font-bold text-[#111113]/75 uppercase tracking-[0.12em]">
                 <th className="py-2.5 px-4">No</th>
                 <th className="py-2.5 px-3">Jabatan Resmi</th>
                 <th className="py-2.5 px-3">Warna Dasi</th>
@@ -55,29 +55,31 @@ export const HandbookReferenceView: React.FC = () => {
                 <th className="py-2.5 px-4">Tugas Pokok (BAB II §2.2)</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-200 text-xs">
+            <tbody className="divide-y divide-[#111113]/20 text-xs">
               {RANKS.map((rank) => (
-                <tr key={rank.id} className="hover:bg-slate-50/70">
-                  <td className="py-3 px-4 font-mono text-slate-500 tabular-nums">
+                <tr key={rank.id} className="hover:bg-[#F8F7F4]/70">
+                  <td className="py-3 px-4 font-mono font-bold text-[#d35400] tabular-nums">
                     {String(rank.level).padStart(2, '0')}
                   </td>
                   <td className="py-3 px-3">
-                    <div className="font-semibold text-slate-900">{rank.title}</div>
-                    <div className="text-[11px] text-slate-500">{rank.category}</div>
+                    <div className="font-semibold text-[#111113]">{rank.title}</div>
+                    <div className="font-mono text-[10px] uppercase tracking-wider text-[#111113]/55">
+                      {rank.category}
+                    </div>
                   </td>
                   <td className="py-3 px-3">
-                    <span className="inline-flex items-center gap-2 font-medium text-slate-800">
+                    <span className="inline-flex items-center gap-2 font-medium text-[#111113]">
                       <span
-                        className="w-3 h-3 border border-slate-300 shrink-0"
+                        className="w-3 h-3 border border-[#111113] shrink-0"
                         style={{ backgroundColor: rank.tieSwatchHex }}
                       />
                       {rank.tieColor}
                     </span>
                   </td>
-                  <td className="py-3 px-3 font-mono">
+                  <td className="py-3 px-3 font-mono font-semibold text-[#111113]">
                     {rank.brankasAccess ? 'Ya (Catatan Hitam)' : 'Tidak'}
                   </td>
-                  <td className="py-3 px-4 text-slate-600 leading-relaxed max-w-md">
+                  <td className="py-3 px-4 text-[#111113]/75 leading-relaxed max-w-md">
                     {rank.summary}
                   </td>
                 </tr>
@@ -90,29 +92,36 @@ export const HandbookReferenceView: React.FC = () => {
       {tab === 'departments' && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
           {DEPARTMENTS.map((dept) => (
-            <div key={dept.id} className="bg-white border border-slate-200 p-5 space-y-3">
-              <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-3">
+            <div
+              key={dept.id}
+              className="bg-white border-2 border-[#111113] shadow-[6px_6px_0px_#111113] p-5 space-y-3"
+            >
+              <div className="flex items-start justify-between gap-3 border-b-2 border-[#111113] pb-3">
                 <div>
-                  <h3 className="text-sm font-semibold text-slate-900">{dept.name}</h3>
-                  <p className="text-xs text-slate-500">
-                    {dept.indonesianTitle} · Kode Plat {dept.plateCode}
+                  <h3 className="text-base font-bold text-[#111113]">{dept.name}</h3>
+                  <p className="text-xs text-[#111113]/65">
+                    {dept.indonesianTitle} · Kode Plat{' '}
+                    <span className="font-mono font-bold text-[#111113]">{dept.plateCode}</span>
                   </p>
                 </div>
-                <span className="font-mono text-xs font-bold text-slate-900 border border-slate-300 px-2 py-1">
+                <span className="font-mono text-xs font-bold text-[#d35400] border border-[#111113] bg-[#F8F7F4] px-2.5 py-1 shrink-0">
                   {dept.preferredCodes.slice(0, 3).join(' / ')}
                 </span>
               </div>
-              <p className="text-xs text-slate-700 leading-relaxed">{dept.mandate}</p>
+              <p className="text-xs text-[#111113]/80 leading-relaxed">{dept.mandate}</p>
               <div className="space-y-1 text-xs">
-                <div className="font-semibold text-slate-900">Tugas Inti:</div>
-                <ul className="list-disc pl-4 text-slate-600 space-y-0.5">
+                <div className="v1-label">Tugas Inti:</div>
+                <ul className="list-disc pl-4 text-[#111113]/75 space-y-0.5">
                   {dept.coreDuties.map((d, i) => (
                     <li key={i}>{d}</li>
                   ))}
                 </ul>
               </div>
-              <p className="text-xs text-slate-600 bg-slate-50 border border-slate-200 p-2.5">
-                <strong className="text-slate-900">Kesesuaian DISC:</strong> {dept.discFitRationale}
+              <p className="text-xs text-[#111113]/80 bg-[#F8F7F4] border border-[#111113] p-3">
+                <strong className="text-[#111113] font-mono uppercase text-[10px]">
+                  Kesesuaian DISC:
+                </strong>{' '}
+                {dept.discFitRationale}
               </p>
             </div>
           ))}
@@ -121,84 +130,87 @@ export const HandbookReferenceView: React.FC = () => {
 
       {tab === 'sop' && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          <section className="bg-white border border-slate-200">
-            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center gap-2">
-              <Radio className="w-4 h-4 text-slate-700" />
-              <h3 className="text-sm font-semibold text-slate-900">
+          <section className="bg-white border-2 border-[#111113] shadow-[6px_6px_0px_#111113]">
+            <div className="px-5 py-3.5 border-b-2 border-[#111113] flex items-center gap-2">
+              <Radio className="w-4 h-4 text-[#d35400]" />
+              <h3 className="text-base font-bold text-[#111113]">
                 Frekuensi Radio Resmi (BAB IV §4.2)
               </h3>
             </div>
-            <div className="divide-y divide-slate-100 text-xs">
+            <div className="divide-y divide-[#111113]/20 text-xs">
               {SOP_REFERENCE.radioChannels.map((r) => (
                 <div key={r.channel} className="px-5 py-3 flex items-start gap-4">
-                  <span className="font-mono font-bold text-slate-900 w-10 shrink-0 tabular-nums">
+                  <span className="font-mono font-bold text-[#d35400] w-12 shrink-0 tabular-nums">
                     CH {r.channel}
                   </span>
                   <div>
-                    <div className="font-semibold text-slate-900">{r.label}</div>
-                    <div className="text-slate-600 mt-0.5">{r.scope}</div>
+                    <div className="font-bold text-[#111113]">{r.label}</div>
+                    <div className="text-[#111113]/70 mt-0.5">{r.scope}</div>
                   </div>
                 </div>
               ))}
             </div>
           </section>
 
-          <section className="bg-white border border-slate-200">
-            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center gap-2">
-              <ShieldAlert className="w-4 h-4 text-red-600" />
-              <h3 className="text-sm font-semibold text-slate-900">
+          <section className="bg-white border-2 border-[#111113] shadow-[6px_6px_0px_#111113]">
+            <div className="px-5 py-3.5 border-b-2 border-[#111113] flex items-center gap-2">
+              <ShieldAlert className="w-4 h-4 text-[#b91c1c]" />
+              <h3 className="text-base font-bold text-[#111113]">
                 Protokol Panic Button (BAB IV §4.7)
               </h3>
             </div>
-            <div className="divide-y divide-slate-100 text-xs">
+            <div className="divide-y divide-[#111113]/20 text-xs">
               {SOP_REFERENCE.panicButtons.map((p) => (
                 <div key={p.code} className="px-5 py-3 space-y-1">
-                  <div className="font-mono font-bold text-slate-900">
-                    {p.code} — <span className="font-sans font-semibold">{p.severity}</span>
+                  <div className="font-mono font-bold text-[#111113]">
+                    {p.code} — <span className="font-sans font-bold text-[#b91c1c]">{p.severity}</span>
                   </div>
-                  <p className="text-slate-600 leading-relaxed">{p.action}</p>
+                  <p className="text-[#111113]/75 leading-relaxed">{p.action}</p>
                 </div>
               ))}
             </div>
           </section>
 
-          <section className="bg-white border border-slate-200">
-            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center gap-2">
-              <Shirt className="w-4 h-4 text-slate-700" />
-              <h3 className="text-sm font-semibold text-slate-900">
+          <section className="bg-white border-2 border-[#111113] shadow-[6px_6px_0px_#111113]">
+            <div className="px-5 py-3.5 border-b-2 border-[#111113] flex items-center gap-2">
+              <Shirt className="w-4 h-4 text-[#d35400]" />
+              <h3 className="text-base font-bold text-[#111113]">
                 Jadwal Pakaian Dinas Harian (BAB IV §4.3)
               </h3>
             </div>
-            <div className="divide-y divide-slate-100 text-xs">
+            <div className="divide-y divide-[#111113]/20 text-xs">
               {SOP_REFERENCE.dressCodes.map((d) => (
                 <div key={d.days} className="px-5 py-3 space-y-0.5">
-                  <div className="font-semibold text-slate-900">
+                  <div className="font-bold text-[#111113]">
                     {d.days} · {d.attire}
                   </div>
-                  <p className="text-slate-600">{d.rule}</p>
+                  <p className="text-[#111113]/70">{d.rule}</p>
                 </div>
               ))}
             </div>
           </section>
 
-          <section className="bg-white border border-slate-200">
-            <div className="px-5 py-3.5 border-b border-slate-200">
-              <h3 className="text-sm font-semibold text-slate-900">
+          <section className="bg-white border-2 border-[#111113] shadow-[6px_6px_0px_#111113]">
+            <div className="px-5 py-3.5 border-b-2 border-[#111113]">
+              <h3 className="text-base font-bold text-[#111113]">
                 Klasifikasi Pelanggaran Kode Etik (BAB III)
               </h3>
             </div>
-            <div className="divide-y divide-slate-100 text-xs">
+            <div className="divide-y divide-[#111113]/20 text-xs">
               {SOP_REFERENCE.ethicsThresholds.map((e) => (
                 <div key={e.category} className="px-5 py-3 space-y-0.5">
-                  <div className="font-semibold text-slate-900">
+                  <div className="font-bold text-[#111113]">
                     Pelanggaran {e.category} ·{' '}
-                    <span className="font-mono">{e.points}</span>
+                    <span className="font-mono text-[#d35400]">{e.points}</span>
                   </div>
-                  <p className="text-slate-600">{e.consequence}</p>
+                  <p className="text-[#111113]/70">{e.consequence}</p>
                 </div>
               ))}
-              <div className="px-5 py-3 bg-slate-50 text-slate-700">
-                <strong>Pasal 4 Pemutihan:</strong> Poin pelanggaran dapat diputihkan apabila pegawai menuntaskan misi atau tugas khusus atasan dan memperoleh Apresiasi.
+              <div className="px-5 py-3 bg-[#F8F7F4] text-[#111113]/85">
+                <strong className="text-[#111113] font-mono uppercase text-[11px]">
+                  Pasal 4 Pemutihan:
+                </strong>{' '}
+                Poin pelanggaran dapat diputihkan apabila pegawai menuntaskan misi atau tugas khusus atasan dan memperoleh Apresiasi.
               </div>
             </div>
           </section>
@@ -206,14 +218,14 @@ export const HandbookReferenceView: React.FC = () => {
       )}
 
       {tab === 'resign' && (
-        <div className="bg-white border border-slate-200 p-6 max-w-3xl space-y-6">
+        <div className="bg-white border-2 border-[#111113] shadow-[6px_6px_0px_#111113] p-6 max-w-3xl space-y-6">
           <div className="flex items-start gap-3">
-            <Calculator className="w-5 h-5 text-slate-700 shrink-0 mt-0.5" />
+            <Calculator className="w-5 h-5 text-[#d35400] shrink-0 mt-0.5" />
             <div>
-              <h2 className="text-base font-semibold text-slate-900">
+              <h2 className="text-lg font-bold text-[#111113]">
                 Kalkulator Prosedur Pengunduran Diri, Denda &amp; Pesangon (BAB V §5.4)
               </h2>
-              <p className="text-xs text-slate-600 mt-0.5">
+              <p className="text-xs text-[#111113]/70 mt-0.5">
                 Hitung masa pemberitahuan (notice period), bebas denda (&ge;2 bulan), pesangon 1.5x per 3 bulan masa dinas, serta hak hibah kendaraan dinas (&ge;6 bulan).
               </p>
             </div>
@@ -221,11 +233,11 @@ export const HandbookReferenceView: React.FC = () => {
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
             <div>
-              <label className="block font-semibold text-slate-700 mb-1.5">Jabatan Terakhir</label>
+              <label className="block v1-label mb-1.5">Jabatan Terakhir</label>
               <select
                 value={calcRankId}
                 onChange={(e) => setCalcRankId(e.target.value as RankId)}
-                className="w-full px-3 py-2 border border-slate-300 bg-white text-sm text-slate-900"
+                className="w-full px-3 py-2 border border-[#111113] bg-white font-mono text-xs text-[#111113]"
               >
                 {[...RANKS].reverse().map((r) => (
                   <option key={r.id} value={r.id}>
@@ -236,9 +248,7 @@ export const HandbookReferenceView: React.FC = () => {
             </div>
 
             <div>
-              <label className="block font-semibold text-slate-700 mb-1.5">
-                Lama Masa Dinas (Bulan)
-              </label>
+              <label className="block v1-label mb-1.5">Lama Masa Dinas (Bulan)</label>
               <input
                 type="number"
                 min={0}
@@ -246,36 +256,36 @@ export const HandbookReferenceView: React.FC = () => {
                 step={0.5}
                 value={tenureMonths}
                 onChange={(e) => setTenureMonths(Number(e.target.value))}
-                className="w-full px-3 py-2 border border-slate-300 font-mono text-sm text-slate-900"
+                className="w-full px-3 py-2 border border-[#111113] bg-white font-mono text-sm text-[#111113]"
               />
             </div>
 
             <div>
-              <label className="block font-semibold text-slate-700 mb-1.5">
-                Gaji Pokok Acuan ($)
-              </label>
+              <label className="block v1-label mb-1.5">Gaji Pokok Acuan ($)</label>
               <input
                 type="number"
                 min={0}
                 step={1000}
                 value={baseSalary}
                 onChange={(e) => setBaseSalary(Number(e.target.value))}
-                className="w-full px-3 py-2 border border-slate-300 font-mono text-sm text-slate-900"
+                className="w-full px-3 py-2 border border-[#111113] bg-white font-mono text-sm text-[#111113]"
               />
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 border-t border-slate-200 pt-5 text-xs">
-            <div className="border border-slate-200 p-4 space-y-1">
-              <div className="text-slate-500">Wajib Pemberitahuan (Notice Period)</div>
-              <div className="text-base font-bold text-slate-900">{selectedRank.resignNotice}</div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 border-t-2 border-[#111113] pt-5 text-xs">
+            <div className="border border-[#111113] bg-[#F8F7F4] p-4 space-y-1">
+              <div className="v1-label">Wajib Pemberitahuan (Notice Period)</div>
+              <div className="font-display text-lg font-bold text-[#111113]">
+                {selectedRank.resignNotice}
+              </div>
             </div>
 
-            <div className="border border-slate-200 p-4 space-y-1">
-              <div className="text-slate-500">Status Denda Resign Dini</div>
+            <div className="border border-[#111113] bg-[#F8F7F4] p-4 space-y-1">
+              <div className="v1-label">Status Denda Resign Dini</div>
               <div
-                className={`text-base font-bold ${
-                  isEarlyResign ? 'text-red-700' : 'text-emerald-700'
+                className={`font-display text-lg font-bold ${
+                  isEarlyResign ? 'text-[#b91c1c]' : 'text-[#15803d]'
                 }`}
               >
                 {isEarlyResign
@@ -284,16 +294,16 @@ export const HandbookReferenceView: React.FC = () => {
               </div>
             </div>
 
-            <div className="border border-slate-200 p-4 space-y-1">
-              <div className="text-slate-500">Estimasi Pesangon (1.5x / 3 Bulan)</div>
-              <div className="text-base font-bold font-mono text-slate-900 tabular-nums">
+            <div className="border border-[#111113] bg-[#F8F7F4] p-4 space-y-1">
+              <div className="v1-label">Estimasi Pesangon (1.5x / 3 Bulan)</div>
+              <div className="font-display text-lg font-bold text-[#111113] tabular-nums">
                 ${severanceEstimate.toLocaleString('en-US')} ({completedThreeMonthBlocks} siklus)
               </div>
             </div>
 
-            <div className="border border-slate-200 p-4 space-y-1">
-              <div className="text-slate-500">Hak Kepemilikan Kendaraan Dinas</div>
-              <div className="text-base font-bold text-slate-900">
+            <div className="border border-[#111113] bg-[#F8F7F4] p-4 space-y-1">
+              <div className="v1-label">Hak Kepemilikan Kendaraan Dinas</div>
+              <div className="font-display text-lg font-bold text-[#111113]">
                 {vehicleEligible
                   ? 'Memenuhi Syarat (≥ 6 bulan masa dinas)'
                   : 'Belum Memenuhi Syarat (< 6 bulan)'}

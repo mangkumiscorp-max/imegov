@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   collection,
   deleteDoc,
@@ -7,10 +7,13 @@ import {
   limit,
   onSnapshot,
   query,
+  runTransaction,
+  serverTimestamp,
   setDoc,
   Timestamp,
   updateDoc,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 import {
   BookOpen,
@@ -25,7 +28,6 @@ import {
   LogOut,
   Menu,
   RefreshCw,
-  ShieldCheck,
   Users,
   X,
 } from 'lucide-react';
@@ -57,6 +59,7 @@ import {
   findExistingHrSpreadsheet,
   LiveSheetSnapshot,
   parseHrAccountsFromSheetRows,
+  parsePegawaiRowsToEmployees,
   pullSpreadsheetLiveData,
   SPREADSHEET_TITLE,
   SpreadsheetInfo,
@@ -78,6 +81,16 @@ import {
   RankId,
   WorkspaceSheetConfig,
 } from './types/hr';
+import {
+  createLocalClientToken,
+  decodeLocalClientToken,
+  fetchAuthLookupFromFirestore,
+  getDeterministicPortalSyncKey,
+  hashPasswordScryptClient,
+  makeUniqueId,
+  safeFetchJson,
+  verifyScryptHashClient,
+} from './utils/portalAuth';
 import { User } from 'firebase/auth';
 
 type ActiveSection =
@@ -113,8 +126,8 @@ const ALL_NAV_ITEMS: {
   },
   {
     id: 'attendance',
-    label: 'Tap ID & Absensi',
-    breadcrumb: 'Terminal Tap ID Government & Presensi Pegawai',
+    label: 'Absensi Goverment',
+    breadcrumb: 'Absensi Goverment & Presensi Pegawai',
     icon: CreditCard,
   },
   {
@@ -150,15 +163,51 @@ const ALL_NAV_ITEMS: {
   },
 ];
 
+const STORAGE_KEYS = {
+  sessionToken: 'sa_hr_session_token',
+  sessionUser: 'sa_hr_session_user',
+  portalSyncKey: 'sa_hr_portal_sync_key',
+  workspaceOwnerUid: 'sa_hr_workspace_owner_uid',
+  terminalLocked: 'sa_hr_terminal_locked',
+} as const;
+
+function readStoredString(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function readStoredJson<T>(key: string): T | null {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return null;
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
 function PortalShell() {
-  // Firebase + Google Drive OAuth state
+  // Firebase + Google Drive OAuth state (Google OAuth accessToken stays strictly in-memory)
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [accessToken, setAccessToken] = useState<string | null>(null);
   const [authReady, setAuthReady] = useState(false);
 
-  // Server Password Session state (strictly in-memory Bearer token)
-  const [sessionToken, setSessionToken] = useState<string | null>(null);
-  const [sessionUser, setSessionUser] = useState<AuthSessionUser | null>(null);
+  // Persisted Portal Password Session state (never Google OAuth token)
+  const [sessionToken, setSessionToken] = useState<string | null>(() =>
+    readStoredString(STORAGE_KEYS.sessionToken)
+  );
+  const [sessionUser, setSessionUser] = useState<AuthSessionUser | null>(() =>
+    readStoredJson<AuthSessionUser>(STORAGE_KEYS.sessionUser)
+  );
+  const [portalSyncKey, setPortalSyncKey] = useState<string | null>(() =>
+    readStoredString(STORAGE_KEYS.portalSyncKey)
+  );
+  const [workspaceOwnerUid, setWorkspaceOwnerUid] = useState<string>(
+    () => readStoredString(STORAGE_KEYS.workspaceOwnerUid) || 'workspace_mirror'
+  );
   const [authStatus, setAuthStatus] = useState<AuthServerStatus>({
     adminClaimed: false,
     hasEnvAdminPasscode: false,
@@ -175,18 +224,22 @@ function PortalShell() {
   const [authError, setAuthError] = useState<string | null>(null);
   const [signingIn, setSigningIn] = useState(false);
 
-  const [terminalLockedMode, setTerminalLockedMode] = useState(false);
+  const [terminalLockedMode, setTerminalLockedMode] = useState<boolean>(
+    () => readStoredString(STORAGE_KEYS.terminalLocked) === 'true'
+  );
   const [activeSection, setActiveSection] = useState<ActiveSection>('dashboard');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [selectedCareerEmployeeId, setSelectedCareerEmployeeId] = useState<string | null>(null);
 
-  // Data state
-  const [employees, setEmployees] = useState<EmployeeRecord[]>([]);
-  const [assessments, setAssessments] = useState<SavedAssessmentSession[]>([]);
-  const [attendanceLogs, setAttendanceLogs] = useState<AttendanceRecord[]>([]);
+  // Raw Firestore & Mirror streams
+  const [rawEmployees, setRawEmployees] = useState<EmployeeRecord[]>([]);
+  const [rawAssessments, setRawAssessments] = useState<SavedAssessmentSession[]>([]);
+  const [rawOfficialAttendance, setRawOfficialAttendance] = useState<AttendanceRecord[]>([]);
+  const [rawPublicAttendance, setRawPublicAttendance] = useState<AttendanceRecord[]>([]);
   const [hrAccounts, setHrAccounts] = useState<HrAccountCredential[]>([]);
   const [workspaceConfig, setWorkspaceConfig] = useState<WorkspaceSheetConfig | null>(null);
   const [dataLoading, setDataLoading] = useState(false);
+  const [hrFirestoreFallback, setHrFirestoreFallback] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
   // Google Drive & Sheets Sync state
@@ -199,21 +252,152 @@ function PortalShell() {
   const [autoOpenedDrive, setAutoOpenedDrive] = useState(false);
   const [claimedAdminHashDraft, setClaimedAdminHashDraft] = useState<string | null>(null);
 
-  const fetchAuthStatus = useCallback(async () => {
+  const reconcilingPublicRef = useRef(false);
+  const syncedPortalSecretRef = useRef<string | null>(null);
+  const hasRunBackfillRef = useRef(false);
+
+  const persistPortalSession = useCallback(
+    (token: string, user: AuthSessionUser, syncKey?: string, ownerUid?: string) => {
+      setSessionToken(token);
+      setSessionUser(user);
+      if (syncKey) setPortalSyncKey(syncKey);
+      if (ownerUid) setWorkspaceOwnerUid(ownerUid);
+      try {
+        window.localStorage.setItem(STORAGE_KEYS.sessionToken, token);
+        window.localStorage.setItem(STORAGE_KEYS.sessionUser, JSON.stringify(user));
+        if (syncKey) window.localStorage.setItem(STORAGE_KEYS.portalSyncKey, syncKey);
+        if (ownerUid) window.localStorage.setItem(STORAGE_KEYS.workspaceOwnerUid, ownerUid);
+      } catch {
+        // ignore storage quota errors
+      }
+    },
+    []
+  );
+
+  const clearPortalSession = useCallback(() => {
+    setSessionToken(null);
+    setSessionUser(null);
+    setPortalSyncKey(null);
+    setTerminalLockedMode(false);
+    setHrFirestoreFallback(false);
+    hasRunBackfillRef.current = false;
     try {
-      const res = await fetch('/api/auth/status');
-      if (res.ok) {
-        const data = (await res.json()) as AuthServerStatus;
-        setAuthStatus(data);
+      window.localStorage.removeItem(STORAGE_KEYS.sessionToken);
+      window.localStorage.removeItem(STORAGE_KEYS.sessionUser);
+      window.localStorage.removeItem(STORAGE_KEYS.portalSyncKey);
+      window.localStorage.removeItem(STORAGE_KEYS.workspaceOwnerUid);
+      window.localStorage.removeItem(STORAGE_KEYS.terminalLocked);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      if (sessionUser && terminalLockedMode) {
+        window.localStorage.setItem(STORAGE_KEYS.terminalLocked, 'true');
+      } else {
+        window.localStorage.removeItem(STORAGE_KEYS.terminalLocked);
       }
     } catch {
-      // ignore transient network check
+      // ignore
+    }
+  }, [sessionUser, terminalLockedMode]);
+
+  const fetchAuthStatus = useCallback(async () => {
+    const res = await safeFetchJson<AuthServerStatus>('/api/auth/status');
+    if (res.ok && res.json) {
+      setAuthStatus(res.json);
+      return;
+    }
+    if (res.apiUnavailable) {
+      const fsAdmin = await fetchAuthLookupFromFirestore('admin');
+      setAuthStatus((prev) => ({
+        ...prev,
+        adminClaimed: Boolean(
+          fsAdmin &&
+            fsAdmin.active === true &&
+            fsAdmin.role === 'admin' &&
+            fsAdmin.passwordHash?.startsWith('scrypt$')
+        ),
+      }));
     }
   }, []);
 
   useEffect(() => {
     fetchAuthStatus();
   }, [fetchAuthStatus]);
+
+  // Verify persisted portal session on startup (supports server API, Netlify Functions, and static Netlify fallback)
+  useEffect(() => {
+    if (!sessionToken) return;
+    let cancelled = false;
+
+    (async () => {
+      if (sessionToken.endsWith('.localclient')) {
+        const localUser = decodeLocalClientToken(sessionToken);
+        if (!localUser) {
+          if (!cancelled) clearPortalSession();
+          return;
+        }
+        const fsAcc = await fetchAuthLookupFromFirestore(localUser.username);
+        if (localUser.role === 'hr' && fsAcc && fsAcc.active === false) {
+          if (!cancelled) clearPortalSession();
+          return;
+        }
+        const syncKey = portalSyncKey || (await getDeterministicPortalSyncKey());
+        if (!cancelled) {
+          persistPortalSession(
+            sessionToken,
+            localUser,
+            syncKey,
+            fsAcc?.ownerUid || workspaceOwnerUid
+          );
+        }
+        return;
+      }
+
+      const res = await safeFetchJson<{
+        user?: AuthSessionUser;
+        portalSyncKey?: string;
+        workspaceOwnerUid?: string;
+      }>('/api/auth/session', {
+        headers: { Authorization: `Bearer ${sessionToken}` },
+      });
+
+      if (cancelled) return;
+      if (res.status === 401) {
+        clearPortalSession();
+        return;
+      }
+      if (res.ok && res.json?.user) {
+        persistPortalSession(
+          sessionToken,
+          res.json.user,
+          res.json.portalSyncKey,
+          res.json.workspaceOwnerUid
+        );
+        return;
+      }
+      if (res.apiUnavailable && !portalSyncKey) {
+        const syncKey = await getDeterministicPortalSyncKey();
+        if (!cancelled && sessionUser) {
+          persistPortalSession(sessionToken, sessionUser, syncKey, workspaceOwnerUid);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    sessionToken,
+    sessionUser,
+    portalSyncKey,
+    workspaceOwnerUid,
+    clearPortalSession,
+    persistPortalSession,
+  ]);
 
   useEffect(() => {
     const unsub = initAuth((fbUser, token) => {
@@ -223,6 +407,7 @@ function PortalShell() {
         setLiveSnapshot(null);
         setAutoOpenedDrive(false);
         setDriveAutoSyncConfirmed(false);
+        syncedPortalSecretRef.current = null;
       }
       setAuthReady(true);
     });
@@ -231,6 +416,53 @@ function PortalShell() {
 
   const isAdminSession = sessionUser?.role === 'admin';
   const uid = firebaseUser?.uid ?? null;
+
+  // Derived employees & attendanceLogs merging official Firestore + real-time publicAttendance
+  const pendingHoursByEmpId = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const log of rawPublicAttendance) {
+      if (!log.reconciled && log.status === 'completed' && log.employeeId) {
+        const prev = map.get(log.employeeId) ?? 0;
+        map.set(log.employeeId, Number((prev + (Number(log.durationHours) || 0)).toFixed(2)));
+      }
+    }
+    return map;
+  }, [rawPublicAttendance]);
+
+  const employees = useMemo(() => {
+    return rawEmployees
+      .map((emp) => {
+        const extra = pendingHoursByEmpId.get(emp.id) ?? 0;
+        if (extra <= 0) return emp;
+        return {
+          ...emp,
+          weeklyDutyHours: Math.min(168, Number(((emp.weeklyDutyHours || 0) + extra).toFixed(2))),
+        };
+      })
+      .sort((a, b) => a.fullName.localeCompare(b.fullName));
+  }, [rawEmployees, pendingHoursByEmpId]);
+
+  const attendanceLogs = useMemo(() => {
+    const byId = new Map<string, AttendanceRecord>();
+    for (const log of rawOfficialAttendance) {
+      byId.set(log.id, log);
+    }
+    for (const pub of rawPublicAttendance) {
+      if (!pub.reconciled) {
+        const existing = byId.get(pub.id);
+        if (!existing || (existing.status === 'on_duty' && pub.status === 'completed')) {
+          byId.set(pub.id, pub);
+        }
+      } else if (!byId.has(pub.id)) {
+        byId.set(pub.id, pub);
+      }
+    }
+    return Array.from(byId.values()).sort((a, b) =>
+      b.clockInIso.localeCompare(a.clockInIso)
+    );
+  }, [rawOfficialAttendance, rawPublicAttendance]);
+
+  const assessments = rawAssessments;
 
   const navItems = useMemo(() => {
     return ALL_NAV_ITEMS.filter((item) => !item.adminOnly || isAdminSession);
@@ -282,125 +514,189 @@ function PortalShell() {
     []
   );
 
-  const loadPublicTerminalData = useCallback(async () => {
-    try {
-      const res = await fetch('/api/public/terminal-data');
-      if (!res.ok) return;
-      const data = (await res.json()) as {
-        employees?: Array<{
-          id: string;
-          nip: string;
-          fullName: string;
-          rankId?: string;
-          departmentId?: string | null;
-          weeklyDutyHours?: number;
-        }>;
-        attendanceLogs?: AttendanceRecord[];
-      };
+  // Authenticated session controls all roster & attendance access
 
-      let rosterList = Array.isArray(data.employees)
-        ? data.employees.map(toEmployeeFromPublicRoster)
-        : [];
 
-      if (rosterList.length === 0) {
-        try {
-          const snap = await getDocs(query(collection(db, 'publicRoster'), limit(200)));
-          if (!snap.empty) {
-            const firestoreRoster = snap.docs.map((d) => {
-              const raw = d.data() as {
-                nip: string;
-                fullName: string;
-                rankId?: string;
-                departmentId?: string | null;
-                weeklyDutyHours?: number;
-                ownerUid?: string;
-              };
-              return {
-                id: d.id,
-                nip: raw.nip,
-                fullName: raw.fullName,
-                rankId: raw.rankId || 'intern',
-                departmentId: raw.departmentId ?? null,
-                weeklyDutyHours:
-                  typeof raw.weeklyDutyHours === 'number' ? raw.weeklyDutyHours : 0,
-                ownerUid: raw.ownerUid || 'workspace_mirror',
-              };
-            });
-            const bootRes = await fetch('/api/public/bootstrap-roster', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ employees: firestoreRoster }),
-            });
-            if (bootRes.ok) {
-              const bootData = (await bootRes.json()) as {
-                employees?: Array<{
-                  id: string;
-                  nip: string;
-                  fullName: string;
-                  rankId?: string;
-                  departmentId?: string | null;
-                  weeklyDutyHours?: number;
-                }>;
-              };
-              if (Array.isArray(bootData.employees)) {
-                rosterList = bootData.employees.map(toEmployeeFromPublicRoster);
+  // Real-time stream 1: publicAttendance (always live so employees can Tap ID even when Admin/HR is logged out)
+  useEffect(() => {
+    if (!authReady) return;
+    const pubAttQuery = query(
+      collection(db, 'publicAttendance'),
+      where('visibility', '==', 'public'),
+      limit(500)
+    );
+    const unsub = onSnapshot(
+      pubAttQuery,
+      (snapshot) => {
+        const list = snapshot.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<AttendanceRecord, 'id'>),
+        }));
+        setRawPublicAttendance(list);
+      },
+      (err) => {
+        console.warn('publicAttendance listener warning:', err);
+      }
+    );
+    return unsub;
+  }, [authReady]);
+
+  // Real-time stream 2: Public Kiosk / Terminal Locked Mode -> Firestore publicRoster (no login required for attendance)
+  useEffect(() => {
+    if (!authReady || (sessionUser && !terminalLockedMode)) return;
+
+    const rosterQuery = query(
+      collection(db, 'publicRoster'),
+      where('visibility', '==', 'public'),
+      limit(500)
+    );
+    const unsubRoster = onSnapshot(
+      rosterQuery,
+      (snapshot) => {
+        const list = snapshot.docs.map((d) => {
+          const raw = d.data() as {
+            nip: string;
+            fullName: string;
+            rankId?: string;
+            departmentId?: string | null;
+            weeklyDutyHours?: number;
+            ownerUid?: string;
+          };
+          return toEmployeeFromPublicRoster({
+            id: d.id,
+            nip: raw.nip,
+            fullName: raw.fullName,
+            rankId: raw.rankId,
+            departmentId: raw.departmentId,
+            weeklyDutyHours: raw.weeklyDutyHours,
+            ownerUid: raw.ownerUid,
+          });
+        });
+        if (list.length > 0) {
+          setRawEmployees(list);
+        } else {
+          safeFetchJson<{
+            employees?: Array<{
+              id: string;
+              nip: string;
+              fullName: string;
+              rankId?: string;
+              departmentId?: string | null;
+              weeklyDutyHours?: number;
+            }>;
+            attendanceLogs?: AttendanceRecord[];
+          }>('/api/public/terminal-data').then((res) => {
+            if (res.ok && res.json) {
+              if (Array.isArray(res.json.employees) && res.json.employees.length > 0) {
+                setRawEmployees(res.json.employees.map(toEmployeeFromPublicRoster));
+              }
+              if (Array.isArray(res.json.attendanceLogs) && res.json.attendanceLogs.length > 0) {
+                setRawOfficialAttendance((prev) =>
+                  prev.length === 0 ? res.json!.attendanceLogs! : prev
+                );
               }
             }
-          }
-        } catch {
-          // ignore if publicRoster not yet populated
+          });
         }
+      },
+      (err) => {
+        console.warn('publicRoster listener warning:', err);
       }
+    );
 
-      rosterList.sort((a, b) => a.fullName.localeCompare(b.fullName));
-      setEmployees(rosterList);
-      if (Array.isArray(data.attendanceLogs)) {
-        setAttendanceLogs(data.attendanceLogs);
-      }
-    } catch {
-      // ignore transient network check
-    }
-  }, [toEmployeeFromPublicRoster]);
+    return () => {
+      unsubRoster();
+    };
+  }, [authReady, sessionUser, terminalLockedMode, toEmployeeFromPublicRoster]);
 
-  // Public unauthenticated Tap ID Terminal loading & polling
+  // Real-time stream 3: Admin Firestore collections (works with Google Auth OR password-only via syncKey across 30 concurrent users)
   useEffect(() => {
-    if (!authReady || sessionUser) return;
-    loadPublicTerminalData();
-    const timer = window.setInterval(() => {
-      loadPublicTerminalData();
-    }, 8000);
-    return () => window.clearInterval(timer);
-  }, [authReady, sessionUser, loadPublicTerminalData]);
+    if (!authReady || !isAdminSession) return;
 
-  // Admin: subscribe to Firestore collections when Google Auth is active
-  useEffect(() => {
-    if (!authReady || !uid || !isAdminSession) {
-      if (isAdminSession && !uid && sessionToken) {
-        // Admin logged in via password only so far — pull mirror from server
-        fetch('/api/hr/workspace-data', {
-          headers: { Authorization: `Bearer ${sessionToken}` },
-        })
-          .then((r) => (r.ok ? r.json() : null))
-          .then((data) => {
-            if (data) {
-              setEmployees((data.employees as EmployeeRecord[]) || []);
-              setAttendanceLogs((data.attendanceLogs as AttendanceRecord[]) || []);
-              setAssessments((data.assessments as SavedAssessmentSession[]) || []);
-            }
-          })
-          .catch(() => {});
+    const logListenerError = (err: unknown, path: string) => {
+      try {
+        handleFirestoreError(err, OperationType.LIST, path);
+      } catch (wrapped) {
+        console.error(wrapped);
+        setActionError(
+          `Koneksi real-time ke ${path} terkendala izin Firestore. Pastikan Admin sudah menghubungkan Google Drive Admin minimal sekali.`
+        );
       }
-      setDataLoading(false);
-      return;
+    };
+
+    if (!uid) {
+      if (!portalSyncKey) {
+        setDataLoading(false);
+        return;
+      }
+      setDataLoading(true);
+      const unsubEmp = onSnapshot(
+        query(collection(db, 'employees'), where('syncKey', '==', portalSyncKey), limit(500)),
+        (snapshot) => {
+          setRawEmployees(
+            snapshot.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<EmployeeRecord, 'id'>),
+            }))
+          );
+          setDataLoading(false);
+        },
+        () => {
+          setDataLoading(false);
+          if (sessionToken) {
+            safeFetchJson<{
+              employees?: EmployeeRecord[];
+              attendanceLogs?: AttendanceRecord[];
+              assessments?: SavedAssessmentSession[];
+            }>('/api/hr/workspace-data', {
+              headers: { Authorization: `Bearer ${sessionToken}` },
+            }).then((r) => {
+              if (r.ok && r.json) {
+                setRawEmployees(r.json.employees || []);
+                setRawOfficialAttendance(r.json.attendanceLogs || []);
+                setRawAssessments(r.json.assessments || []);
+              }
+            });
+          }
+        }
+      );
+
+      const unsubAssess = onSnapshot(
+        query(collection(db, 'assessments'), where('syncKey', '==', portalSyncKey), limit(200)),
+        (snapshot) => {
+          setRawAssessments(
+            snapshot.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<SavedAssessmentSession, 'id'>),
+            }))
+          );
+        },
+        () => {}
+      );
+
+      const unsubAtt = onSnapshot(
+        query(collection(db, 'attendanceLogs'), where('syncKey', '==', portalSyncKey), limit(500)),
+        (snapshot) => {
+          setRawOfficialAttendance(
+            snapshot.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<AttendanceRecord, 'id'>),
+            }))
+          );
+        },
+        () => {}
+      );
+
+      return () => {
+        unsubEmp();
+        unsubAssess();
+        unsubAtt();
+      };
     }
 
     setDataLoading(true);
 
-    const empQuery = query(
-      collection(db, 'employees'),
-      where('ownerUid', '==', uid),
-      limit(200)
-    );
+    const empQuery = query(collection(db, 'employees'), limit(500));
     const unsubEmployees = onSnapshot(
       empQuery,
       (snapshot) => {
@@ -408,18 +704,16 @@ function PortalShell() {
           id: d.id,
           ...(d.data() as Omit<EmployeeRecord, 'id'>),
         }));
-        list.sort((a, b) => a.fullName.localeCompare(b.fullName));
-        setEmployees(list);
+        setRawEmployees(list);
         setDataLoading(false);
       },
-      (error) => handleFirestoreError(error, OperationType.LIST, 'employees')
+      (error) => {
+        setDataLoading(false);
+        logListenerError(error, 'employees');
+      }
     );
 
-    const assessQuery = query(
-      collection(db, 'assessments'),
-      where('ownerUid', '==', uid),
-      limit(100)
-    );
+    const assessQuery = query(collection(db, 'assessments'), limit(200));
     const unsubAssessments = onSnapshot(
       assessQuery,
       (snapshot) => {
@@ -427,16 +721,12 @@ function PortalShell() {
           id: d.id,
           ...(d.data() as Omit<SavedAssessmentSession, 'id'>),
         }));
-        setAssessments(list);
+        setRawAssessments(list);
       },
-      (error) => handleFirestoreError(error, OperationType.LIST, 'assessments')
+      (error) => logListenerError(error, 'assessments')
     );
 
-    const attQuery = query(
-      collection(db, 'attendanceLogs'),
-      where('ownerUid', '==', uid),
-      limit(200)
-    );
+    const attQuery = query(collection(db, 'attendanceLogs'), limit(500));
     const unsubAttendance = onSnapshot(
       attQuery,
       (snapshot) => {
@@ -444,17 +734,12 @@ function PortalShell() {
           id: d.id,
           ...(d.data() as Omit<AttendanceRecord, 'id'>),
         }));
-        list.sort((a, b) => b.clockInIso.localeCompare(a.clockInIso));
-        setAttendanceLogs(list);
+        setRawOfficialAttendance(list);
       },
-      (error) => handleFirestoreError(error, OperationType.LIST, 'attendanceLogs')
+      (error) => logListenerError(error, 'attendanceLogs')
     );
 
-    const hrQuery = query(
-      collection(db, 'hrAccounts'),
-      where('ownerUid', '==', uid),
-      limit(100)
-    );
+    const hrQuery = query(collection(db, 'hrAccounts'), limit(100));
     const unsubHr = onSnapshot(
       hrQuery,
       (snapshot) => {
@@ -465,7 +750,7 @@ function PortalShell() {
         list.sort((a, b) => a.username.localeCompare(b.username));
         setHrAccounts(list);
       },
-      (error) => handleFirestoreError(error, OperationType.LIST, 'hrAccounts')
+      (error) => logListenerError(error, 'hrAccounts')
     );
 
     const wsRef = doc(db, 'workspaceConfigs', uid);
@@ -481,7 +766,7 @@ function PortalShell() {
           setWorkspaceConfig(null);
         }
       },
-      (error) => handleFirestoreError(error, OperationType.GET, `workspaceConfigs/${uid}`)
+      (error) => logListenerError(error, `workspaceConfigs/${uid}`)
     );
 
     return () => {
@@ -491,26 +776,144 @@ function PortalShell() {
       unsubHr();
       unsubWs();
     };
-  }, [authReady, uid, isAdminSession, sessionToken]);
+  }, [authReady, uid, isAdminSession, portalSyncKey, sessionToken]);
 
-  // HR session: load operational workspace data via Bearer token (never hrAccounts / Drive config)
+  // Real-time stream 4: HR multi-computer Firestore listeners (up to 30+ concurrent HR/staff sessions)
   useEffect(() => {
-    if (!sessionToken || sessionUser?.role !== 'hr') return;
-    setDataLoading(true);
-    fetch('/api/hr/workspace-data', {
-      headers: { Authorization: `Bearer ${sessionToken}` },
-    })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (data) {
-          setEmployees((data.employees as EmployeeRecord[]) || []);
-          setAttendanceLogs((data.attendanceLogs as AttendanceRecord[]) || []);
-          setAssessments((data.assessments as SavedAssessmentSession[]) || []);
-        }
+    if (!authReady || sessionUser?.role !== 'hr') return;
+
+    const loadFromMirror = () => {
+      if (!sessionToken || sessionToken.endsWith('.localclient')) {
+        setDataLoading(false);
+        return;
+      }
+      safeFetchJson<{
+        employees?: EmployeeRecord[];
+        attendanceLogs?: AttendanceRecord[];
+        assessments?: SavedAssessmentSession[];
+      }>('/api/hr/workspace-data', {
+        headers: { Authorization: `Bearer ${sessionToken}` },
       })
-      .catch(() => {})
-      .finally(() => setDataLoading(false));
-  }, [sessionToken, sessionUser?.role]);
+        .then((res) => {
+          if (res.ok && res.json) {
+            setRawEmployees(res.json.employees || []);
+            setRawOfficialAttendance(res.json.attendanceLogs || []);
+            setRawAssessments(res.json.assessments || []);
+          }
+        })
+        .finally(() => setDataLoading(false));
+    };
+
+    if (!portalSyncKey || hrFirestoreFallback) {
+      setDataLoading(true);
+      loadFromMirror();
+      const timer = window.setInterval(loadFromMirror, 10000);
+      return () => window.clearInterval(timer);
+    }
+
+    setDataLoading(true);
+    const empQuery = query(
+      collection(db, 'employees'),
+      where('syncKey', '==', portalSyncKey),
+      limit(500)
+    );
+    const unsubEmp = onSnapshot(
+      empQuery,
+      (snap) => {
+        const list = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<EmployeeRecord, 'id'>),
+        }));
+        setRawEmployees(list);
+        setDataLoading(false);
+      },
+      () => {
+        setHrFirestoreFallback(true);
+        loadFromMirror();
+      }
+    );
+
+    const assessQuery = query(
+      collection(db, 'assessments'),
+      where('syncKey', '==', portalSyncKey),
+      limit(200)
+    );
+    const unsubAssess = onSnapshot(
+      assessQuery,
+      (snap) => {
+        const list = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<SavedAssessmentSession, 'id'>),
+        }));
+        setRawAssessments(list);
+      },
+      () => {}
+    );
+
+    const attQuery = query(
+      collection(db, 'attendanceLogs'),
+      where('syncKey', '==', portalSyncKey),
+      limit(500)
+    );
+    const unsubAtt = onSnapshot(
+      attQuery,
+      (snap) => {
+        const list = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<AttendanceRecord, 'id'>),
+        }));
+        setRawOfficialAttendance(list);
+      },
+      () => {}
+    );
+
+    return () => {
+      unsubEmp();
+      unsubAssess();
+      unsubAtt();
+    };
+  }, [authReady, sessionUser?.role, sessionToken, portalSyncKey, hrFirestoreFallback]);
+
+  // Admin: ensure /portalSecrets/hrAccess is provisioned in Firestore so HR sessions work across 30+ computers
+  useEffect(() => {
+    if (!isAdminSession || !uid) return;
+    let cancelled = false;
+    (async () => {
+      const effectiveKey = portalSyncKey || (await getDeterministicPortalSyncKey());
+      if (cancelled || !effectiveKey) return;
+      if (!portalSyncKey) setPortalSyncKey(effectiveKey);
+      if (syncedPortalSecretRef.current === effectiveKey) return;
+      syncedPortalSecretRef.current = effectiveKey;
+      setDoc(doc(db, 'portalSecrets', 'hrAccess'), {
+        key: effectiveKey,
+        ownerUid: uid,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {
+        syncedPortalSecretRef.current = null;
+      });
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isAdminSession, uid, portalSyncKey]);
+
+  // Admin: mirror hrAccounts into /authLookup/{usernameKey} so Admin/HR can log in on any computer
+  useEffect(() => {
+    if (!isAdminSession || !uid || hrAccounts.length === 0) return;
+    hrAccounts.forEach((acc) => {
+      const key = acc.username.trim().toLowerCase();
+      if (!/^[a-z0-9._-]{2,64}$/.test(key) || !acc.passwordHash.startsWith('scrypt$')) return;
+      setDoc(doc(db, 'authLookup', key), {
+        username: key,
+        displayName: acc.displayName,
+        role: acc.role,
+        passwordHash: acc.passwordHash,
+        active: acc.active,
+        ownerUid: uid,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    });
+  }, [isAdminSession, uid, hrAccounts]);
 
   const upsertPublicRoster = useCallback(
     async (emp: {
@@ -529,8 +932,9 @@ function PortalShell() {
           rankId: emp.rankId,
           departmentId: emp.departmentId ?? null,
           weeklyDutyHours: Number((emp.weeklyDutyHours ?? 0).toFixed(2)),
+          visibility: 'public',
           ownerUid: uid,
-          updatedAt: Timestamp.now(),
+          updatedAt: serverTimestamp(),
         });
       } catch {
         // non-blocking roster mirror sync
@@ -538,6 +942,185 @@ function PortalShell() {
     },
     [uid]
   );
+
+  // Admin: atomically reconcile completed publicAttendance docs into attendanceLogs + employees + publicRoster (race-safe with runTransaction)
+  useEffect(() => {
+    if (!isAdminSession || !uid || !portalSyncKey || dataLoading || reconcilingPublicRef.current) {
+      return;
+    }
+    const pendingCompleted = rawPublicAttendance.filter(
+      (l) => !l.reconciled && l.status === 'completed' && l.employeeId
+    );
+    if (pendingCompleted.length === 0) return;
+
+    reconcilingPublicRef.current = true;
+    (async () => {
+      try {
+        for (const pub of pendingCompleted) {
+          await runTransaction(db, async (tx) => {
+            const pubRef = doc(db, 'publicAttendance', pub.id);
+            const pubSnap = await tx.get(pubRef);
+            if (!pubSnap.exists() || pubSnap.data()?.reconciled === true) {
+              return;
+            }
+            const empRef = doc(db, 'employees', pub.employeeId);
+            const empSnap = await tx.get(empRef);
+            const addedHours = Number(pub.durationHours) || 0;
+
+            tx.set(doc(db, 'attendanceLogs', pub.id), {
+              employeeId: pub.employeeId,
+              nip: pub.nip,
+              employeeName: pub.employeeName,
+              departmentId: pub.departmentId ?? null,
+              rankId: pub.rankId,
+              date: pub.date,
+              clockInIso: pub.clockInIso,
+              clockOutIso: pub.clockOutIso ?? null,
+              durationHours: addedHours,
+              status: 'completed',
+              tapMethod: pub.tapMethod,
+              rawTapSummary: (pub.rawTapSummary || '').slice(0, 220),
+              syncKey: portalSyncKey,
+              ownerUid: uid,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+            tx.update(pubRef, {
+              reconciled: true,
+              updatedAt: serverTimestamp(),
+            });
+
+            if (empSnap.exists()) {
+              const empData = empSnap.data() as Partial<EmployeeRecord>;
+              const nextHours = Math.min(
+                168,
+                Number(((empData.weeklyDutyHours || 0) + addedHours).toFixed(2))
+              );
+              tx.update(empRef, {
+                weeklyDutyHours: nextHours,
+                syncKey: portalSyncKey,
+                updatedAt: serverTimestamp(),
+              });
+              tx.set(doc(db, 'publicRoster', pub.employeeId), {
+                nip: (empData.nip || pub.nip).toUpperCase(),
+                fullName: empData.fullName || pub.employeeName,
+                rankId: empData.rankId || pub.rankId,
+                departmentId: empData.departmentId ?? null,
+                weeklyDutyHours: nextHours,
+                visibility: 'public',
+                ownerUid: uid,
+                updatedAt: serverTimestamp(),
+              });
+            }
+          });
+        }
+        setHasPendingSync(true);
+      } catch (err) {
+        console.warn('Reconcile publicAttendance warning:', err);
+      } finally {
+        reconcilingPublicRef.current = false;
+      }
+    })();
+  }, [isAdminSession, uid, portalSyncKey, dataLoading, rawPublicAttendance]);
+
+  // Admin: one-time per-session backfill of syncKey & publicRoster (prevents write storms across 30 users)
+  useEffect(() => {
+    if (!isAdminSession || !uid || !portalSyncKey || dataLoading || hasRunBackfillRef.current) {
+      return;
+    }
+    if (rawEmployees.length === 0 && rawOfficialAttendance.length === 0) return;
+    hasRunBackfillRef.current = true;
+    let cancelled = false;
+    (async () => {
+      try {
+        const snap = await getDocs(
+          query(collection(db, 'publicRoster'), where('visibility', '==', 'public'), limit(500))
+        );
+        if (cancelled) return;
+        const existingMap = new Map<
+          string,
+          { nip: string; fullName: string; rankId: string; weeklyDutyHours: number; departmentId: DepartmentId | null }
+        >();
+        snap.docs.forEach((d) => {
+          const data = d.data() as {
+            nip?: string;
+            fullName?: string;
+            rankId?: string;
+            weeklyDutyHours?: number;
+            departmentId?: DepartmentId | null;
+          };
+          existingMap.set(d.id, {
+            nip: data.nip || '',
+            fullName: data.fullName || '',
+            rankId: data.rankId || 'intern',
+            weeklyDutyHours: typeof data.weeklyDutyHours === 'number' ? data.weeklyDutyHours : 0,
+            departmentId: data.departmentId ?? null,
+          });
+        });
+
+        let batch = writeBatch(db);
+        let ops = 0;
+        const commitIfNeeded = async (force = false) => {
+          if (ops >= 380 || (force && ops > 0)) {
+            await batch.commit();
+            batch = writeBatch(db);
+            ops = 0;
+          }
+        };
+
+        for (const emp of rawEmployees) {
+          if (cancelled) break;
+          if (emp.syncKey !== portalSyncKey) {
+            batch.update(doc(db, 'employees', emp.id), {
+              syncKey: portalSyncKey,
+              updatedAt: serverTimestamp(),
+            });
+            ops++;
+            await commitIfNeeded();
+          }
+          const prev = existingMap.get(emp.id);
+          if (
+            !prev ||
+            prev.nip !== emp.nip ||
+            prev.fullName !== emp.fullName ||
+            prev.rankId !== emp.rankId ||
+            prev.weeklyDutyHours !== emp.weeklyDutyHours ||
+            (prev.departmentId ?? null) !== (emp.departmentId ?? null)
+          ) {
+            batch.set(doc(db, 'publicRoster', emp.id), {
+              nip: emp.nip.toUpperCase(),
+              fullName: emp.fullName,
+              rankId: emp.rankId,
+              departmentId: emp.departmentId ?? null,
+              weeklyDutyHours: Number((emp.weeklyDutyHours ?? 0).toFixed(2)),
+              visibility: 'public',
+              ownerUid: uid,
+              updatedAt: serverTimestamp(),
+            });
+            ops++;
+            await commitIfNeeded();
+          }
+        }
+        for (const log of rawOfficialAttendance) {
+          if (cancelled) break;
+          if (log.syncKey !== portalSyncKey) {
+            batch.update(doc(db, 'attendanceLogs', log.id), {
+              syncKey: portalSyncKey,
+              updatedAt: serverTimestamp(),
+            });
+            ops++;
+            await commitIfNeeded();
+          }
+        }
+        await commitIfNeeded(true);
+      } catch {
+        // ignore non-critical backfill errors
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isAdminSession, uid, portalSyncKey, dataLoading, rawEmployees, rawOfficialAttendance]);
 
   const reconcilePendingPublicAttendance = useCallback(
     async (
@@ -555,13 +1138,13 @@ function PortalShell() {
       for (const log of logsToApply) {
         if (!log?.id || !log?.employeeId) continue;
         try {
-          const existsInState = attendanceLogs.some((l) => l.id === log.id);
+          const existsInState = rawOfficialAttendance.some((l) => l.id === log.id);
           if (existsInState) {
             await updateDoc(doc(db, 'attendanceLogs', log.id), {
               clockOutIso: log.clockOutIso ?? null,
               durationHours: log.durationHours ?? 0,
               status: log.status,
-              updatedAt: Timestamp.now(),
+              updatedAt: serverTimestamp(),
             });
           } else {
             await setDoc(doc(db, 'attendanceLogs', log.id), {
@@ -577,9 +1160,10 @@ function PortalShell() {
               status: log.status,
               tapMethod: log.tapMethod,
               rawTapSummary: (log.rawTapSummary || '').slice(0, 220),
+              ...(portalSyncKey ? { syncKey: portalSyncKey } : {}),
               ownerUid: uid,
-              createdAt: Timestamp.now(),
-              updatedAt: Timestamp.now(),
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
             });
           }
           ackedLogIds.push(log.id);
@@ -593,9 +1177,9 @@ function PortalShell() {
         try {
           await updateDoc(doc(db, 'employees', item.employeeId), {
             weeklyDutyHours: item.weeklyDutyHours,
-            updatedAt: Timestamp.now(),
+            updatedAt: serverTimestamp(),
           });
-          const emp = employees.find((e) => e.id === item.employeeId);
+          const emp = rawEmployees.find((e) => e.id === item.employeeId);
           if (emp) {
             await upsertPublicRoster({
               ...emp,
@@ -610,24 +1194,37 @@ function PortalShell() {
 
       if (ackedLogIds.length > 0 || ackedEmpIds.length > 0) {
         setHasPendingSync(true);
-        fetch('/api/admin/ack-public-logs', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${sessionToken}`,
-          },
-          body: JSON.stringify({ logIds: ackedLogIds, employeeIds: ackedEmpIds }),
-        }).catch(() => {});
+        if (!sessionToken.endsWith('.localclient')) {
+          safeFetchJson('/api/admin/ack-public-logs', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${sessionToken}`,
+            },
+            body: JSON.stringify({ logIds: ackedLogIds, employeeIds: ackedEmpIds }),
+          }).catch(() => {});
+        }
       }
     },
-    [isAdminSession, sessionToken, uid, attendanceLogs, employees, upsertPublicRoster]
+    [
+      isAdminSession,
+      sessionToken,
+      uid,
+      portalSyncKey,
+      rawOfficialAttendance,
+      rawEmployees,
+      upsertPublicRoster,
+    ]
   );
 
-  // Admin: mirror hrAccounts + operational state to server so HR & Public Tap ID stay updated
+  // Admin: mirror hrAccounts + operational state to server when running with Node server backend
   useEffect(() => {
-    if (!isAdminSession || !sessionToken) return;
+    if (!isAdminSession || !sessionToken || sessionToken.endsWith('.localclient')) return;
     const timer = window.setTimeout(() => {
-      fetch('/api/admin/sync-state', {
+      safeFetchJson<{
+        pendingPublicLogs?: AttendanceRecord[];
+        pendingEmployeeHours?: Array<{ employeeId: string; weeklyDutyHours: number }>;
+      }>('/api/admin/sync-state', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -639,18 +1236,19 @@ function PortalShell() {
           attendanceLogs,
           assessments,
         }),
-      })
-        .then((res) => (res.ok ? res.json() : null))
-        .then((data) => {
-          fetchAuthStatus();
-          if (data && (data.pendingPublicLogs?.length || data.pendingEmployeeHours?.length)) {
-            reconcilePendingPublicAttendance(
-              data.pendingPublicLogs as AttendanceRecord[],
-              data.pendingEmployeeHours as Array<{ employeeId: string; weeklyDutyHours: number }>
-            );
-          }
-        })
-        .catch(() => {});
+      }).then((res) => {
+        if (!res.apiUnavailable) fetchAuthStatus();
+        if (
+          res.ok &&
+          res.json &&
+          (res.json.pendingPublicLogs?.length || res.json.pendingEmployeeHours?.length)
+        ) {
+          reconcilePendingPublicAttendance(
+            res.json.pendingPublicLogs,
+            res.json.pendingEmployeeHours
+          );
+        }
+      });
     }, 300);
     return () => window.clearTimeout(timer);
   }, [
@@ -664,83 +1262,31 @@ function PortalShell() {
     reconcilePendingPublicAttendance,
   ]);
 
-  // Admin: poll server every 10s to pull any unauthenticated Tap ID attendance logs into Firestore & Drive
-  useEffect(() => {
-    if (!isAdminSession || !sessionToken || !uid) return;
-    const interval = window.setInterval(() => {
-      fetch('/api/hr/workspace-data', {
-        headers: { Authorization: `Bearer ${sessionToken}` },
-      })
-        .then((res) => (res.ok ? res.json() : null))
-        .then((data) => {
-          if (data && (data.pendingPublicLogs?.length || data.pendingEmployeeHours?.length)) {
-            reconcilePendingPublicAttendance(
-              data.pendingPublicLogs as AttendanceRecord[],
-              data.pendingEmployeeHours as Array<{ employeeId: string; weeklyDutyHours: number }>
-            );
-          }
-        })
-        .catch(() => {});
-    }, 10000);
-    return () => window.clearInterval(interval);
-  }, [isAdminSession, sessionToken, uid, reconcilePendingPublicAttendance]);
-
-  // Admin: backfill publicRoster when employees snapshot loads
-  useEffect(() => {
-    if (!isAdminSession || !uid || employees.length === 0) return;
-    let cancelled = false;
-    (async () => {
-      try {
-        const snap = await getDocs(query(collection(db, 'publicRoster'), limit(200)));
-        if (cancelled) return;
-        const existingMap = new Map<string, { nip: string; weeklyDutyHours: number; departmentId: DepartmentId | null }>();
-        snap.docs.forEach((d) => {
-          const data = d.data() as {
-            nip?: string;
-            weeklyDutyHours?: number;
-            departmentId?: DepartmentId | null;
-          };
-          existingMap.set(d.id, {
-            nip: data.nip || '',
-            weeklyDutyHours: typeof data.weeklyDutyHours === 'number' ? data.weeklyDutyHours : 0,
-            departmentId: data.departmentId ?? null,
-          });
-        });
-        for (const emp of employees) {
-          if (cancelled) break;
-          const prev = existingMap.get(emp.id);
-          if (
-            !prev ||
-            prev.nip !== emp.nip ||
-            prev.weeklyDutyHours !== emp.weeklyDutyHours ||
-            (prev.departmentId ?? null) !== (emp.departmentId ?? null)
-          ) {
-            await upsertPublicRoster(emp);
-          }
-        }
-      } catch {
-        // ignore non-critical backfill errors
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [isAdminSession, uid, employees, upsertPublicRoster]);
-
   useEffect(() => {
     if (!isAdminSession || !uid || !claimedAdminHashDraft) return;
     const hash = claimedAdminHashDraft;
     setClaimedAdminHashDraft(null);
-    setDoc(doc(db, 'hrAccounts', 'admin_primary'), {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'hrAccounts', 'admin_primary'), {
       username: 'admin',
       displayName: 'Administrator Utama',
       role: 'admin',
       passwordHash: hash,
       active: true,
       ownerUid: uid,
-      createdAt: Timestamp.now(),
-      updatedAt: Timestamp.now(),
-    }).catch(() => {});
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(doc(db, 'authLookup', 'admin'), {
+      username: 'admin',
+      displayName: 'Administrator Utama',
+      role: 'admin',
+      passwordHash: hash,
+      active: true,
+      ownerUid: uid,
+      updatedAt: serverTimestamp(),
+    });
+    batch.commit().catch(() => {});
   }, [isAdminSession, uid, claimedAdminHashDraft]);
 
   const saveWorkspaceConfig = useCallback(
@@ -765,7 +1311,7 @@ function PortalShell() {
     [uid, workspaceConfig?.createdAt]
   );
 
-  // Import Akun_HR rows read from Google Sheets back into Firestore + server store
+  // Import Akun_HR rows read from Google Sheets back into Firestore + authLookup
   const syncParsedAccountsIntoFirestore = useCallback(
     async (akunRows: string[][]) => {
       if (!uid || akunRows.length <= 1) return;
@@ -784,10 +1330,69 @@ function PortalShell() {
             createdAt: exists?.createdAt ?? Timestamp.now(),
             updatedAt: Timestamp.now(),
           });
+          const key = acc.username.trim().toLowerCase();
+          if (/^[a-z0-9._-]{2,64}$/.test(key)) {
+            await setDoc(doc(db, 'authLookup', key), {
+              username: key,
+              displayName: acc.displayName,
+              role: acc.role,
+              passwordHash: acc.passwordHash,
+              active: acc.active,
+              ownerUid: uid,
+              updatedAt: serverTimestamp(),
+            }).catch(() => {});
+          }
         }
       }
     },
     [uid, hrAccounts]
+  );
+
+  // Import Pegawai rows from Google Sheets into Firestore + publicRoster when Firestore is empty
+  const importEmployeesFromSheetIfEmpty = useCallback(
+    async (pegawaiRows: string[][]) => {
+      if (!uid || pegawaiRows.length <= 1 || rawEmployees.length > 0) return;
+      const parsed = parsePegawaiRowsToEmployees(pegawaiRows, uid, portalSyncKey || undefined);
+      if (parsed.length === 0) return;
+      const batch = writeBatch(db);
+      for (const emp of parsed) {
+        batch.set(doc(db, 'employees', emp.id), {
+          nip: emp.nip,
+          fullName: emp.fullName,
+          rankId: emp.rankId,
+          departmentId: emp.departmentId ?? null,
+          joinDate: emp.joinDate,
+          activeDaysInRank: emp.activeDaysInRank,
+          weeklyDutyHours: emp.weeklyDutyHours,
+          ethicsDeductionPoints: emp.ethicsDeductionPoints,
+          activeSP: emp.activeSP,
+          fitAndProperStatus: emp.fitAndProperStatus,
+          prokerPresented: emp.prokerPresented,
+          homRecommendation: emp.homRecommendation,
+          discResult: emp.discResult,
+          competencyScores: emp.competencyScores,
+          recommendedDepartmentId: emp.recommendedDepartmentId ?? null,
+          infractionHistory: emp.infractionHistory,
+          notes: emp.notes,
+          ...(portalSyncKey ? { syncKey: portalSyncKey } : {}),
+          ownerUid: uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        batch.set(doc(db, 'publicRoster', emp.id), {
+          nip: emp.nip.toUpperCase(),
+          fullName: emp.fullName,
+          rankId: emp.rankId,
+          departmentId: emp.departmentId ?? null,
+          weeklyDutyHours: emp.weeklyDutyHours,
+          visibility: 'public',
+          ownerUid: uid,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit().catch(() => {});
+    },
+    [uid, portalSyncKey, rawEmployees.length]
   );
 
   const handlePullFromSheets = useCallback(async (): Promise<LiveSheetSnapshot | null> => {
@@ -800,11 +1405,20 @@ function PortalShell() {
       if (snap.akunRows.length > 1) {
         await syncParsedAccountsIntoFirestore(snap.akunRows);
       }
+      if (snap.pegawaiRows.length > 1 && rawEmployees.length === 0) {
+        await importEmployeesFromSheetIfEmpty(snap.pegawaiRows);
+      }
       return snap;
     } finally {
       setSheetSyncing(false);
     }
-  }, [accessToken, workspaceConfig?.spreadsheetId, syncParsedAccountsIntoFirestore]);
+  }, [
+    accessToken,
+    workspaceConfig?.spreadsheetId,
+    syncParsedAccountsIntoFirestore,
+    importEmployeesFromSheetIfEmpty,
+    rawEmployees.length,
+  ]);
 
   // Automatically open & load Admin's Google Drive Spreadsheet once connected
   useEffect(() => {
@@ -833,6 +1447,9 @@ function PortalShell() {
             if (snap.akunRows.length > 1) {
               await syncParsedAccountsIntoFirestore(snap.akunRows);
             }
+            if (snap.pegawaiRows.length > 1 && rawEmployees.length === 0) {
+              await importEmployeesFromSheetIfEmpty(snap.pegawaiRows);
+            }
           }
         }
       } catch (err) {
@@ -850,6 +1467,8 @@ function PortalShell() {
     workspaceConfig,
     saveWorkspaceConfig,
     syncParsedAccountsIntoFirestore,
+    importEmployeesFromSheetIfEmpty,
+    rawEmployees.length,
   ]);
 
   // Real-time read-only polling from Google Sheets every 15s when enabled
@@ -1039,7 +1658,7 @@ function PortalShell() {
         title: customTitle || 'Aktifkan Sinkronisasi Otomatis Google Drive Admin',
         description:
           customDescription ||
-          'Setelah dikonfirmasi sekali ini, seluruh perubahan data pegawai, absensi Tap ID, asesmen, dan akun HR akan disinkronkan otomatis ke Google Drive tanpa perlu konfirmasi berulang hingga Admin logout.',
+          'Setelah dikonfirmasi sekali ini, seluruh perubahan data pegawai, Absensi Goverment, asesmen, dan akun HR akan disinkronkan otomatis ke Google Drive tanpa perlu konfirmasi berulang hingga Admin logout.',
         targetFileName: workspaceConfig.spreadsheetTitle,
         affectedSummary: [
           `Tab ${TAB_PEGAWAI}: ${nextEmployees.length} baris pegawai`,
@@ -1086,7 +1705,7 @@ function PortalShell() {
     ]
   );
 
-  // Admin / HR Password Auth handlers
+  // Admin / HR Password Auth handlers (Node API, Netlify Functions, + Static Netlify Client Fallback)
   const handleClaimAdmin = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
@@ -1100,24 +1719,58 @@ function PortalShell() {
     }
     setSigningIn(true);
     try {
-      const res = await fetch('/api/auth/claim-admin', {
+      const res = await safeFetchJson<{
+        token?: string;
+        user?: AuthSessionUser;
+        adminAccountHash?: string;
+        portalSyncKey?: string;
+        error?: string;
+      }>('/api/auth/claim-admin', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password: claimPassword }),
       });
-      const data = (await res.json()) as {
-        token?: string;
-        user?: AuthSessionUser;
-        adminAccountHash?: string;
-        error?: string;
-      };
-      if (!res.ok || !data.token || !data.user) {
-        throw new Error(data.error || 'Gagal mengaktifkan password Admin.');
+
+      if (res.apiUnavailable) {
+        const fsAdmin = await fetchAuthLookupFromFirestore('admin');
+        if (
+          fsAdmin &&
+          fsAdmin.active === true &&
+          fsAdmin.role === 'admin' &&
+          fsAdmin.passwordHash?.startsWith('scrypt$')
+        ) {
+          throw new Error(
+            'Password Admin sudah dikonfigurasi. Silakan masuk menggunakan password Admin.'
+          );
+        }
+        const adminHash = await hashPasswordScryptClient(claimPassword);
+        const user: AuthSessionUser = {
+          id: 'admin_primary',
+          username: 'admin',
+          displayName: 'Administrator Utama',
+          role: 'admin',
+        };
+        const token = createLocalClientToken(user);
+        const syncKey = await getDeterministicPortalSyncKey();
+        persistPortalSession(token, user, syncKey, uid || 'workspace_mirror');
+        setClaimedAdminHashDraft(adminHash);
+        setAuthStatus((prev) => ({ ...prev, adminClaimed: true }));
+        setClaimPassword('');
+        setClaimConfirm('');
+        return;
       }
-      setSessionToken(data.token);
-      setSessionUser(data.user);
-      if (data.adminAccountHash) {
-        setClaimedAdminHashDraft(data.adminAccountHash);
+
+      if (!res.ok || !res.json?.token || !res.json?.user) {
+        throw new Error(res.json?.error || 'Gagal mengaktifkan password Admin.');
+      }
+      persistPortalSession(
+        res.json.token,
+        res.json.user,
+        res.json.portalSyncKey,
+        uid || 'workspace_mirror'
+      );
+      if (res.json.adminAccountHash) {
+        setClaimedAdminHashDraft(res.json.adminAccountHash);
       }
       setClaimPassword('');
       setClaimConfirm('');
@@ -1134,25 +1787,66 @@ function PortalShell() {
     setAuthError(null);
     setSigningIn(true);
     try {
-      const res = await fetch('/api/auth/login', {
+      const cleanUser =
+        credTab === 'admin' ? loginUsername.trim() || 'admin' : loginUsername.trim();
+      const res = await safeFetchJson<{
+        token?: string;
+        user?: AuthSessionUser;
+        portalSyncKey?: string;
+        workspaceOwnerUid?: string;
+        error?: string;
+      }>('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          username: credTab === 'admin' ? loginUsername.trim() || 'admin' : loginUsername.trim(),
+          username: cleanUser,
           password: loginPassword,
           loginType: credTab,
         }),
       });
-      const data = (await res.json()) as {
-        token?: string;
-        user?: AuthSessionUser;
-        error?: string;
-      };
-      if (!res.ok || !data.token || !data.user) {
-        throw new Error(data.error || 'Username atau password salah.');
+
+      if (res.apiUnavailable) {
+        if (credTab === 'hr' && !cleanUser) {
+          throw new Error('Username HR wajib diisi.');
+        }
+        const lookupKey = cleanUser.toLowerCase();
+        const fsAcc = await fetchAuthLookupFromFirestore(lookupKey);
+        if (
+          !fsAcc ||
+          fsAcc.active !== true ||
+          fsAcc.role !== credTab ||
+          typeof fsAcc.passwordHash !== 'string' ||
+          !(await verifyScryptHashClient(loginPassword, fsAcc.passwordHash))
+        ) {
+          throw new Error(
+            credTab === 'admin'
+              ? 'Username atau password Admin tidak valid.'
+              : 'Username atau password HR tidak valid atau akun nonaktif.'
+          );
+        }
+        const user: AuthSessionUser = {
+          id: credTab === 'admin' ? 'admin_primary' : `hr_${lookupKey}`,
+          username: fsAcc.username || lookupKey,
+          displayName:
+            fsAcc.displayName || (credTab === 'admin' ? 'Administrator Utama' : cleanUser),
+          role: credTab,
+        };
+        const token = createLocalClientToken(user);
+        const syncKey = await getDeterministicPortalSyncKey();
+        persistPortalSession(token, user, syncKey, fsAcc.ownerUid || 'workspace_mirror');
+      } else {
+        if (!res.ok || !res.json?.token || !res.json?.user) {
+          throw new Error(res.json?.error || 'Username atau password salah.');
+        }
+        persistPortalSession(
+          res.json.token,
+          res.json.user,
+          res.json.portalSyncKey,
+          res.json.workspaceOwnerUid
+        );
       }
-      setSessionToken(data.token);
-      setSessionUser(data.user);
+
+      setHrFirestoreFallback(false);
       setLoginPassword('');
       setTerminalLockedMode(false);
       setActiveSection('dashboard');
@@ -1183,25 +1877,24 @@ function PortalShell() {
   };
 
   const handleLogoutAll = async () => {
-    const wasAdmin = sessionUser?.role === 'admin';
-    setSessionToken(null);
-    setSessionUser(null);
-    setTerminalLockedMode(false);
+    const hadFirebaseUser = Boolean(firebaseUser) || sessionUser?.role === 'admin';
+    clearPortalSession();
     setActiveSection('dashboard');
+    setLoginTab('admin_hr');
+    setActionError(null);
+    setAuthError(null);
+    setRawEmployees([]);
+    setRawPublicAttendance([]);
+    setRawAssessments([]);
+    setRawOfficialAttendance([]);
+    setHrAccounts([]);
+    setWorkspaceConfig(null);
+    setLiveSnapshot(null);
+    setDriveAutoSyncConfirmed(false);
+    setHasPendingSync(false);
 
-    if (wasAdmin) {
-      // Only Admin logout disconnects Google Drive & clears Admin workspace session
-      setEmployees([]);
-      setAttendanceLogs([]);
-      setAssessments([]);
-      setHrAccounts([]);
-      setLiveSnapshot(null);
-      setDriveAutoSyncConfirmed(false);
-      setHasPendingSync(false);
+    if (hadFirebaseUser) {
       await firebaseLogout();
-    } else {
-      // HR logout keeps Admin's Google Drive connected and switches cleanly back to Tap ID terminal
-      await loadPublicTerminalData();
     }
   };
 
@@ -1215,34 +1908,49 @@ function PortalShell() {
     if (!isAdminSession || !sessionToken) {
       throw new Error('Hanya Admin yang dapat membuat akun.');
     }
+    const cleanUsername = payload.username.trim();
+    if (!/^[a-zA-Z0-9._-]{2,64}$/.test(cleanUsername)) {
+      throw new Error('Username hanya boleh berisi huruf, angka, titik (.), garis bawah (_), atau strip (-).');
+    }
     if (
       hrAccounts.some(
-        (acc) => acc.username.toLowerCase() === payload.username.toLowerCase()
+        (acc) => acc.username.toLowerCase() === cleanUsername.toLowerCase()
       )
     ) {
-      throw new Error(`Username "${payload.username}" sudah digunakan.`);
+      throw new Error(`Username "${cleanUsername}" sudah digunakan.`);
     }
 
-    const hashRes = await fetch('/api/auth/hash-password', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${sessionToken}`,
-      },
-      body: JSON.stringify({ password: payload.password }),
-    });
-    const hashData = (await hashRes.json()) as { passwordHash?: string; error?: string };
-    if (!hashRes.ok || !hashData.passwordHash) {
-      throw new Error(hashData.error || 'Gagal mengenkripsi password.');
+    let passwordHash = '';
+    if (!sessionToken.endsWith('.localclient')) {
+      const hashRes = await safeFetchJson<{ passwordHash?: string; error?: string }>(
+        '/api/auth/hash-password',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${sessionToken}`,
+          },
+          body: JSON.stringify({ password: payload.password }),
+        }
+      );
+      if (!hashRes.apiUnavailable) {
+        if (!hashRes.ok || !hashRes.json?.passwordHash) {
+          throw new Error(hashRes.json?.error || 'Gagal mengenkripsi password.');
+        }
+        passwordHash = hashRes.json.passwordHash;
+      }
+    }
+    if (!passwordHash) {
+      passwordHash = await hashPasswordScryptClient(payload.password);
     }
 
-    const accId = `hr_${Date.now()}`;
+    const accId = makeUniqueId('hr');
     const newAccount: HrAccountCredential = {
       id: accId,
-      username: payload.username,
+      username: cleanUsername,
       displayName: payload.displayName,
       role: payload.role,
-      passwordHash: hashData.passwordHash,
+      passwordHash,
       active: true,
       ownerUid: uid || 'admin_local',
     };
@@ -1251,18 +1959,28 @@ function PortalShell() {
     setHrAccounts(nextAccounts);
 
     if (uid) {
-      const ref = doc(db, 'hrAccounts', accId);
       try {
-        await setDoc(ref, {
+        const batch = writeBatch(db);
+        batch.set(doc(db, 'hrAccounts', accId), {
           username: newAccount.username,
           displayName: newAccount.displayName,
           role: newAccount.role,
           passwordHash: newAccount.passwordHash,
           active: true,
           ownerUid: uid,
-          createdAt: Timestamp.now(),
-          updatedAt: Timestamp.now(),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
         });
+        batch.set(doc(db, 'authLookup', cleanUsername.toLowerCase()), {
+          username: cleanUsername.toLowerCase(),
+          displayName: newAccount.displayName,
+          role: newAccount.role,
+          passwordHash: newAccount.passwordHash,
+          active: true,
+          ownerUid: uid,
+          updatedAt: serverTimestamp(),
+        });
+        await batch.commit();
       } catch (error) {
         handleFirestoreError(error, OperationType.CREATE, `hrAccounts/${accId}`);
       }
@@ -1279,12 +1997,25 @@ function PortalShell() {
     );
     setHrAccounts(nextAccounts);
     if (uid) {
-      const ref = doc(db, 'hrAccounts', account.id);
       try {
-        await updateDoc(ref, {
+        const batch = writeBatch(db);
+        batch.update(doc(db, 'hrAccounts', account.id), {
           active: nextActive,
-          updatedAt: Timestamp.now(),
+          updatedAt: serverTimestamp(),
         });
+        const key = account.username.trim().toLowerCase();
+        if (/^[a-z0-9._-]{2,64}$/.test(key)) {
+          batch.set(doc(db, 'authLookup', key), {
+            username: key,
+            displayName: account.displayName,
+            role: account.role,
+            passwordHash: account.passwordHash,
+            active: nextActive,
+            ownerUid: uid,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await batch.commit();
       } catch (error) {
         handleFirestoreError(error, OperationType.UPDATE, `hrAccounts/${account.id}`);
       }
@@ -1294,12 +2025,20 @@ function PortalShell() {
 
   const handleDeleteHrAccount = async (accountId: string) => {
     if (!isAdminSession) return;
+    const target = hrAccounts.find((a) => a.id === accountId);
     const nextAccounts = hrAccounts.filter((a) => a.id !== accountId);
     setHrAccounts(nextAccounts);
     if (uid) {
-      const ref = doc(db, 'hrAccounts', accountId);
       try {
-        await deleteDoc(ref);
+        const batch = writeBatch(db);
+        batch.delete(doc(db, 'hrAccounts', accountId));
+        if (target) {
+          const key = target.username.trim().toLowerCase();
+          if (/^[a-z0-9._-]{2,64}$/.test(key)) {
+            batch.delete(doc(db, 'authLookup', key));
+          }
+        }
+        await batch.commit();
       } catch (error) {
         handleFirestoreError(error, OperationType.DELETE, `hrAccounts/${accountId}`);
       }
@@ -1314,21 +2053,47 @@ function PortalShell() {
     if (!isAdminSession || !sessionToken) {
       throw new Error('Hanya Admin yang dapat mengubah password Admin.');
     }
-    const res = await fetch('/api/admin/change-password', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${sessionToken}`,
-      },
-      body: JSON.stringify({ currentPassword, newPassword }),
-    });
-    const data = (await res.json()) as {
-      ok?: boolean;
-      adminHash?: string;
-      error?: string;
-    };
-    if (!res.ok || !data.adminHash) {
-      throw new Error(data.error || 'Gagal memperbarui password Admin.');
+    if (newPassword.length < 8 || newPassword.length > 128) {
+      throw new Error('Password Admin baru minimal 8 karakter.');
+    }
+
+    let nextAdminHash = '';
+    if (!sessionToken.endsWith('.localclient')) {
+      const res = await safeFetchJson<{
+        ok?: boolean;
+        adminHash?: string;
+        error?: string;
+      }>('/api/admin/change-password', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionToken}`,
+        },
+        body: JSON.stringify({ currentPassword, newPassword }),
+      });
+      if (!res.apiUnavailable) {
+        if (!res.ok || !res.json?.adminHash) {
+          throw new Error(res.json?.error || 'Gagal memperbarui password Admin.');
+        }
+        nextAdminHash = res.json.adminHash;
+      }
+    }
+
+    if (!nextAdminHash) {
+      const fsAdmin = await fetchAuthLookupFromFirestore('admin');
+      if (
+        fsAdmin &&
+        typeof fsAdmin.passwordHash === 'string' &&
+        !(await verifyScryptHashClient(currentPassword, fsAdmin.passwordHash))
+      ) {
+        throw new Error('Password Admin saat ini tidak sesuai.');
+      }
+      if (!uid) {
+        throw new Error(
+          'Hubungkan akun Google Drive Admin terlebih dahulu agar password baru tersimpan ke database.'
+        );
+      }
+      nextAdminHash = await hashPasswordScryptClient(newPassword);
     }
 
     if (uid) {
@@ -1341,7 +2106,7 @@ function PortalShell() {
         username: 'admin',
         displayName: 'Administrator Utama',
         role: 'admin',
-        passwordHash: data.adminHash,
+        passwordHash: nextAdminHash,
         active: true,
         ownerUid: uid,
       };
@@ -1349,52 +2114,101 @@ function PortalShell() {
         ? hrAccounts.map((h) => (h.id === adminDocId ? adminRecord : h))
         : [adminRecord, ...hrAccounts];
       setHrAccounts(nextAccounts);
-      await setDoc(doc(db, 'hrAccounts', adminDocId), {
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'hrAccounts', adminDocId), {
         username: adminRecord.username,
         displayName: adminRecord.displayName,
         role: 'admin',
         passwordHash: adminRecord.passwordHash,
         active: true,
         ownerUid: uid,
-        createdAt: existingAdminRow?.createdAt ?? Timestamp.now(),
-        updatedAt: Timestamp.now(),
+        createdAt: existingAdminRow?.createdAt ?? serverTimestamp(),
+        updatedAt: serverTimestamp(),
       });
+      batch.set(doc(db, 'authLookup', 'admin'), {
+        username: 'admin',
+        displayName: adminRecord.displayName,
+        role: 'admin',
+        passwordHash: adminRecord.passwordHash,
+        active: true,
+        ownerUid: uid,
+        updatedAt: serverTimestamp(),
+      });
+      await batch.commit();
       setHasPendingSync(true);
     }
   };
 
-  // Operational CRUD (works for both Admin Firestore+Drive and HR Bearer server mirror)
+  // Operational CRUD (real-time Firestore writeBatch for Admin & HR across 30+ computers, with server fallback)
+  const canUseDirectFirestore =
+    (isAdminSession && (Boolean(uid) || Boolean(portalSyncKey))) ||
+    (sessionUser?.role === 'hr' && Boolean(portalSyncKey) && !hrFirestoreFallback);
+
+  const getBaseWeeklyHours = useCallback(
+    (empId: string, displayedHours: number) =>
+      Math.max(0, Number((displayedHours - (pendingHoursByEmpId.get(empId) ?? 0)).toFixed(2))),
+    [pendingHoursByEmpId]
+  );
+
   const handleCreateEmployee = async (
     payload: Omit<EmployeeRecord, 'id' | 'ownerUid' | 'createdAt' | 'updatedAt'>
   ) => {
-    const empId = `emp_${Date.now()}`;
+    const empId = makeUniqueId('emp');
+    const targetOwnerUid = uid || workspaceOwnerUid || 'workspace_mirror';
+    const cleanNip = payload.nip.trim().toUpperCase().slice(0, 32);
+    const cleanFullName = payload.fullName.trim().slice(0, 100);
+    const cleanDays = Math.min(5000, Math.max(0, Math.round(Number(payload.activeDaysInRank) || 0)));
+    const cleanHours = Math.min(168, Math.max(0, Number((Number(payload.weeklyDutyHours) || 0).toFixed(2))));
+    const cleanEthics = Math.min(500, Math.max(0, Math.round(Number(payload.ethicsDeductionPoints) || 0)));
+    const cleanNotes = (payload.notes || '').slice(0, 1000);
+
     const createdEmp: EmployeeRecord = {
       ...payload,
+      nip: cleanNip,
+      fullName: cleanFullName,
+      activeDaysInRank: cleanDays,
+      weeklyDutyHours: cleanHours,
+      ethicsDeductionPoints: cleanEthics,
+      notes: cleanNotes,
       id: empId,
-      ownerUid: uid || 'workspace_mirror',
+      ...(portalSyncKey ? { syncKey: portalSyncKey } : {}),
+      ownerUid: targetOwnerUid,
     };
 
-    if (isAdminSession && uid) {
-      const ref = doc(db, 'employees', empId);
+    if (canUseDirectFirestore) {
       try {
-        await setDoc(ref, {
-          ...payload,
-          departmentId: payload.departmentId ?? null,
-          ownerUid: uid,
-          createdAt: Timestamp.now(),
-          updatedAt: Timestamp.now(),
+        const batch = writeBatch(db);
+        batch.set(doc(db, 'employees', empId), {
+          ...createdEmp,
+          departmentId: createdEmp.departmentId ?? null,
+          ...(portalSyncKey ? { syncKey: portalSyncKey } : {}),
+          ownerUid: targetOwnerUid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
         });
-        await upsertPublicRoster(createdEmp);
-        setHasPendingSync(true);
+        batch.set(doc(db, 'publicRoster', empId), {
+          nip: cleanNip,
+          fullName: cleanFullName,
+          rankId: createdEmp.rankId,
+          departmentId: createdEmp.departmentId ?? null,
+          weeklyDutyHours: cleanHours,
+          visibility: 'public',
+          ownerUid: targetOwnerUid,
+          updatedAt: serverTimestamp(),
+        });
+        await batch.commit();
+        if (isAdminSession) setHasPendingSync(true);
+        return;
       } catch (error) {
-        handleFirestoreError(error, OperationType.CREATE, `employees/${empId}`);
+        if (isAdminSession && uid) {
+          handleFirestoreError(error, OperationType.CREATE, `employees/${empId}`);
+        }
       }
-      return;
     }
 
-    if (sessionToken) {
-      setEmployees((prev) => [...prev, createdEmp].sort((a, b) => a.fullName.localeCompare(b.fullName)));
-      await fetch('/api/hr/employee', {
+    if (sessionToken && !sessionToken.endsWith('.localclient')) {
+      setRawEmployees((prev) => [...prev, createdEmp]);
+      await safeFetchJson('/api/hr/employee', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1402,65 +2216,92 @@ function PortalShell() {
         },
         body: JSON.stringify({ employee: createdEmp }),
       });
+    } else {
+      throw new Error(
+        'Gagal menyimpan pegawai ke Firestore. Pastikan Admin sudah menghubungkan Google Drive Admin minimal sekali.'
+      );
     }
   };
 
   const handleUpdateEmployee = async (employee: EmployeeRecord) => {
-    if (isAdminSession && uid) {
-      const ref = doc(db, 'employees', employee.id);
+    const baseHours = Math.min(168, Math.max(0, getBaseWeeklyHours(employee.id, employee.weeklyDutyHours)));
+    const cleanDays = Math.min(5000, Math.max(0, Math.round(Number(employee.activeDaysInRank) || 0)));
+    const cleanEthics = Math.min(500, Math.max(0, Math.round(Number(employee.ethicsDeductionPoints) || 0)));
+    const cleanName = employee.fullName.trim().slice(0, 100);
+    const cleanNotes = (employee.notes || '').slice(0, 1000);
+    const targetOwnerUid = employee.ownerUid || uid || workspaceOwnerUid || 'workspace_mirror';
+
+    if (canUseDirectFirestore) {
       try {
-        await updateDoc(ref, {
-          fullName: employee.fullName,
+        const batch = writeBatch(db);
+        batch.update(doc(db, 'employees', employee.id), {
+          fullName: cleanName,
           rankId: employee.rankId,
           departmentId: employee.departmentId ?? null,
-          activeDaysInRank: employee.activeDaysInRank,
-          weeklyDutyHours: employee.weeklyDutyHours,
-          ethicsDeductionPoints: employee.ethicsDeductionPoints,
+          activeDaysInRank: cleanDays,
+          weeklyDutyHours: baseHours,
+          ethicsDeductionPoints: cleanEthics,
           activeSP: employee.activeSP,
           fitAndProperStatus: employee.fitAndProperStatus,
           prokerPresented: employee.prokerPresented,
           homRecommendation: employee.homRecommendation,
-          infractionHistory: employee.infractionHistory,
-          notes: employee.notes,
-          updatedAt: Timestamp.now(),
+          infractionHistory: employee.infractionHistory.slice(0, 50),
+          notes: cleanNotes,
+          updatedAt: serverTimestamp(),
         });
-        await upsertPublicRoster(employee);
-        setHasPendingSync(true);
+        batch.set(doc(db, 'publicRoster', employee.id), {
+          nip: employee.nip.toUpperCase().slice(0, 32),
+          fullName: cleanName,
+          rankId: employee.rankId,
+          departmentId: employee.departmentId ?? null,
+          weeklyDutyHours: baseHours,
+          visibility: 'public',
+          ownerUid: targetOwnerUid,
+          updatedAt: serverTimestamp(),
+        });
+        await batch.commit();
+        if (isAdminSession) setHasPendingSync(true);
+        return;
       } catch (error) {
-        handleFirestoreError(error, OperationType.UPDATE, `employees/${employee.id}`);
+        if (isAdminSession && uid) {
+          handleFirestoreError(error, OperationType.UPDATE, `employees/${employee.id}`);
+        }
       }
-      return;
     }
 
-    if (sessionToken) {
-      setEmployees((prev) => prev.map((e) => (e.id === employee.id ? employee : e)));
-      await fetch('/api/hr/employee', {
+    if (sessionToken && !sessionToken.endsWith('.localclient')) {
+      const updatedBase = { ...employee, fullName: cleanName, activeDaysInRank: cleanDays, ethicsDeductionPoints: cleanEthics, notes: cleanNotes, weeklyDutyHours: baseHours };
+      setRawEmployees((prev) => prev.map((e) => (e.id === employee.id ? updatedBase : e)));
+      await safeFetchJson('/api/hr/employee', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${sessionToken}`,
         },
-        body: JSON.stringify({ employee }),
+        body: JSON.stringify({ employee: updatedBase }),
       });
     }
   };
 
   const handleDeleteEmployee = async (employeeId: string) => {
-    if (isAdminSession && uid) {
-      const ref = doc(db, 'employees', employeeId);
+    if (canUseDirectFirestore) {
       try {
-        await deleteDoc(ref);
-        await deleteDoc(doc(db, 'publicRoster', employeeId)).catch(() => {});
-        setHasPendingSync(true);
+        const batch = writeBatch(db);
+        batch.delete(doc(db, 'employees', employeeId));
+        batch.delete(doc(db, 'publicRoster', employeeId));
+        await batch.commit();
+        if (isAdminSession) setHasPendingSync(true);
+        return;
       } catch (error) {
-        handleFirestoreError(error, OperationType.DELETE, `employees/${employeeId}`);
+        if (isAdminSession && uid) {
+          handleFirestoreError(error, OperationType.DELETE, `employees/${employeeId}`);
+        }
       }
-      return;
     }
 
-    if (sessionToken) {
-      setEmployees((prev) => prev.filter((e) => e.id !== employeeId));
-      await fetch(`/api/hr/employee/${encodeURIComponent(employeeId)}`, {
+    if (sessionToken && !sessionToken.endsWith('.localclient')) {
+      setRawEmployees((prev) => prev.filter((e) => e.id !== employeeId));
+      await safeFetchJson(`/api/hr/employee/${encodeURIComponent(employeeId)}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${sessionToken}` },
       });
@@ -1479,9 +2320,10 @@ function PortalShell() {
     competencyScores: CompetencyScores;
     recommendedDepartmentId: DepartmentId | null;
   }) => {
-    let targetEmpId = payload.existingEmployeeId ?? `emp_${Date.now()}`;
+    const targetEmpId = payload.existingEmployeeId ?? makeUniqueId('emp');
     let targetName = '';
     let targetNip = '';
+    const targetOwnerUid = uid || workspaceOwnerUid || 'workspace_mirror';
 
     const passedStatus =
       payload.competencyScores.overall >= 75
@@ -1490,13 +2332,15 @@ function PortalShell() {
         ? 'Lulus Bersyarat'
         : 'Tidak Lulus';
 
-    if (isAdminSession && uid) {
-      if (payload.mode === 'new' && payload.newEmployee) {
-        targetName = payload.newEmployee.fullName;
-        targetNip = payload.newEmployee.nip;
-        const empRef = doc(db, 'employees', targetEmpId);
-        try {
-          await setDoc(empRef, {
+    const assessId = makeUniqueId('asmt');
+
+    if (canUseDirectFirestore) {
+      try {
+        const batch = writeBatch(db);
+        if (payload.mode === 'new' && payload.newEmployee) {
+          targetName = payload.newEmployee.fullName.trim().slice(0, 100);
+          targetNip = payload.newEmployee.nip.trim().toUpperCase().slice(0, 32);
+          batch.set(doc(db, 'employees', targetEmpId), {
             nip: targetNip,
             fullName: targetName,
             rankId: 'intern',
@@ -1514,64 +2358,61 @@ function PortalShell() {
             recommendedDepartmentId: payload.recommendedDepartmentId ?? null,
             infractionHistory: [],
             notes: `Hasil asesmen awal DISC (${payload.discResult.profileCode}) & uji pedoman.`,
-            ownerUid: uid,
-            createdAt: Timestamp.now(),
-            updatedAt: Timestamp.now(),
+            ...(portalSyncKey ? { syncKey: portalSyncKey } : {}),
+            ownerUid: targetOwnerUid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
           });
-          await upsertPublicRoster({
-            id: targetEmpId,
+          batch.set(doc(db, 'publicRoster', targetEmpId), {
             nip: targetNip,
             fullName: targetName,
             rankId: 'intern',
             departmentId: payload.newEmployee.departmentId ?? null,
             weeklyDutyHours: 0,
+            visibility: 'public',
+            ownerUid: targetOwnerUid,
+            updatedAt: serverTimestamp(),
           });
-        } catch (error) {
-          handleFirestoreError(error, OperationType.CREATE, `employees/${targetEmpId}`);
-        }
-      } else if (payload.existingEmployeeId) {
-        const existingEmp = employees.find((e) => e.id === payload.existingEmployeeId);
-        targetName = existingEmp?.fullName ?? 'Pegawai';
-        targetNip = existingEmp?.nip ?? '';
-        const empRef = doc(db, 'employees', targetEmpId);
-        try {
-          await updateDoc(empRef, {
+        } else if (payload.existingEmployeeId) {
+          const existingEmp = rawEmployees.find((e) => e.id === payload.existingEmployeeId);
+          targetName = (existingEmp?.fullName ?? 'Pegawai').slice(0, 100);
+          targetNip = (existingEmp?.nip ?? 'SA-GOV-0000').toUpperCase().slice(0, 32);
+          batch.update(doc(db, 'employees', targetEmpId), {
             discResult: payload.discResult,
             competencyScores: payload.competencyScores,
             recommendedDepartmentId: payload.recommendedDepartmentId ?? null,
             fitAndProperStatus: passedStatus,
-            updatedAt: Timestamp.now(),
+            updatedAt: serverTimestamp(),
           });
-        } catch (error) {
-          handleFirestoreError(error, OperationType.UPDATE, `employees/${targetEmpId}`);
         }
-      }
 
-      const assessId = `asmt_${Date.now()}`;
-      const assessRef = doc(db, 'assessments', assessId);
-      try {
-        await setDoc(assessRef, {
+        batch.set(doc(db, 'assessments', assessId), {
           employeeId: targetEmpId,
           employeeName: targetName,
           nip: targetNip,
           discResult: payload.discResult,
           competencyScores: payload.competencyScores,
           recommendedDepartmentId: payload.recommendedDepartmentId ?? null,
-          ownerUid: uid,
-          createdAt: Timestamp.now(),
+          ...(portalSyncKey ? { syncKey: portalSyncKey } : {}),
+          ownerUid: targetOwnerUid,
+          createdAt: serverTimestamp(),
         });
-        setHasPendingSync(true);
+
+        await batch.commit();
+        if (isAdminSession) setHasPendingSync(true);
+        return;
       } catch (error) {
-        handleFirestoreError(error, OperationType.CREATE, `assessments/${assessId}`);
+        if (isAdminSession && uid) {
+          handleFirestoreError(error, OperationType.WRITE, `assessments/${targetEmpId}`);
+        }
       }
-      return;
     }
 
-    if (sessionToken) {
+    if (sessionToken && !sessionToken.endsWith('.localclient')) {
       let updatedEmployee: EmployeeRecord | undefined;
       if (payload.mode === 'new' && payload.newEmployee) {
-        targetName = payload.newEmployee.fullName;
-        targetNip = payload.newEmployee.nip;
+        targetName = payload.newEmployee.fullName.trim().slice(0, 100);
+        targetNip = payload.newEmployee.nip.trim().toUpperCase().slice(0, 32);
         updatedEmployee = {
           id: targetEmpId,
           nip: targetNip,
@@ -1591,11 +2432,11 @@ function PortalShell() {
           recommendedDepartmentId: payload.recommendedDepartmentId,
           infractionHistory: [],
           notes: `Hasil asesmen awal DISC (${payload.discResult.profileCode}) & uji pedoman.`,
-          ownerUid: 'workspace_mirror',
+          ownerUid: targetOwnerUid,
         };
-        setEmployees((prev) => [...prev, updatedEmployee!]);
+        setRawEmployees((prev) => [...prev, updatedEmployee!]);
       } else if (payload.existingEmployeeId) {
-        const existingEmp = employees.find((e) => e.id === payload.existingEmployeeId);
+        const existingEmp = rawEmployees.find((e) => e.id === payload.existingEmployeeId);
         targetName = existingEmp?.fullName ?? 'Pegawai';
         targetNip = existingEmp?.nip ?? 'SA-GOV-0000';
         if (existingEmp) {
@@ -1606,14 +2447,14 @@ function PortalShell() {
             recommendedDepartmentId: payload.recommendedDepartmentId,
             fitAndProperStatus: passedStatus,
           };
-          setEmployees((prev) =>
+          setRawEmployees((prev) =>
             prev.map((e) => (e.id === updatedEmployee!.id ? updatedEmployee! : e))
           );
         }
       }
 
       const newAssessment: SavedAssessmentSession = {
-        id: `asmt_${Date.now()}`,
+        id: assessId,
         employeeId: targetEmpId,
         employeeName: targetName,
         nip: targetNip,
@@ -1621,9 +2462,9 @@ function PortalShell() {
         competencyScores: payload.competencyScores,
         recommendedDepartmentId: payload.recommendedDepartmentId,
       };
-      setAssessments((prev) => [newAssessment, ...prev]);
+      setRawAssessments((prev) => [newAssessment, ...prev]);
 
-      await fetch('/api/hr/assessment', {
+      await safeFetchJson('/api/hr/assessment', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1635,34 +2476,17 @@ function PortalShell() {
   };
 
   const handlePromoteEmployee = async (employee: EmployeeRecord, nextRankId: RankId) => {
+    const baseHours = getBaseWeeklyHours(employee.id, employee.weeklyDutyHours);
     const promoted: EmployeeRecord = {
       ...employee,
       rankId: nextRankId,
       departmentId: employee.recommendedDepartmentId ?? employee.departmentId ?? null,
+      weeklyDutyHours: baseHours,
       activeDaysInRank: 0,
       fitAndProperStatus: 'Belum Tes',
       prokerPresented: false,
       homRecommendation: 'Belum Ada',
     };
-    if (isAdminSession && uid) {
-      const ref = doc(db, 'employees', employee.id);
-      try {
-        await updateDoc(ref, {
-          rankId: promoted.rankId,
-          departmentId: promoted.departmentId,
-          activeDaysInRank: 0,
-          fitAndProperStatus: 'Belum Tes',
-          prokerPresented: false,
-          homRecommendation: 'Belum Ada',
-          updatedAt: Timestamp.now(),
-        });
-        await upsertPublicRoster(promoted);
-        setHasPendingSync(true);
-      } catch (error) {
-        handleFirestoreError(error, OperationType.UPDATE, `employees/${employee.id}`);
-      }
-      return;
-    }
     await handleUpdateEmployee(promoted);
   };
 
@@ -1670,25 +2494,10 @@ function PortalShell() {
     employee: EmployeeRecord,
     deptId: DepartmentId | null
   ) => {
-    const updated = { ...employee, departmentId: deptId };
-    if (isAdminSession && uid) {
-      const ref = doc(db, 'employees', employee.id);
-      try {
-        await updateDoc(ref, {
-          departmentId: deptId,
-          updatedAt: Timestamp.now(),
-        });
-        await upsertPublicRoster(updated);
-        setHasPendingSync(true);
-      } catch (error) {
-        handleFirestoreError(error, OperationType.UPDATE, `employees/${employee.id}`);
-      }
-      return;
-    }
-    await handleUpdateEmployee(updated);
+    await handleUpdateEmployee({ ...employee, departmentId: deptId });
   };
 
-  // Tap ID Government Clock In & Clock Out handlers (Admin, HR, and Unauthenticated Kiosk)
+  // Tap ID Government Clock In & Clock Out handlers (works both when logged in AND when Admin/HR is logged out; race-safe across 30+ users)
   const handleClockIn = async (
     employee: EmployeeRecord,
     method: AttendanceMethod,
@@ -1704,80 +2513,82 @@ function PortalShell() {
     const now = new Date();
     const nowIso = now.toISOString();
     const dateStr = nowIso.slice(0, 10);
-    const logId = `att_${Date.now()}`;
+    const targetOwnerUid = uid || employee.ownerUid || workspaceOwnerUid || 'workspace_mirror';
+    const isAuthenticatedOperational = Boolean(sessionUser) && canUseDirectFirestore && !terminalLockedMode;
 
-    const newLog: AttendanceRecord = {
-      id: logId,
-      employeeId: employee.id,
-      nip: employee.nip,
-      employeeName: employee.fullName,
-      departmentId: employee.departmentId ?? null,
-      rankId: employee.rankId,
-      date: dateStr,
-      clockInIso: nowIso,
-      clockOutIso: null,
-      durationHours: 0,
-      status: 'on_duty',
-      tapMethod: method,
-      rawTapSummary: rawTapSummary.slice(0, 220),
-      ownerUid: uid || 'workspace_mirror',
-    };
-
-    if (isAdminSession && uid) {
-      const ref = doc(db, 'attendanceLogs', logId);
+    if (isAuthenticatedOperational) {
+      const logId = makeUniqueId('att');
       try {
-        await setDoc(ref, {
-          employeeId: newLog.employeeId,
-          nip: newLog.nip,
-          employeeName: newLog.employeeName,
-          departmentId: newLog.departmentId,
-          rankId: newLog.rankId,
-          date: newLog.date,
-          clockInIso: newLog.clockInIso,
+        await setDoc(doc(db, 'attendanceLogs', logId), {
+          employeeId: employee.id,
+          nip: employee.nip.toUpperCase().slice(0, 32),
+          employeeName: employee.fullName.slice(0, 100),
+          departmentId: employee.departmentId ?? null,
+          rankId: employee.rankId,
+          date: dateStr,
+          clockInIso: nowIso,
           clockOutIso: null,
           durationHours: 0,
           status: 'on_duty',
-          tapMethod: newLog.tapMethod,
-          rawTapSummary: newLog.rawTapSummary,
-          ownerUid: uid,
-          createdAt: Timestamp.now(),
-          updatedAt: Timestamp.now(),
+          tapMethod: method,
+          rawTapSummary: rawTapSummary.slice(0, 220),
+          ...(portalSyncKey ? { syncKey: portalSyncKey } : {}),
+          ownerUid: targetOwnerUid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
         });
-        setHasPendingSync(true);
+        if (isAdminSession) setHasPendingSync(true);
+        return;
       } catch (error) {
-        handleFirestoreError(error, OperationType.CREATE, `attendanceLogs/${logId}`);
+        if (isAdminSession && uid) {
+          handleFirestoreError(error, OperationType.CREATE, `attendanceLogs/${logId}`);
+        }
       }
-      return;
     }
 
-    if (sessionToken) {
-      setAttendanceLogs((prev) => [newLog, ...prev]);
-      await fetch('/api/hr/clock-in', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${sessionToken}`,
-        },
-        body: JSON.stringify({ log: newLog }),
+    // Real-time Firestore publicAttendance path (works even when Admin/HR is logged out across all computers)
+    const pubLogId = makeUniqueId('pubatt');
+    try {
+      await setDoc(doc(db, 'publicAttendance', pubLogId), {
+        employeeId: employee.id,
+        nip: employee.nip.toUpperCase().slice(0, 32),
+        employeeName: employee.fullName.slice(0, 100),
+        departmentId: employee.departmentId ?? null,
+        rankId: employee.rankId,
+        date: dateStr,
+        clockInIso: nowIso,
+        clockOutIso: null,
+        durationHours: 0,
+        status: 'on_duty',
+        tapMethod: method,
+        rawTapSummary: rawTapSummary.slice(0, 220),
+        visibility: 'public',
+        reconciled: false,
+        ownerUid: targetOwnerUid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
       });
       return;
+    } catch {
+      // fall through to API mirror if available
     }
 
-    // Public unauthenticated terminal mode
-    const res = await fetch('/api/public/clock-in', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        employeeId: employee.id,
-        tapMethod: method,
-        rawTapSummary,
-      }),
-    });
-    const data = (await res.json()) as { ok?: boolean; log?: AttendanceRecord; error?: string };
-    if (!res.ok || !data.log) {
-      throw new Error(data.error || 'Gagal mencatat Absen Masuk.');
+    const res = await safeFetchJson<{ ok?: boolean; log?: AttendanceRecord; error?: string }>(
+      '/api/public/clock-in',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          employeeId: employee.id,
+          tapMethod: method,
+          rawTapSummary,
+        }),
+      }
+    );
+    if (!res.ok || !res.json?.log) {
+      throw new Error(res.json?.error || 'Gagal mencatat Absen Masuk ke server real-time.');
     }
-    setAttendanceLogs((prev) => [data.log!, ...prev]);
+    setRawOfficialAttendance((prev) => [res.json!.log!, ...prev]);
   };
 
   const handleClockOut = async (
@@ -1789,49 +2600,88 @@ function PortalShell() {
     const startMs = new Date(activeLog.clockInIso).getTime();
     const elapsedHours = Number.isNaN(startMs)
       ? 0.05
-      : Math.max(0.01, Number(((now.getTime() - startMs) / 3600000).toFixed(2)));
+      : Math.max(0.01, Math.min(48, Number(((now.getTime() - startMs) / 3600000).toFixed(2))));
 
-    const nextWeeklyHours = Math.min(
-      168,
-      Number((employee.weeklyDutyHours + elapsedHours).toFixed(2))
-    );
+    const isPublicLog =
+      activeLog.id.startsWith('pubatt_') ||
+      activeLog.visibility === 'public' ||
+      rawPublicAttendance.some((p) => p.id === activeLog.id);
 
-    if (isAdminSession && uid) {
-      const logRef = doc(db, 'attendanceLogs', activeLog.id);
-      const empRef = doc(db, 'employees', employee.id);
-      try {
-        await updateDoc(logRef, {
-          clockOutIso: nowIso,
-          durationHours: elapsedHours,
-          status: 'completed',
-          updatedAt: Timestamp.now(),
-        });
-        await updateDoc(empRef, {
-          weeklyDutyHours: nextWeeklyHours,
-          updatedAt: Timestamp.now(),
-        });
-        await upsertPublicRoster({ ...employee, weeklyDutyHours: nextWeeklyHours });
-        setHasPendingSync(true);
-      } catch (error) {
-        handleFirestoreError(error, OperationType.UPDATE, `attendanceLogs/${activeLog.id}`);
-      }
+    if (isPublicLog) {
+      await updateDoc(doc(db, 'publicAttendance', activeLog.id), {
+        clockOutIso: nowIso,
+        durationHours: elapsedHours,
+        status: 'completed',
+        updatedAt: serverTimestamp(),
+      });
       return;
     }
 
-    if (sessionToken) {
-      setAttendanceLogs((prev) =>
+    const targetOwnerUid = employee.ownerUid || uid || workspaceOwnerUid || 'workspace_mirror';
+
+    if (canUseDirectFirestore) {
+      try {
+        await runTransaction(db, async (tx) => {
+          const logRef = doc(db, 'attendanceLogs', activeLog.id);
+          const empRef = doc(db, 'employees', employee.id);
+          const [logSnap, empSnap] = await Promise.all([tx.get(logRef), tx.get(empRef)]);
+          if (!logSnap.exists() || logSnap.data()?.status === 'completed') {
+            return;
+          }
+          const currentHours = empSnap.exists()
+            ? Number((empSnap.data() as Partial<EmployeeRecord>).weeklyDutyHours) || 0
+            : getBaseWeeklyHours(employee.id, employee.weeklyDutyHours);
+          const nextHours = Math.min(168, Number((currentHours + elapsedHours).toFixed(2)));
+
+          tx.update(logRef, {
+            clockOutIso: nowIso,
+            durationHours: elapsedHours,
+            status: 'completed',
+            updatedAt: serverTimestamp(),
+          });
+          if (empSnap.exists()) {
+            tx.update(empRef, {
+              weeklyDutyHours: nextHours,
+              updatedAt: serverTimestamp(),
+            });
+          }
+          tx.set(doc(db, 'publicRoster', employee.id), {
+            nip: employee.nip.toUpperCase().slice(0, 32),
+            fullName: employee.fullName.slice(0, 100),
+            rankId: employee.rankId,
+            departmentId: employee.departmentId ?? null,
+            weeklyDutyHours: nextHours,
+            visibility: 'public',
+            ownerUid: targetOwnerUid,
+            updatedAt: serverTimestamp(),
+          });
+        });
+        if (isAdminSession) setHasPendingSync(true);
+        return;
+      } catch (error) {
+        if (isAdminSession && uid) {
+          handleFirestoreError(error, OperationType.UPDATE, `attendanceLogs/${activeLog.id}`);
+        }
+      }
+    }
+
+    const baseHours = getBaseWeeklyHours(employee.id, employee.weeklyDutyHours);
+    const nextBaseHours = Math.min(168, Number((baseHours + elapsedHours).toFixed(2)));
+
+    if (sessionToken && !sessionToken.endsWith('.localclient')) {
+      setRawOfficialAttendance((prev) =>
         prev.map((l) =>
           l.id === activeLog.id
             ? { ...l, clockOutIso: nowIso, durationHours: elapsedHours, status: 'completed' }
             : l
         )
       );
-      setEmployees((prev) =>
+      setRawEmployees((prev) =>
         prev.map((e) =>
-          e.id === employee.id ? { ...e, weeklyDutyHours: nextWeeklyHours } : e
+          e.id === employee.id ? { ...e, weeklyDutyHours: nextBaseHours } : e
         )
       );
-      await fetch('/api/hr/clock-out', {
+      await safeFetchJson('/api/hr/clock-out', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1842,34 +2692,32 @@ function PortalShell() {
           clockOutIso: nowIso,
           durationHours: elapsedHours,
           employeeId: employee.id,
-          weeklyDutyHours: nextWeeklyHours,
+          weeklyDutyHours: nextBaseHours,
         }),
       });
       return;
     }
 
-    // Public unauthenticated terminal mode
-    const res = await fetch('/api/public/clock-out', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ employeeId: employee.id }),
-    });
-    const data = (await res.json()) as {
+    const res = await safeFetchJson<{
       ok?: boolean;
       log?: AttendanceRecord;
       weeklyDutyHours?: number;
       error?: string;
-    };
-    if (!res.ok || !data.log) {
-      throw new Error(data.error || 'Gagal mencatat Absen Pulang.');
+    }>('/api/public/clock-out', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ employeeId: employee.id }),
+    });
+    if (!res.ok || !res.json?.log) {
+      throw new Error(res.json?.error || 'Gagal mencatat Absen Pulang.');
     }
-    setAttendanceLogs((prev) =>
-      prev.map((l) => (l.id === activeLog.id ? data.log! : l))
+    setRawOfficialAttendance((prev) =>
+      prev.map((l) => (l.id === activeLog.id ? res.json!.log! : l))
     );
-    if (typeof data.weeklyDutyHours === 'number') {
-      setEmployees((prev) =>
+    if (typeof res.json.weeklyDutyHours === 'number') {
+      setRawEmployees((prev) =>
         prev.map((e) =>
-          e.id === employee.id ? { ...e, weeklyDutyHours: data.weeklyDutyHours! } : e
+          e.id === employee.id ? { ...e, weeklyDutyHours: res.json!.weeklyDutyHours! } : e
         )
       );
     }
@@ -1879,16 +2727,29 @@ function PortalShell() {
     updates: Array<{ employee: EmployeeRecord; fields: Partial<EmployeeRecord> }>
   ) => {
     if (!uid || updates.length === 0) return;
-    for (const item of updates) {
-      const ref = doc(db, 'employees', item.employee.id);
-      try {
-        await updateDoc(ref, {
+    try {
+      const batch = writeBatch(db);
+      for (const item of updates) {
+        const merged = { ...item.employee, ...item.fields };
+        batch.update(doc(db, 'employees', item.employee.id), {
           ...item.fields,
-          updatedAt: Timestamp.now(),
+          updatedAt: serverTimestamp(),
         });
-      } catch (error) {
-        handleFirestoreError(error, OperationType.UPDATE, `employees/${item.employee.id}`);
+        batch.set(doc(db, 'publicRoster', item.employee.id), {
+          nip: merged.nip.toUpperCase(),
+          fullName: merged.fullName,
+          rankId: merged.rankId,
+          departmentId: merged.departmentId ?? null,
+          weeklyDutyHours: Number((merged.weeklyDutyHours ?? 0).toFixed(2)),
+          visibility: 'public',
+          ownerUid: merged.ownerUid || uid,
+          updatedAt: serverTimestamp(),
+        });
       }
+      await batch.commit();
+      setHasPendingSync(true);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, 'employees');
     }
   };
 
@@ -1959,267 +2820,309 @@ function PortalShell() {
 
   if (!authReady) {
     return (
-      <div className="min-h-screen bg-slate-50 flex items-center justify-center">
-        <div className="text-xs font-medium text-slate-500">Memuat portal kepegawaian...</div>
+      <div className="min-h-screen bg-[#F8F7F4] flex items-center justify-center p-6">
+        <div className="bg-white border-2 border-[#111113] shadow-[6px_6px_0px_#111113] px-6 py-4 font-mono text-xs uppercase tracking-widest text-[#111113]">
+          Memuat portal kepegawaian...
+        </div>
       </div>
     );
   }
 
-  // Dual-Tab Login / Tap ID Government Terminal Gate
+  // Dual-Mode Gate: Admin/HR Portal requires Login, while Employees can Tap ID Attendance even when Admin is logged out
   if (!sessionUser || terminalLockedMode) {
     const showAdminFirstClaim =
       credTab === 'admin' && !authStatus.adminClaimed && !authStatus.hasEnvAdminPasscode;
 
     return (
-      <div className="min-h-screen bg-slate-50 py-8 px-4 sm:px-6">
-        <div className="max-w-5xl mx-auto space-y-6">
-          {/* Top Brand + Dual-Tab Selector */}
-          <div className="bg-white border border-slate-200 p-5 flex flex-wrap items-center justify-between gap-4">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 bg-slate-900 text-white flex items-center justify-center shrink-0">
-                <Landmark className="w-5 h-5" />
-              </div>
-              <div>
-                <h1 className="text-base font-bold text-slate-900">
-                  Portal SDM &amp; Terminal Tap ID Government
-                </h1>
-                <p className="text-xs text-slate-500">
-                  Pemerintah San Andreas · Autentikasi Admin/HR &amp; Presensi Pegawai
-                </p>
-              </div>
-            </div>
-
-            <div className="inline-flex border border-slate-300 bg-slate-50 p-1 gap-1">
-              <button
-                type="button"
-                onClick={() => setLoginTab('admin_hr')}
-                className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold transition-colors cursor-pointer ${
-                  loginTab === 'admin_hr'
-                    ? 'bg-slate-900 text-white'
-                    : 'text-slate-700 hover:bg-white'
-                }`}
-              >
-                <ShieldCheck className="w-3.5 h-3.5" />
-                Login Admin &amp; HR
-              </button>
-              <button
-                type="button"
-                onClick={() => setLoginTab('tap_id')}
-                className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold transition-colors cursor-pointer ${
-                  loginTab === 'tap_id'
-                    ? 'bg-slate-900 text-white'
-                    : 'text-slate-700 hover:bg-white'
-                }`}
-              >
-                <CreditCard className="w-3.5 h-3.5" />
-                Tap ID Government (Absensi)
-              </button>
-            </div>
-          </div>
-
-          {loginTab === 'admin_hr' ? (
-            <div className="max-w-lg mx-auto bg-white border border-slate-200 p-7 space-y-5">
-              {/* Role Switch: Admin vs HR */}
-              <div className="grid grid-cols-2 border border-slate-200 bg-slate-50 p-1 gap-1 text-xs font-semibold">
+      <div className="min-h-screen bg-[#F8F7F4] py-8 px-4 sm:px-6 flex flex-col justify-center">
+        {loginTab === 'admin_hr' ? (
+          <div className="w-full max-w-[500px] mx-auto bg-white border-2 border-[#111113] shadow-[8px_8px_0px_#111113] p-8">
+            {/* Variation 1 Underlined Monospace Nav Tabs */}
+            <div className="flex flex-wrap items-center justify-between gap-3 mb-7">
+              <div className="flex items-center gap-5">
                 <button
                   type="button"
-                  onClick={() => {
-                    setCredTab('admin');
-                    setLoginUsername('admin');
-                    setAuthError(null);
-                  }}
-                  className={`py-2 px-3 transition-colors cursor-pointer ${
-                    credTab === 'admin'
-                      ? 'bg-slate-900 text-white'
-                      : 'text-slate-700 hover:bg-white'
-                  }`}
+                  onClick={() => setLoginTab('admin_hr')}
+                  className="font-mono text-[11px] uppercase tracking-[0.12em] font-bold underline underline-offset-4 decoration-2 decoration-[#d35400] text-[#111113] cursor-pointer whitespace-nowrap"
                 >
-                  Login Admin (Full &amp; Database)
+                  {sessionUser ? 'Status Sesi' : 'Admin Login'}
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    setCredTab('hr');
-                    setLoginUsername('');
-                    setAuthError(null);
-                  }}
-                  className={`py-2 px-3 transition-colors cursor-pointer ${
-                    credTab === 'hr'
-                      ? 'bg-slate-900 text-white'
-                      : 'text-slate-700 hover:bg-white'
-                  }`}
+                  onClick={() => setLoginTab('tap_id')}
+                  className="font-mono text-[11px] uppercase tracking-[0.12em] underline underline-offset-4 text-[#111113]/45 hover:text-[#111113] transition-opacity cursor-pointer whitespace-nowrap"
                 >
-                  Login HR (Operasional)
+                  Absensi Goverment
                 </button>
               </div>
 
-              {sessionUser ? (
-                <div className="space-y-4">
-                  <div className="p-3 bg-slate-50 border border-slate-200 text-xs">
-                    <div className="font-semibold text-slate-900">
-                      Sesi Aktif: {sessionUser.displayName} ({sessionUser.role.toUpperCase()})
-                    </div>
-                    <div className="text-slate-500">Username: {sessionUser.username}</div>
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setTerminalLockedMode(false)}
-                      className="px-4 py-2.5 bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 cursor-pointer"
-                    >
-                      Kembali ke Portal
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleLogoutAll}
-                      className="px-4 py-2.5 border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-                    >
-                      Keluar
-                    </button>
-                  </div>
-                </div>
-              ) : showAdminFirstClaim ? (
-                <form onSubmit={handleClaimAdmin} className="space-y-4">
-                  <div className="space-y-1">
-                    <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                      <KeyRound className="w-3.5 h-3.5 text-slate-900" />
-                      Setup Awal Administrator
-                    </div>
-                    <h2 className="text-base font-bold text-slate-900">
-                      Buat Password Admin Pertama Kali
-                    </h2>
-                    <p className="text-xs text-slate-600 leading-relaxed">
-                      Buat password khusus Admin untuk membuka akses database Google Drive dan mengelola akun staf HR.
-                    </p>
-                  </div>
-
-                  {authError && (
-                    <div className="p-3 bg-red-50 border border-red-200 text-xs text-red-800">
-                      {authError}
-                    </div>
-                  )}
-
-                  <div className="space-y-3 text-xs">
-                    <div>
-                      <label className="block font-semibold text-slate-700 mb-1">
-                        Password Admin Baru (Min. 8 Karakter)
-                      </label>
-                      <input
-                        type="password"
-                        value={claimPassword}
-                        onChange={(e) => setClaimPassword(e.target.value)}
-                        placeholder="Masukkan password Admin..."
-                        className="w-full px-3 py-2 border border-slate-300 text-sm text-slate-900"
-                        required
-                      />
-                    </div>
-                    <div>
-                      <label className="block font-semibold text-slate-700 mb-1">
-                        Konfirmasi Password Admin
-                      </label>
-                      <input
-                        type="password"
-                        value={claimConfirm}
-                        onChange={(e) => setClaimConfirm(e.target.value)}
-                        placeholder="Ulangi password Admin..."
-                        className="w-full px-3 py-2 border border-slate-300 text-sm text-slate-900"
-                        required
-                      />
-                    </div>
-                  </div>
-
+              {sessionUser && (
+                <div className="flex items-center gap-2">
                   <button
-                    type="submit"
-                    disabled={signingIn}
-                    className="w-full py-2.5 px-4 bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+                    type="button"
+                    onClick={() => setTerminalLockedMode(false)}
+                    className="px-2.5 py-1 bg-[#111113] text-[#F8F7F4] font-display uppercase tracking-wider text-[11px] font-bold hover:bg-[#d35400] cursor-pointer"
                   >
-                    {signingIn ? 'Mengaktifkan...' : 'Simpan Password & Masuk sebagai Admin'}
+                    Portal
                   </button>
-                </form>
-              ) : (
-                <form onSubmit={handlePasswordLogin} className="space-y-4">
-                  <div className="space-y-1">
-                    <h2 className="text-base font-bold text-slate-900">
-                      {credTab === 'admin'
-                        ? 'Masuk sebagai Administrator'
-                        : 'Masuk sebagai Staf Human Resources (HR)'}
-                    </h2>
-                    <p className="text-xs text-slate-600 leading-relaxed">
-                      {credTab === 'admin'
-                        ? 'Hanya Admin yang dapat mengakses database, kredensial HR, serta sinkronisasi otomatis Google Drive Spreadsheet.'
-                        : 'Staf HR dapat mengakses penilaian DISC, pemetaan karir, direktori pegawai, serta terminal absensi Tap ID.'}
-                    </p>
+                  <button
+                    type="button"
+                    onClick={handleLogoutAll}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 border border-[#111113] text-[#b91c1c] font-display uppercase tracking-wider text-[11px] font-bold hover:bg-[#b91c1c] hover:text-white cursor-pointer"
+                  >
+                    <LogOut className="w-3 h-3" />
+                    Logout
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <h1 className="text-[2rem] leading-[0.95] font-bold text-[#111113] tracking-[-0.04em]">
+              Portal SDM &amp;
+              <br />
+              Absensi Goverment
+            </h1>
+            <div className="v1-label mt-2">Pemerintah San Andreas</div>
+
+            <hr className="my-6 border border-[#111113]" />
+
+            {sessionUser ? (
+              <div className="space-y-4">
+                <div className="p-4 bg-[#F8F7F4] border border-[#111113] text-xs space-y-1">
+                  <div className="v1-label">Sesi Aktif</div>
+                  <div className="font-bold text-[#111113] text-sm">
+                    {sessionUser.displayName} ({sessionUser.role.toUpperCase()})
                   </div>
+                  <div className="font-mono text-[#111113]/70">@{sessionUser.username}</div>
+                </div>
+                <div className="space-y-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setTerminalLockedMode(false)}
+                    className="w-full py-3.5 px-4 bg-[#111113] text-[#F8F7F4] font-display uppercase tracking-wider text-sm font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer"
+                  >
+                    Kembali ke Portal SDM
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleLogoutAll}
+                    className="w-full inline-flex items-center justify-center gap-2 py-3 px-4 border border-[#111113] bg-transparent font-display uppercase tracking-wider text-xs font-bold text-[#b91c1c] hover:bg-[#b91c1c] hover:text-white transition-colors cursor-pointer"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    Logout Sesi Sekarang
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-5">
+                {/* Role Switch: Admin vs HR */}
+                <div className="grid grid-cols-2 border border-[#111113] text-xs">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCredTab('admin');
+                      setLoginUsername('admin');
+                      setAuthError(null);
+                    }}
+                    className={`py-2.5 px-3 font-mono text-[11px] uppercase tracking-wider font-bold transition-colors cursor-pointer ${
+                      credTab === 'admin'
+                        ? 'bg-[#111113] text-[#F8F7F4]'
+                        : 'bg-white text-[#111113]/65 hover:text-[#111113]'
+                    }`}
+                  >
+                    Admin (Full)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCredTab('hr');
+                      setLoginUsername('');
+                      setAuthError(null);
+                    }}
+                    className={`py-2.5 px-3 font-mono text-[11px] uppercase tracking-wider font-bold border-l border-[#111113] transition-colors cursor-pointer ${
+                      credTab === 'hr'
+                        ? 'bg-[#111113] text-[#F8F7F4]'
+                        : 'bg-white text-[#111113]/65 hover:text-[#111113]'
+                    }`}
+                  >
+                    Staf HR
+                  </button>
+                </div>
 
-                  {authError && (
-                    <div className="p-3 bg-red-50 border border-red-200 text-xs text-red-800">
-                      {authError}
+                {showAdminFirstClaim ? (
+                  <form onSubmit={handleClaimAdmin} className="space-y-4">
+                    <div className="space-y-1">
+                      <div className="v1-label inline-flex items-center gap-1.5 text-[#d35400]">
+                        <KeyRound className="w-3.5 h-3.5" />
+                        Setup Awal Administrator
+                      </div>
+                      <h2 className="text-lg font-bold text-[#111113]">
+                        Buat Password Admin Pertama Kali
+                      </h2>
+                      <p className="text-xs text-[#111113]/70 leading-relaxed">
+                        Tetapkan password Admin untuk membuka akses database Google Drive dan mengelola akun staf HR.
+                      </p>
                     </div>
-                  )}
 
-                  <div className="space-y-3 text-xs">
+                    {authError && (
+                      <div className="p-3 bg-red-50 border border-[#b91c1c] text-xs font-mono text-[#991b1b]">
+                        {authError}
+                      </div>
+                    )}
+
+                    <div className="space-y-3">
+                      <div>
+                        <label className="v1-label block mb-1">
+                          Password Admin Baru (Min. 8 Karakter)
+                        </label>
+                        <input
+                          type="password"
+                          value={claimPassword}
+                          onChange={(e) => setClaimPassword(e.target.value)}
+                          placeholder="••••••••"
+                          className="w-full p-3 border border-[#111113] bg-white font-mono text-sm text-[#111113]"
+                          required
+                        />
+                      </div>
+                      <div>
+                        <label className="v1-label block mb-1">
+                          Konfirmasi Password Admin
+                        </label>
+                        <input
+                          type="password"
+                          value={claimConfirm}
+                          onChange={(e) => setClaimConfirm(e.target.value)}
+                          placeholder="••••••••"
+                          className="w-full p-3 border border-[#111113] bg-white font-mono text-sm text-[#111113]"
+                          required
+                        />
+                      </div>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={signingIn}
+                      className="w-full py-3.5 px-4 bg-[#111113] text-[#F8F7F4] font-display uppercase tracking-wider text-sm font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      {signingIn ? 'Mengaktifkan...' : 'Simpan & Masuk sebagai Admin'}
+                    </button>
+                  </form>
+                ) : (
+                  <form onSubmit={handlePasswordLogin} className="space-y-4">
+                    {authError && (
+                      <div className="p-3 bg-red-50 border border-[#b91c1c] text-xs font-mono text-[#991b1b]">
+                        {authError}
+                      </div>
+                    )}
+
                     <div>
-                      <label className="block font-semibold text-slate-700 mb-1">
+                      <label className="v1-label block mb-1">
                         {credTab === 'admin' ? 'Username Admin' : 'Username HR'}
                       </label>
                       <input
                         type="text"
                         value={loginUsername}
                         onChange={(e) => setLoginUsername(e.target.value)}
-                        placeholder={credTab === 'admin' ? 'admin' : 'Contoh: hr.sarah'}
-                        className="w-full px-3 py-2 border border-slate-300 font-mono text-sm text-slate-900"
+                        placeholder={credTab === 'admin' ? 'admin' : 'hr.sarah'}
+                        className="w-full p-3 border border-[#111113] bg-white font-mono text-sm text-[#111113]"
                         required={credTab === 'hr'}
                       />
                     </div>
+
                     <div>
-                      <label className="block font-semibold text-slate-700 mb-1">
-                        Password
-                      </label>
+                      <label className="v1-label block mb-1">Password</label>
                       <input
                         type="password"
                         value={loginPassword}
                         onChange={(e) => setLoginPassword(e.target.value)}
-                        placeholder="Masukkan password..."
-                        className="w-full px-3 py-2 border border-slate-300 text-sm text-slate-900"
+                        placeholder="••••••••"
+                        className="w-full p-3 border border-[#111113] bg-white font-mono text-sm text-[#111113]"
                         required
                       />
                     </div>
-                  </div>
 
-                  <button
-                    type="submit"
-                    disabled={signingIn}
-                    className="w-full py-2.5 px-4 bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 cursor-pointer disabled:opacity-50"
-                  >
-                    {signingIn
-                      ? 'Memverifikasi...'
-                      : credTab === 'admin'
-                      ? 'Masuk sebagai Admin'
-                      : 'Masuk sebagai HR'}
-                  </button>
+                    <button
+                      type="submit"
+                      disabled={signingIn}
+                      className="w-full py-3.5 px-4 bg-[#111113] text-[#F8F7F4] font-display uppercase tracking-wider text-sm font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      {signingIn
+                        ? 'Memverifikasi...'
+                        : credTab === 'admin'
+                        ? 'Masuk sebagai Admin'
+                        : 'Masuk sebagai HR'}
+                    </button>
 
-                  {credTab === 'admin' && !firebaseUser && (
-                    <div className="pt-3 border-t border-slate-200 space-y-2">
-                      <div className="text-[11px] text-slate-500">
-                        Opsional sebelum/sesudah login Admin: hubungkan akun Google Drive Admin agar Spreadsheet &amp; data password di Drive langsung dimuat otomatis ke web.
+                    {credTab === 'admin' && !firebaseUser && (
+                      <div className="pt-2">
+                        <GoogleSignInButton
+                          onClick={handleConnectGoogleDrive}
+                          disabled={signingIn}
+                          label="Hubungkan Google Drive"
+                        />
                       </div>
-                      <GoogleSignInButton
-                        onClick={handleConnectGoogleDrive}
-                        disabled={signingIn}
-                        label="Hubungkan Google Drive Admin"
-                      />
-                    </div>
-                  )}
+                    )}
 
-                  {credTab === 'admin' && firebaseUser && (
-                    <div className="p-2.5 bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-900">
-                      Google Drive Admin terhubung: <strong>{firebaseUser.email}</strong>. Masukkan password Admin di atas untuk membuka portal &amp; database.
-                    </div>
-                  )}
-                </form>
+                    {credTab === 'admin' && firebaseUser && (
+                      <div className="p-3 bg-[#F8F7F4] border border-[#111113] font-mono text-[11px] text-[#111113]">
+                        DRIVE ADMIN TERHUBUNG: <strong>{firebaseUser.email}</strong>
+                      </div>
+                    )}
+                  </form>
+                )}
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="max-w-5xl w-full mx-auto space-y-6">
+            {/* Variation 1 Header Strip for Tap ID Terminal Mode */}
+            <div className="bg-white border-2 border-[#111113] shadow-[8px_8px_0px_#111113] p-6 flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <div className="flex items-center gap-5 mb-3">
+                  <button
+                    type="button"
+                    onClick={() => setLoginTab('admin_hr')}
+                    className="font-mono text-[11px] uppercase tracking-[0.12em] underline underline-offset-4 text-[#111113]/50 hover:text-[#111113] cursor-pointer whitespace-nowrap"
+                  >
+                    {sessionUser ? 'Status Sesi' : 'Admin Login'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLoginTab('tap_id')}
+                    className="font-mono text-[11px] uppercase tracking-[0.12em] font-bold underline underline-offset-4 decoration-2 decoration-[#d35400] text-[#111113] cursor-pointer whitespace-nowrap"
+                  >
+                    Absensi Goverment
+                  </button>
+                </div>
+                <h1 className="text-2xl sm:text-3xl font-bold text-[#111113] leading-none">
+                  Absensi Goverment
+                </h1>
+                <div className="v1-label mt-1.5">
+                  Pemerintah San Andreas · Presensi Real-Time Tanpa Login Admin
+                </div>
+              </div>
+
+              {sessionUser && (
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setTerminalLockedMode(false)}
+                    className="px-4 py-2.5 bg-[#111113] text-[#F8F7F4] font-display uppercase tracking-wider text-xs font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer"
+                  >
+                    Kembali ke Portal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleLogoutAll}
+                    className="inline-flex items-center gap-1.5 px-4 py-2.5 border border-[#111113] bg-white text-[#b91c1c] font-display uppercase tracking-wider text-xs font-bold hover:bg-[#b91c1c] hover:text-white transition-colors cursor-pointer"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    Logout
+                  </button>
+                </div>
               )}
             </div>
-          ) : (
+
             <TapIdAttendanceView
               employees={employees}
               attendanceLogs={attendanceLogs}
@@ -2228,8 +3131,8 @@ function PortalShell() {
               onClockOut={handleClockOut}
               onSwitchToAdminLogin={() => setLoginTab('admin_hr')}
             />
-          )}
-        </div>
+          </div>
+        )}
 
         <WorkspaceConfirmModal
           request={confirmRequest}
@@ -2247,24 +3150,24 @@ function PortalShell() {
     : 0;
 
   return (
-    <div className="min-h-screen bg-slate-50 flex">
+    <div className="min-h-screen bg-[#F8F7F4] text-[#111113] flex">
       {/* Sidebar Desktop */}
-      <aside className="hidden lg:flex lg:w-64 lg:flex-col bg-white border-r border-slate-200 shrink-0">
-        <div className="h-14 px-5 border-b border-slate-200 flex items-center gap-3">
-          <div className="w-7 h-7 bg-slate-900 text-white flex items-center justify-center shrink-0">
+      <aside className="hidden lg:flex lg:w-64 lg:flex-col bg-white border-r-2 border-[#111113] shrink-0">
+        <div className="h-16 px-5 border-b-2 border-[#111113] flex items-center gap-3">
+          <div className="w-8 h-8 bg-[#111113] text-[#F8F7F4] flex items-center justify-center shrink-0">
             <Landmark className="w-4 h-4" />
           </div>
           <div className="min-w-0">
-            <div className="text-xs font-bold text-slate-900 truncate">
-              HR Pemerintah San Andreas
+            <div className="font-display uppercase text-sm font-bold text-[#111113] tracking-tight truncate">
+              Portal SDM San Andreas
             </div>
-            <div className="text-[11px] text-slate-500 truncate">
-              {isAdminSession ? 'Mode Administrator' : 'Mode Staf HR'}
+            <div className="font-mono text-[10px] uppercase tracking-[0.12em] text-[#d35400] truncate">
+              {isAdminSession ? 'Administrator' : 'Staf HR'}
             </div>
           </div>
         </div>
 
-        <nav className="flex-1 p-3 space-y-1">
+        <nav className="flex-1 p-3 space-y-1.5">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeSection === item.id;
@@ -2273,20 +3176,22 @@ function PortalShell() {
                 key={item.id}
                 type="button"
                 onClick={() => setActiveSection(item.id)}
-                className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 text-xs font-medium transition-colors cursor-pointer ${
+                className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 text-left transition-all cursor-pointer ${
                   active
-                    ? 'bg-slate-900 text-white'
-                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                    ? 'bg-[#111113] text-[#F8F7F4] shadow-[3px_3px_0px_#d35400]'
+                    : 'text-[#111113]/80 border border-transparent hover:border-[#111113] hover:bg-[#F8F7F4] hover:text-[#111113]'
                 }`}
               >
                 <span className="flex items-center gap-3 min-w-0">
                   <Icon className="w-4 h-4 shrink-0" />
-                  <span className="truncate">{item.label}</span>
+                  <span className="font-display uppercase tracking-wider text-xs font-bold truncate">
+                    {item.label}
+                  </span>
                 </span>
                 {item.id === 'drive_db' && (hasPendingSync || sheetDiffCount > 0) && (
                   <span
-                    className={`px-1.5 py-0.5 text-[10px] font-bold shrink-0 ${
-                      active ? 'bg-white text-slate-900' : 'bg-amber-100 text-amber-800'
+                    className={`px-1.5 py-0.5 font-mono text-[10px] font-bold shrink-0 ${
+                      active ? 'bg-[#d35400] text-white' : 'bg-[#d35400] text-white'
                     }`}
                   >
                     {sheetDiffCount > 0 ? sheetDiffCount : '!'}
@@ -2297,17 +3202,17 @@ function PortalShell() {
           })}
         </nav>
 
-        <div className="p-4 border-t border-slate-200 space-y-2.5">
-          <div className="text-xs">
-            <div className="font-semibold text-slate-900 truncate">
+        <div className="p-4 border-t-2 border-[#111113] space-y-2.5 bg-[#F8F7F4]">
+          <div className="text-xs pb-1 border-b border-[#111113]/20">
+            <div className="font-bold text-[#111113] truncate">
               {sessionUser.displayName}
             </div>
-            <div className="text-[11px] text-slate-500 truncate">
+            <div className="font-mono text-[11px] text-[#111113]/65 truncate">
               @{sessionUser.username} · {sessionUser.role.toUpperCase()}
             </div>
             {isAdminSession && firebaseUser?.email && (
-              <div className="text-[11px] text-emerald-700 truncate mt-0.5">
-                Drive: {firebaseUser.email}
+              <div className="font-mono text-[10px] text-emerald-800 truncate mt-0.5">
+                DRIVE: {firebaseUser.email}
               </div>
             )}
           </div>
@@ -2318,19 +3223,19 @@ function PortalShell() {
               setLoginTab('tap_id');
               setTerminalLockedMode(true);
             }}
-            className="w-full inline-flex items-center justify-center gap-2 px-3 py-1.5 bg-slate-100 border border-slate-300 text-xs font-semibold text-slate-800 hover:bg-slate-200 cursor-pointer"
+            className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 bg-white border border-[#111113] font-display uppercase tracking-wider text-xs font-bold text-[#111113] hover:bg-[#111113] hover:text-[#F8F7F4] transition-colors cursor-pointer"
           >
             <Lock className="w-3.5 h-3.5" />
-            Mode Terminal Tap ID
+            Mode Absensi Goverment
           </button>
 
           <button
             type="button"
             onClick={handleLogoutAll}
-            className="w-full inline-flex items-center justify-center gap-2 px-3 py-1.5 border border-slate-300 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+            className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 border border-[#111113] bg-white text-[#b91c1c] font-display uppercase tracking-wider text-xs font-bold hover:bg-[#b91c1c] hover:text-white transition-colors cursor-pointer"
           >
             <LogOut className="w-3.5 h-3.5" />
-            Keluar
+            Logout
           </button>
         </div>
       </aside>
@@ -2339,21 +3244,23 @@ function PortalShell() {
       {mobileNavOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
           <div
-            className="fixed inset-0 bg-slate-900/40"
+            className="fixed inset-0 bg-[#111113]/60"
             onClick={() => setMobileNavOpen(false)}
           />
-          <aside className="relative w-64 bg-white h-full border-r border-slate-200 flex flex-col z-10">
-            <div className="h-14 px-5 border-b border-slate-200 flex items-center justify-between">
-              <span className="text-xs font-bold text-slate-900">HR Pemerintah San Andreas</span>
+          <aside className="relative w-64 bg-white h-full border-r-2 border-[#111113] flex flex-col z-10">
+            <div className="h-16 px-5 border-b-2 border-[#111113] flex items-center justify-between">
+              <span className="font-display uppercase text-sm font-bold text-[#111113]">
+                Portal SDM San Andreas
+              </span>
               <button
                 type="button"
                 onClick={() => setMobileNavOpen(false)}
-                className="text-slate-500"
+                className="text-[#111113]"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <nav className="flex-1 p-3 space-y-1">
+            <nav className="flex-1 p-3 space-y-1.5">
               {navItems.map((item) => {
                 const Icon = item.icon;
                 const active = activeSection === item.id;
@@ -2365,8 +3272,10 @@ function PortalShell() {
                       setActiveSection(item.id);
                       setMobileNavOpen(false);
                     }}
-                    className={`w-full flex items-center gap-3 px-3 py-2.5 text-xs font-medium ${
-                      active ? 'bg-slate-900 text-white' : 'text-slate-600'
+                    className={`w-full flex items-center gap-3 px-3 py-2.5 font-display uppercase tracking-wider text-xs font-bold ${
+                      active
+                        ? 'bg-[#111113] text-[#F8F7F4] shadow-[3px_3px_0px_#d35400]'
+                        : 'text-[#111113]/80 hover:bg-[#F8F7F4]'
                     }`}
                   >
                     <Icon className="w-4 h-4" />
@@ -2375,7 +3284,7 @@ function PortalShell() {
                 );
               })}
             </nav>
-            <div className="p-4 border-t border-slate-200 space-y-2">
+            <div className="p-4 border-t-2 border-[#111113] space-y-2 bg-[#F8F7F4]">
               <button
                 type="button"
                 onClick={() => {
@@ -2383,18 +3292,18 @@ function PortalShell() {
                   setLoginTab('tap_id');
                   setTerminalLockedMode(true);
                 }}
-                className="w-full inline-flex items-center justify-center gap-2 px-3 py-1.5 bg-slate-100 border border-slate-300 text-xs font-semibold text-slate-800"
+                className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 bg-white border border-[#111113] font-display uppercase tracking-wider text-xs font-bold text-[#111113]"
               >
                 <Lock className="w-3.5 h-3.5" />
-                Mode Terminal Tap ID
+                Mode Absensi Goverment
               </button>
               <button
                 type="button"
                 onClick={handleLogoutAll}
-                className="w-full inline-flex items-center justify-center gap-2 px-3 py-1.5 border border-slate-300 text-xs font-medium text-slate-700"
+                className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 border border-[#111113] bg-white text-[#b91c1c] font-display uppercase tracking-wider text-xs font-bold"
               >
                 <LogOut className="w-3.5 h-3.5" />
-                Keluar
+                Logout
               </button>
             </div>
           </aside>
@@ -2404,82 +3313,94 @@ function PortalShell() {
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0">
         {/* Top Header */}
-        <header className="h-14 bg-white border-b border-slate-200 px-4 sm:px-6 flex items-center justify-between gap-4 shrink-0">
+        <header className="h-16 bg-white border-b-2 border-[#111113] px-4 sm:px-6 flex items-center justify-between gap-4 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileNavOpen(true)}
-              className="lg:hidden p-1.5 border border-slate-200 text-slate-700"
+              className="lg:hidden p-2 border border-[#111113] text-[#111113] hover:bg-[#111113] hover:text-[#F8F7F4]"
             >
               <Menu className="w-4 h-4" />
             </button>
-            <div className="text-xs text-slate-500 truncate">
-              Pemerintah San Andreas <span className="mx-1.5 text-slate-300">/</span>{' '}
-              <span className="font-semibold text-slate-900">{currentNav.breadcrumb}</span>
+            <div className="font-mono text-[11px] uppercase tracking-[0.1em] text-[#111113]/60 truncate">
+              Pemerintah San Andreas <span className="mx-1.5 text-[#d35400] font-bold">/</span>{' '}
+              <span className="font-bold text-[#111113]">{currentNav.breadcrumb}</span>
             </div>
           </div>
 
-          {isAdminSession && (
-            <div className="flex items-center gap-2 shrink-0">
-              {accessToken && workspaceConfig ? (
-                <button
-                  type="button"
-                  disabled={sheetSyncing}
-                  onClick={() => requestPushAllToSheets()}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 border text-xs font-semibold cursor-pointer disabled:opacity-50 ${
-                    !driveAutoSyncConfirmed || hasPendingSync
-                      ? 'bg-emerald-700 text-white border-emerald-700 hover:bg-emerald-800'
-                      : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
-                  }`}
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${sheetSyncing ? 'animate-spin' : ''}`} />
-                  <span className="hidden sm:inline">
-                    {sheetSyncing
-                      ? 'Menyinkronkan Drive...'
-                      : !driveAutoSyncConfirmed
-                      ? 'Aktifkan Sinkron Otomatis Drive'
-                      : hasPendingSync
-                      ? 'Sinkronkan Otomatis...'
-                      : 'Drive Sinkron Real-Time'}
-                  </span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setActiveSection('drive_db')}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-amber-300 bg-amber-50 text-amber-900 text-xs font-semibold hover:bg-amber-100 cursor-pointer"
-                >
-                  <FileSpreadsheet className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Hubungkan Google Drive Admin</span>
-                </button>
-              )}
-            </div>
-          )}
+          <div className="flex items-center gap-2.5 shrink-0">
+            {isAdminSession && (
+              <>
+                {accessToken && workspaceConfig ? (
+                  <button
+                    type="button"
+                    disabled={sheetSyncing}
+                    onClick={() => requestPushAllToSheets()}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#111113] font-display uppercase tracking-wider text-xs font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap transition-colors ${
+                      !driveAutoSyncConfirmed || hasPendingSync
+                        ? 'bg-[#d35400] text-white hover:bg-[#111113]'
+                        : 'bg-white text-[#111113] hover:bg-[#111113] hover:text-[#F8F7F4]'
+                    }`}
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${sheetSyncing ? 'animate-spin' : ''}`} />
+                    <span className="hidden sm:inline">
+                      {sheetSyncing
+                        ? 'Menyinkronkan Drive...'
+                        : !driveAutoSyncConfirmed
+                        ? 'Aktifkan Sinkron Otomatis'
+                        : hasPendingSync
+                        ? 'Sinkronkan Otomatis...'
+                        : 'Drive Sinkron Real-Time'}
+                    </span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setActiveSection('drive_db')}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#111113] bg-[#F8F7F4] text-[#111113] font-display uppercase tracking-wider text-xs font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Hubungkan Drive Admin</span>
+                  </button>
+                )}
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={handleLogoutAll}
+              title="Logout dari akun saat ini"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#111113] bg-white text-[#b91c1c] font-display uppercase tracking-wider text-xs font-bold hover:bg-[#b91c1c] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Logout</span>
+            </button>
+          </div>
         </header>
 
         <main className="flex-1 p-4 sm:p-6 max-w-7xl w-full mx-auto">
           {isAdminSession && !accessToken && activeSection !== 'drive_db' && (
-            <div className="mb-4 p-3 bg-slate-900 text-white text-xs flex flex-wrap items-center justify-between gap-3">
-              <span>
-                Hubungkan akun Google Drive Admin untuk membuka database Spreadsheet secara otomatis ke web dan menyimpan kredensial HR ke Drive.
+            <div className="mb-5 p-4 bg-[#111113] text-[#F8F7F4] border-2 border-[#111113] shadow-[4px_4px_0px_#d35400] text-xs flex flex-wrap items-center justify-between gap-3">
+              <span className="font-mono">
+                Hubungkan akun Google Drive Admin agar Spreadsheet &amp; kredensial HR tersinkron otomatis ke Drive.
               </span>
               <button
                 type="button"
                 onClick={handleConnectGoogleDrive}
-                className="px-3 py-1.5 bg-white text-slate-900 font-semibold hover:bg-slate-100 cursor-pointer"
+                className="px-4 py-2 bg-[#d35400] text-white font-display uppercase tracking-wider text-xs font-bold hover:bg-white hover:text-[#111113] transition-colors cursor-pointer whitespace-nowrap"
               >
-                Hubungkan Google Drive Sekarang
+                Hubungkan Google Drive
               </button>
             </div>
           )}
 
           {actionError && (
-            <div className="mb-4 p-3 bg-red-50 border border-red-200 text-xs text-red-800 flex items-center justify-between gap-3">
+            <div className="mb-5 p-3.5 bg-red-50 border-2 border-[#b91c1c] text-xs font-mono text-[#991b1b] flex items-center justify-between gap-3">
               <span>{actionError}</span>
               <button
                 type="button"
                 onClick={() => setActionError(null)}
-                className="text-red-700 font-semibold cursor-pointer"
+                className="font-display uppercase tracking-wider font-bold underline cursor-pointer shrink-0"
               >
                 Tutup
               </button>
@@ -2488,8 +3409,8 @@ function PortalShell() {
 
           {dataLoading ? (
             <div className="space-y-4">
-              <div className="h-24 bg-white border border-slate-200 animate-pulse" />
-              <div className="h-64 bg-white border border-slate-200 animate-pulse" />
+              <div className="h-24 bg-white border-2 border-[#111113] shadow-[4px_4px_0px_#111113] animate-pulse" />
+              <div className="h-64 bg-white border-2 border-[#111113] shadow-[4px_4px_0px_#111113] animate-pulse" />
             </div>
           ) : (
             <>

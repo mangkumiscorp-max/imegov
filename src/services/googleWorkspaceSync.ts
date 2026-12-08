@@ -606,3 +606,118 @@ export function diffPegawaiRowsWithEmployees(
 
   return diffs;
 }
+
+export function parsePegawaiRowsToEmployees(
+  pegawaiRows: string[][],
+  ownerUid: string,
+  syncKey?: string
+): EmployeeRecord[] {
+  if (pegawaiRows.length <= 1) return [];
+  const imported: EmployeeRecord[] = [];
+  const seenNips = new Set<string>();
+
+  for (let i = 1; i < pegawaiRows.length; i++) {
+    const row = pegawaiRows[i] ?? [];
+    const rawId = (row[0] ?? '').trim();
+    const nip = (row[1] ?? '').trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
+    const fullName = (row[2] ?? '').trim().slice(0, 100);
+    if (nip.length < 3 || nip.length > 32 || fullName.length < 2 || seenNips.has(nip)) {
+      continue;
+    }
+    seenNips.add(nip);
+
+    const empId = /^[a-zA-Z0-9_-]{1,128}$/.test(rawId)
+      ? rawId
+      : `emp_sheet_${nip.replace(/[^A-Z0-9_-]/g, '')}_${i}`;
+
+    const rankRaw = (row[3] ?? '').trim();
+    const rankId: RankId = VALID_RANKS.has(rankRaw) ? (rankRaw as RankId) : 'intern';
+
+    const deptRaw = (row[4] ?? '').trim();
+    const departmentId: DepartmentId | null = VALID_DEPTS.has(deptRaw)
+      ? (deptRaw as DepartmentId)
+      : null;
+
+    const joinDateRaw = (row[5] ?? '').trim();
+    const joinDate =
+      joinDateRaw.length >= 8 && joinDateRaw.length <= 20
+        ? joinDateRaw
+        : new Date().toISOString().slice(0, 10);
+
+    const daysNum = Number(row[6]);
+    const activeDaysInRank =
+      !Number.isNaN(daysNum) && daysNum >= 0 && daysNum <= 5000 ? Math.round(daysNum) : 0;
+
+    const dutyNum = Number(row[7]);
+    const weeklyDutyHours =
+      !Number.isNaN(dutyNum) && dutyNum >= 0 && dutyNum <= 168
+        ? Number(dutyNum.toFixed(2))
+        : 0;
+
+    const ethicsNum = Number(row[8]);
+    const ethicsDeductionPoints =
+      !Number.isNaN(ethicsNum) && ethicsNum >= 0 && ethicsNum <= 500
+        ? Math.round(ethicsNum)
+        : 0;
+
+    const spRaw = (row[9] ?? '').trim();
+    const activeSP: SPStatus = VALID_SP.has(spRaw) ? (spRaw as SPStatus) : 'None';
+
+    const fitRaw = (row[10] ?? '').trim();
+    const fitAndProperStatus: FitAndProperStatus = VALID_FIT.has(fitRaw)
+      ? (fitRaw as FitAndProperStatus)
+      : 'Belum Tes';
+
+    const prokerRaw = (row[11] ?? '').trim().toUpperCase();
+    const prokerPresented = prokerRaw === 'YA' || prokerRaw === 'TRUE';
+
+    const homRaw = (row[12] ?? '').trim();
+    const homRecommendation: HOMRecommendationStatus = VALID_HOM.has(homRaw)
+      ? (homRaw as HOMRecommendationStatus)
+      : 'Belum Ada';
+
+    const overallNum = Number(row[14]);
+    const overall =
+      !Number.isNaN(overallNum) && overallNum >= 0 && overallNum <= 100
+        ? Math.round(overallNum)
+        : 0;
+
+    const recDeptRaw = (row[15] ?? '').trim();
+    const recommendedDepartmentId: DepartmentId | null = VALID_DEPTS.has(recDeptRaw)
+      ? (recDeptRaw as DepartmentId)
+      : null;
+
+    const notes = (row[16] ?? '').slice(0, 1000);
+
+    imported.push({
+      id: empId,
+      nip,
+      fullName,
+      rankId,
+      departmentId,
+      joinDate,
+      activeDaysInRank,
+      weeklyDutyHours,
+      ethicsDeductionPoints,
+      activeSP,
+      fitAndProperStatus,
+      prokerPresented,
+      homRecommendation,
+      discResult: null,
+      competencyScores: {
+        pemahaman_dasar: overall,
+        sop_pelayanan: overall,
+        etika_disiplin: overall,
+        pengetahuan_divisi: overall,
+        overall,
+      },
+      recommendedDepartmentId,
+      infractionHistory: [],
+      notes,
+      ...(syncKey ? { syncKey } : {}),
+      ownerUid,
+    });
+  }
+
+  return imported;
+}

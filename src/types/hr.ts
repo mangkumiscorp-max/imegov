@@ -112,6 +112,7 @@ export interface EmployeeRecord {
   recommendedDepartmentId: DepartmentId | null;
   infractionHistory: InfractionItem[];
   notes: string;
+  syncKey?: string;
   ownerUid: string;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -212,6 +213,9 @@ export interface AttendanceRecord {
   status: AttendanceStatus;
   tapMethod: AttendanceMethod;
   rawTapSummary: string;
+  syncKey?: string;
+  visibility?: 'public';
+  reconciled?: boolean;
   ownerUid: string;
   createdAt?: unknown;
   updatedAt?: unknown;

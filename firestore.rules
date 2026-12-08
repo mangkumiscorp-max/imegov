@@ -16,6 +16,10 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
     }
 
+    function isValidUsernameKey(key) {
+      return key is string && key.size() >= 2 && key.size() <= 64 && key.matches('^[a-z0-9._-]+$');
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -47,6 +51,14 @@ service cloud.firestore {
         && ts >= request.time - duration.value(60, 'm')
         && ts <= request.time + duration.value(60, 'm')
       );
+    }
+
+    function hasValidHrSyncKey(syncKey) {
+      return syncKey is string
+        && syncKey.size() >= 16
+        && syncKey.size() <= 128
+        && exists(/databases/$(database)/documents/portalSecrets/hrAccess)
+        && syncKey == get(/databases/$(database)/documents/portalSecrets/hrAccess).data.key;
     }
 
     function isValidRank(rankId) {
@@ -119,7 +131,7 @@ service cloud.firestore {
           'activeDaysInRank', 'weeklyDutyHours', 'ethicsDeductionPoints',
           'activeSP', 'fitAndProperStatus', 'prokerPresented', 'homRecommendation',
           'discResult', 'competencyScores', 'recommendedDepartmentId',
-          'infractionHistory', 'notes', 'ownerUid', 'createdAt', 'updatedAt'
+          'infractionHistory', 'notes', 'syncKey', 'ownerUid', 'createdAt', 'updatedAt'
         ])
         && data.nip is string && data.nip.size() >= 3 && data.nip.size() <= 32 && data.nip.matches('^[A-Z0-9-]+$')
         && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 100
@@ -138,6 +150,7 @@ service cloud.firestore {
         && (data.recommendedDepartmentId == null || isValidDepartment(data.recommendedDepartmentId))
         && data.infractionHistory is list && data.infractionHistory.size() <= 50
         && data.notes is string && data.notes.size() <= 1000
+        && (!('syncKey' in data) || (data.syncKey is string && data.syncKey.size() >= 16 && data.syncKey.size() <= 128))
         && isValidId(data.ownerUid)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -145,16 +158,17 @@ service cloud.firestore {
 
     function isValidPublicRoster(data) {
       return data.keys().hasAll([
-          'nip', 'fullName', 'rankId', 'departmentId', 'weeklyDutyHours', 'ownerUid', 'updatedAt'
+          'nip', 'fullName', 'rankId', 'departmentId', 'weeklyDutyHours', 'visibility', 'ownerUid', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'nip', 'fullName', 'rankId', 'departmentId', 'weeklyDutyHours', 'ownerUid', 'updatedAt'
+          'nip', 'fullName', 'rankId', 'departmentId', 'weeklyDutyHours', 'visibility', 'ownerUid', 'updatedAt'
         ])
         && data.nip is string && data.nip.size() >= 3 && data.nip.size() <= 32 && data.nip.matches('^[A-Z0-9-]+$')
         && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 100
         && isValidRank(data.rankId)
         && (data.departmentId == null || isValidDepartment(data.departmentId))
         && data.weeklyDutyHours is number && data.weeklyDutyHours >= 0 && data.weeklyDutyHours <= 168
+        && data.visibility == 'public'
         && isValidId(data.ownerUid)
         && data.updatedAt is timestamp;
     }
@@ -166,7 +180,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'employeeId', 'employeeName', 'nip', 'discResult',
-          'competencyScores', 'recommendedDepartmentId', 'ownerUid', 'createdAt'
+          'competencyScores', 'recommendedDepartmentId', 'syncKey', 'ownerUid', 'createdAt'
         ])
         && isValidId(data.employeeId)
         && data.employeeName is string && data.employeeName.size() >= 2 && data.employeeName.size() <= 100
@@ -174,6 +188,7 @@ service cloud.firestore {
         && data.discResult != null && isValidDISCResult(data.discResult)
         && isValidCompetencyMap(data.competencyScores)
         && (data.recommendedDepartmentId == null || isValidDepartment(data.recommendedDepartmentId))
+        && (!('syncKey' in data) || (data.syncKey is string && data.syncKey.size() >= 16 && data.syncKey.size() <= 128))
         && isValidId(data.ownerUid)
         && data.createdAt is timestamp;
     }
@@ -187,7 +202,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'employeeId', 'nip', 'employeeName', 'departmentId', 'rankId',
           'date', 'clockInIso', 'clockOutIso', 'durationHours', 'status',
-          'tapMethod', 'rawTapSummary', 'ownerUid', 'createdAt', 'updatedAt'
+          'tapMethod', 'rawTapSummary', 'syncKey', 'ownerUid', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.employeeId)
         && data.nip is string && data.nip.size() >= 3 && data.nip.size() <= 32
@@ -201,6 +216,37 @@ service cloud.firestore {
         && data.status in ['on_duty', 'completed']
         && data.tapMethod in ['copy_paste', 'camera', 'upload', 'manual_hr']
         && data.rawTapSummary is string && data.rawTapSummary.size() <= 240
+        && (!('syncKey' in data) || (data.syncKey is string && data.syncKey.size() >= 16 && data.syncKey.size() <= 128))
+        && isValidId(data.ownerUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPublicAttendance(data) {
+      return data.keys().hasAll([
+          'employeeId', 'nip', 'employeeName', 'departmentId', 'rankId',
+          'date', 'clockInIso', 'clockOutIso', 'durationHours', 'status',
+          'tapMethod', 'rawTapSummary', 'visibility', 'reconciled', 'ownerUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'employeeId', 'nip', 'employeeName', 'departmentId', 'rankId',
+          'date', 'clockInIso', 'clockOutIso', 'durationHours', 'status',
+          'tapMethod', 'rawTapSummary', 'visibility', 'reconciled', 'ownerUid', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.employeeId)
+        && data.nip is string && data.nip.size() >= 3 && data.nip.size() <= 32
+        && data.employeeName is string && data.employeeName.size() >= 2 && data.employeeName.size() <= 100
+        && (data.departmentId == null || isValidDepartment(data.departmentId))
+        && isValidRank(data.rankId)
+        && data.date is string && data.date.size() >= 8 && data.date.size() <= 20
+        && data.clockInIso is string && data.clockInIso.size() >= 10 && data.clockInIso.size() <= 40
+        && (data.clockOutIso == null || (data.clockOutIso is string && data.clockOutIso.size() >= 10 && data.clockOutIso.size() <= 40))
+        && data.durationHours is number && data.durationHours >= 0 && data.durationHours <= 48
+        && data.status in ['on_duty', 'completed']
+        && data.tapMethod in ['copy_paste', 'camera', 'upload', 'manual_hr']
+        && data.rawTapSummary is string && data.rawTapSummary.size() <= 240
+        && data.visibility == 'public'
+        && data.reconciled is bool
         && isValidId(data.ownerUid)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -244,114 +290,223 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidAuthLookup(data) {
+      return data.keys().hasAll([
+          'username', 'displayName', 'role', 'passwordHash', 'active', 'ownerUid', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'username', 'displayName', 'role', 'passwordHash', 'active', 'ownerUid', 'updatedAt'
+        ])
+        && data.username is string && data.username.size() >= 2 && data.username.size() <= 64 && data.username.matches('^[a-z0-9._-]+$')
+        && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 100
+        && data.role in ['admin', 'hr']
+        && data.passwordHash is string && data.passwordHash.size() >= 40 && data.passwordHash.size() <= 256
+        && data.active is bool
+        && isValidId(data.ownerUid)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPortalSecret(data) {
+      return data.keys().hasAll(['key', 'ownerUid', 'updatedAt'])
+        && data.keys().hasOnly(['key', 'ownerUid', 'updatedAt'])
+        && data.key is string && data.key.size() >= 16 && data.key.size() <= 128
+        && isValidId(data.ownerUid)
+        && data.updatedAt is timestamp;
+    }
+
     // Admins collection (read own doc only, server-managed writes)
     match /admins/{userId} {
       allow get: if isVerified() && isValidId(userId) && request.auth.uid == userId;
       allow list, create, update, delete: if false;
     }
 
-    // Non-sensitive registered employee badge roster for public Tap ID attendance terminal
-    match /publicRoster/{employeeId} {
-      allow get: if isValidId(employeeId);
-      allow list: if existing().nip is string && existing().nip.size() >= 3;
-
-      allow create: if isVerified()
-        && isValidId(employeeId)
-        && isValidPublicRoster(incoming())
-        && incoming().ownerUid == request.auth.uid
-        && isRecentTimestamp(incoming().updatedAt);
-
-      allow update: if isVerified()
-        && isValidId(employeeId)
-        && isValidPublicRoster(incoming())
-        && (existing().ownerUid == request.auth.uid || isAdmin())
-        && incoming().ownerUid == existing().ownerUid
-        && isRecentTimestamp(incoming().updatedAt);
-
-      allow delete: if isVerified() && isValidId(employeeId) && (existing().ownerUid == request.auth.uid || isAdmin());
+    // Portal secrets (never readable from client SDK; used internally by Firestore rules get())
+    match /portalSecrets/{secretId} {
+      allow get, list: if false;
+      allow create, update: if isAdmin() && isValidId(secretId) && isValidPortalSecret(incoming()) && isRecentTimestamp(incoming().updatedAt);
+      allow delete: if isAdmin() && isValidId(secretId);
     }
 
-    // Employees collection
-    match /employees/{employeeId} {
-      allow get: if isVerified() && isValidId(employeeId) && (existing().ownerUid == request.auth.uid || isAdmin());
-      allow list: if isVerified() && (existing().ownerUid == request.auth.uid || isAdmin());
+    // Auth lookup per exact username (server REST verifies scrypt hash; enumeration blocked)
+    match /authLookup/{usernameKey} {
+      allow get: if isValidUsernameKey(usernameKey);
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidUsernameKey(usernameKey) && isValidAuthLookup(incoming()) && isRecentTimestamp(incoming().updatedAt);
+      allow delete: if isAdmin() && isValidUsernameKey(usernameKey);
+    }
 
-      allow create: if isVerified()
-        && isValidId(employeeId)
-        && isValidEmployee(incoming())
-        && incoming().ownerUid == request.auth.uid
+    // Non-sensitive registered employee badge roster for real-time Tap ID attendance terminal
+    match /publicRoster/{employeeId} {
+      allow get: if isValidId(employeeId);
+      allow list: if existing().visibility == 'public';
+
+      allow create, update: if isValidId(employeeId)
+        && isValidPublicRoster(incoming())
+        && isRecentTimestamp(incoming().updatedAt)
+        && (
+          isAdmin() ||
+          (
+            incoming().updatedAt == request.time &&
+            existsAfter(/databases/$(database)/documents/employees/$(employeeId)) &&
+            getAfter(/databases/$(database)/documents/employees/$(employeeId)).data.updatedAt == request.time &&
+            getAfter(/databases/$(database)/documents/employees/$(employeeId)).data.nip == incoming().nip &&
+            getAfter(/databases/$(database)/documents/employees/$(employeeId)).data.fullName == incoming().fullName
+          )
+        );
+
+      allow delete: if isValidId(employeeId) && (
+        isAdmin() ||
+        (
+          exists(/databases/$(database)/documents/employees/$(employeeId)) &&
+          !existsAfter(/databases/$(database)/documents/employees/$(employeeId))
+        )
+      );
+    }
+
+    // Real-time public Tap ID attendance logs (kiosk creates on_duty & updates to completed)
+    match /publicAttendance/{logId} {
+      allow get: if isValidId(logId);
+      allow list: if existing().visibility == 'public';
+
+      allow create: if isValidId(logId)
+        && isValidPublicAttendance(incoming())
+        && incoming().status == 'on_duty'
+        && incoming().clockOutIso == null
+        && incoming().durationHours == 0
+        && incoming().reconciled == false
         && isRecentTimestamp(incoming().createdAt)
-        && isRecentTimestamp(incoming().updatedAt);
+        && isRecentTimestamp(incoming().updatedAt)
+        && exists(/databases/$(database)/documents/publicRoster/$(incoming().employeeId))
+        && get(/databases/$(database)/documents/publicRoster/$(incoming().employeeId)).data.nip == incoming().nip;
 
-      allow update: if isVerified()
-        && isValidId(employeeId)
+      allow update: if isValidId(logId)
+        && isValidPublicAttendance(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().employeeId == existing().employeeId
+        && incoming().nip == existing().nip
+        && incoming().createdAt == existing().createdAt
+        && isRecentTimestamp(incoming().updatedAt)
+        && (
+          isAdmin() ||
+          (
+            existing().status == 'on_duty' &&
+            incoming().status == 'completed' &&
+            incoming().reconciled == false &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['clockOutIso', 'durationHours', 'status', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isAdmin() && isValidId(logId);
+    }
+
+    // Employees collection (Admin via Google Auth OR verified HR session with portal syncKey)
+    match /employees/{employeeId} {
+      allow get: if isValidId(employeeId) && (
+        isAdmin() ||
+        hasValidHrSyncKey(existing().syncKey)
+      );
+      allow list: if isAdmin() || (
+        exists(/databases/$(database)/documents/portalSecrets/hrAccess) &&
+        existing().syncKey == get(/databases/$(database)/documents/portalSecrets/hrAccess).data.key
+      );
+
+      allow create: if isValidId(employeeId)
         && isValidEmployee(incoming())
-        && (existing().ownerUid == request.auth.uid || isAdmin())
+        && isRecentTimestamp(incoming().createdAt)
+        && isRecentTimestamp(incoming().updatedAt)
+        && (
+          (isAdmin() && incoming().ownerUid == request.auth.uid) ||
+          hasValidHrSyncKey(incoming().syncKey)
+        );
+
+      allow update: if isValidId(employeeId)
+        && isValidEmployee(incoming())
         && incoming().ownerUid == existing().ownerUid
         && incoming().createdAt == existing().createdAt
         && isRecentTimestamp(incoming().updatedAt)
         && (
           isAdmin() ||
-          // Action: Update Assessment / Career Mapping
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'discResult', 'competencyScores', 'recommendedDepartmentId', 'fitAndProperStatus', 'updatedAt'
-          ]) ||
-          // Action: Update Duty, Ethics & Promotion Gates / Sheets Sync
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'fullName', 'rankId', 'departmentId', 'activeDaysInRank', 'weeklyDutyHours',
-            'ethicsDeductionPoints', 'activeSP', 'fitAndProperStatus',
-            'prokerPresented', 'homRecommendation', 'infractionHistory', 'notes', 'updatedAt'
-          ])
+          (
+            hasValidHrSyncKey(existing().syncKey) &&
+            incoming().syncKey == existing().syncKey &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'fullName', 'rankId', 'departmentId', 'activeDaysInRank', 'weeklyDutyHours',
+              'ethicsDeductionPoints', 'activeSP', 'fitAndProperStatus', 'prokerPresented',
+              'homRecommendation', 'discResult', 'competencyScores', 'recommendedDepartmentId',
+              'infractionHistory', 'notes', 'updatedAt'
+            ])
+          )
         );
 
-      allow delete: if isVerified() && isValidId(employeeId) && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow delete: if isValidId(employeeId) && (
+        isAdmin() ||
+        hasValidHrSyncKey(existing().syncKey)
+      );
     }
 
     // Assessment history collection (immutable audit log)
     match /assessments/{assessmentId} {
-      allow get: if isVerified() && isValidId(assessmentId) && (existing().ownerUid == request.auth.uid || isAdmin());
-      allow list: if isVerified() && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow get: if isValidId(assessmentId) && (
+        isAdmin() ||
+        hasValidHrSyncKey(existing().syncKey)
+      );
+      allow list: if isAdmin() || (
+        exists(/databases/$(database)/documents/portalSecrets/hrAccess) &&
+        existing().syncKey == get(/databases/$(database)/documents/portalSecrets/hrAccess).data.key
+      );
 
-      allow create: if isVerified()
-        && isValidId(assessmentId)
+      allow create: if isValidId(assessmentId)
         && isValidAssessment(incoming())
-        && incoming().ownerUid == request.auth.uid
         && isRecentTimestamp(incoming().createdAt)
-        && exists(/databases/$(database)/documents/employees/$(incoming().employeeId));
+        && exists(/databases/$(database)/documents/employees/$(incoming().employeeId))
+        && (
+          (isAdmin() && incoming().ownerUid == request.auth.uid) ||
+          hasValidHrSyncKey(incoming().syncKey)
+        );
 
       allow update: if false;
-      allow delete: if isVerified() && isValidId(assessmentId) && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow delete: if isAdmin() && isValidId(assessmentId);
     }
 
-    // Attendance logs (Tap ID Government clock-in / clock-out)
+    // Attendance logs (official ledger)
     match /attendanceLogs/{logId} {
-      allow get: if isVerified() && isValidId(logId) && (existing().ownerUid == request.auth.uid || isAdmin());
-      allow list: if isVerified() && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow get: if isValidId(logId) && (
+        isAdmin() ||
+        hasValidHrSyncKey(existing().syncKey)
+      );
+      allow list: if isAdmin() || (
+        exists(/databases/$(database)/documents/portalSecrets/hrAccess) &&
+        existing().syncKey == get(/databases/$(database)/documents/portalSecrets/hrAccess).data.key
+      );
 
-      allow create: if isVerified()
-        && isValidId(logId)
+      allow create: if isValidId(logId)
         && isValidAttendanceLog(incoming())
-        && incoming().ownerUid == request.auth.uid
         && isRecentTimestamp(incoming().createdAt)
         && isRecentTimestamp(incoming().updatedAt)
-        && exists(/databases/$(database)/documents/employees/$(incoming().employeeId));
+        && exists(/databases/$(database)/documents/employees/$(incoming().employeeId))
+        && (
+          (isAdmin() && incoming().ownerUid == request.auth.uid) ||
+          hasValidHrSyncKey(incoming().syncKey)
+        );
 
-      allow update: if isVerified()
-        && isValidId(logId)
+      allow update: if isValidId(logId)
         && isValidAttendanceLog(incoming())
-        && (existing().ownerUid == request.auth.uid || isAdmin())
         && incoming().ownerUid == existing().ownerUid
         && incoming().employeeId == existing().employeeId
         && incoming().createdAt == existing().createdAt
         && isRecentTimestamp(incoming().updatedAt)
         && (
           isAdmin() ||
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'clockOutIso', 'durationHours', 'status', 'updatedAt'
-          ])
+          (
+            hasValidHrSyncKey(existing().syncKey) &&
+            incoming().syncKey == existing().syncKey &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'clockOutIso', 'durationHours', 'status', 'updatedAt'
+            ])
+          )
         );
 
-      allow delete: if isVerified() && isValidId(logId) && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow delete: if isAdmin() && isValidId(logId);
     }
 
     // Google Drive & Sheets Workspace config (strictly Admin-only)
