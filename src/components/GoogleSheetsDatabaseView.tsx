@@ -41,6 +41,8 @@ import {
 
 interface GoogleSheetsDatabaseViewProps {
   accessToken: string | null;
+  connectedGoogleEmail?: string | null;
+  driveAutoSyncConfirmed?: boolean;
   workspaceConfig: WorkspaceSheetConfig | null;
   employees: EmployeeRecord[];
   attendanceLogs: AttendanceRecord[];
@@ -52,6 +54,7 @@ interface GoogleSheetsDatabaseViewProps {
   hasEnvAdminPasscode: boolean;
   onConnectGoogleWorkspace: () => Promise<void>;
   onInitializeOrAttachSpreadsheet: () => void;
+  onAttachCustomSpreadsheet?: (urlOrId: string) => void;
   onPushAllToSheets: () => void;
   onPullFromSheets: () => Promise<LiveSheetSnapshot | null>;
   onToggleAutoPull: (enabled: boolean) => Promise<void>;
@@ -72,6 +75,8 @@ interface GoogleSheetsDatabaseViewProps {
 
 export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> = ({
   accessToken,
+  connectedGoogleEmail,
+  driveAutoSyncConfirmed = false,
   workspaceConfig,
   employees,
   attendanceLogs,
@@ -83,6 +88,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
   hasEnvAdminPasscode,
   onConnectGoogleWorkspace,
   onInitializeOrAttachSpreadsheet,
+  onAttachCustomSpreadsheet,
   onPushAllToSheets,
   onPullFromSheets,
   onToggleAutoPull,
@@ -100,6 +106,8 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
   const [draftEmployee, setDraftEmployee] = useState<EmployeeRecord | null>(null);
   const [pullNotice, setPullNotice] = useState<string | null>(null);
   const [pullError, setPullError] = useState<string | null>(null);
+  const [customSheetInput, setCustomSheetInput] = useState('');
+  const [showSwitchSheet, setShowSwitchSheet] = useState(false);
 
   // HR Account & Password creation state (Admin-only)
   const [newUsername, setNewUsername] = useState('');
@@ -277,79 +285,151 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
             </div>
           </div>
         ) : !workspaceConfig ? (
-          <div className="p-4 bg-[#F8F7F4] dark:bg-[#1E2530] border border-[#111113] dark:border-[#3B4659] flex flex-wrap items-center justify-between gap-4">
-            <div className="space-y-1 text-xs text-[#111113]/80 dark:text-[#F3F1EC]/80 max-w-xl">
-              <div className="font-bold text-[#111113] dark:text-[#F3F1EC]">
-                Siapkan File Spreadsheet di Google Drive Admin
+          <div className="p-4 bg-[#F8F7F4] dark:bg-[#1E2530] border border-[#111113] dark:border-[#3B4659] space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="space-y-1 text-xs text-[#111113]/80 dark:text-[#F3F1EC]/80 max-w-xl">
+                {connectedGoogleEmail && (
+                  <div className="font-mono text-[11px] font-bold text-[#15803d] dark:text-emerald-300">
+                    Drive Terhubung: {connectedGoogleEmail}
+                  </div>
+                )}
+                <div className="font-bold text-[#111113] dark:text-[#F3F1EC]">
+                  Siapkan File Spreadsheet di Google Drive Anda
+                </div>
+                <p>
+                  Buat file baru bernama{' '}
+                  <strong className="text-[#111113] dark:text-[#F3F1EC]">{SPREADSHEET_TITLE}</strong> dengan tab{' '}
+                  <code className="font-mono font-bold">{TAB_PEGAWAI}</code>,{' '}
+                  <code className="font-mono font-bold">{TAB_ABSENSI}</code>,{' '}
+                  <code className="font-mono font-bold">{TAB_ASESMEN}</code>, dan{' '}
+                  <code className="font-mono font-bold">{TAB_AKUN_HR}</code>.
+                </p>
               </div>
-              <p>
-                Aplikasi akan mencari atau membuat file bernama{' '}
-                <strong className="text-[#111113] dark:text-[#F3F1EC]">{SPREADSHEET_TITLE}</strong> dengan tab{' '}
-                <code className="font-mono font-bold">{TAB_PEGAWAI}</code>,{' '}
-                <code className="font-mono font-bold">{TAB_ABSENSI}</code>,{' '}
-                <code className="font-mono font-bold">{TAB_ASESMEN}</code>, dan{' '}
-                <code className="font-mono font-bold">{TAB_AKUN_HR}</code>.
-              </p>
+              <button
+                type="button"
+                disabled={syncing}
+                onClick={onInitializeOrAttachSpreadsheet}
+                className="w-full sm:w-auto min-h-[44px] px-4 py-2.5 bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white font-display uppercase tracking-wider text-xs font-bold hover:bg-[#d35400] dark:hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer disabled:opacity-50"
+              >
+                {syncing ? 'Menyiapkan...' : 'Buat / Temukan Otomatis di Drive Saya'}
+              </button>
             </div>
-            <button
-              type="button"
-              disabled={syncing}
-              onClick={onInitializeOrAttachSpreadsheet}
-              className="w-full sm:w-auto min-h-[44px] px-4 py-2.5 bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white font-display uppercase tracking-wider text-xs font-bold hover:bg-[#d35400] dark:hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer disabled:opacity-50"
-            >
-              {syncing ? 'Menyiapkan...' : 'Hubungkan / Buat File Spreadsheet Drive'}
-            </button>
+
+            {onAttachCustomSpreadsheet && (
+              <div className="pt-3 border-t border-[#111113]/20 dark:border-[#3B4659] flex flex-col sm:flex-row gap-2">
+                <input
+                  type="text"
+                  value={customSheetInput}
+                  onChange={(e) => setCustomSheetInput(e.target.value)}
+                  placeholder="Atau tempel URL / ID Google Spreadsheet milik Anda di sini..."
+                  className="flex-1 min-h-[44px] px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-xs text-[#111113] dark:text-[#F3F1EC]"
+                />
+                <button
+                  type="button"
+                  disabled={syncing || !customSheetInput.trim()}
+                  onClick={() => {
+                    onAttachCustomSpreadsheet(customSheetInput);
+                  }}
+                  className="min-h-[44px] px-4 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#161B22] font-display uppercase tracking-wider text-xs font-bold text-[#111113] dark:text-[#F3F1EC] hover:bg-[#111113] hover:text-[#F8F7F4] dark:hover:bg-[#ea6c1f] dark:hover:text-white transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                >
+                  Tautkan Spreadsheet Ini
+                </button>
+              </div>
+            )}
           </div>
         ) : (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">
-            <div className="lg:col-span-5 space-y-1 text-xs">
-              <div className="v1-label">File Google Drive Terhubung</div>
-              <div className="font-bold text-[#111113] dark:text-[#F3F1EC] truncate">
-                {workspaceConfig.spreadsheetTitle}
+          <div className="space-y-3">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">
+              <div className="lg:col-span-5 space-y-1 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="v1-label">File Google Drive Terhubung</span>
+                  {driveAutoSyncConfirmed && workspaceConfig.autoPullEnabled && (
+                    <span className="px-1.5 py-0.5 bg-[#f0fdf4] dark:bg-emerald-950/60 border border-[#15803d] dark:border-emerald-700 font-mono text-[10px] font-bold uppercase text-[#15803d] dark:text-emerald-300">
+                      Auto-Sinkron Aktif
+                    </span>
+                  )}
+                </div>
+                <div className="font-bold text-[#111113] dark:text-[#F3F1EC] truncate">
+                  {workspaceConfig.spreadsheetTitle}
+                </div>
+                <div className="font-mono text-[11px] text-[#111113]/60 dark:text-[#F3F1EC]/60 truncate">
+                  {connectedGoogleEmail ? `${connectedGoogleEmail} · ` : ''}
+                  ID: {workspaceConfig.spreadsheetId} · Sinkron terakhir:{' '}
+                  {workspaceConfig.lastSyncedAt
+                    ? formatIndonesiaTimeWithSeconds(workspaceConfig.lastSyncedAt)
+                    : 'Baru dimuat'}
+                </div>
               </div>
-              <div className="font-mono text-[11px] text-[#111113]/60 dark:text-[#F3F1EC]/60 truncate">
-                ID: {workspaceConfig.spreadsheetId} · Sinkron terakhir:{' '}
-                {workspaceConfig.lastSyncedAt
-                  ? formatIndonesiaTimeWithSeconds(workspaceConfig.lastSyncedAt)
-                  : 'Baru dimuat'}
+
+              <div className="lg:col-span-7 flex flex-wrap items-center justify-start lg:justify-end gap-2">
+                <label className="min-h-[44px] inline-flex items-center gap-2 px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#1E2530] font-mono text-[11px] font-bold text-[#111113] dark:text-[#F3F1EC] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={workspaceConfig.autoPullEnabled}
+                    onChange={(e) => onToggleAutoPull(e.target.checked)}
+                    className="w-4 h-4 accent-[#d35400]"
+                  />
+                  Sinkron Otomatis Real-Time
+                </label>
+
+                <button
+                  type="button"
+                  disabled={syncing}
+                  onClick={handleManualPull}
+                  className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#1E2530] font-mono text-[11px] font-bold uppercase tracking-wider text-[#111113] dark:text-[#F3F1EC] hover:bg-[#F8F7F4] dark:hover:bg-[#0D1117] cursor-pointer disabled:opacity-50"
+                >
+                  <ArrowDownToLine className="w-3.5 h-3.5" />
+                  Tarik dari Drive
+                </button>
+
+                <button
+                  type="button"
+                  disabled={syncing}
+                  onClick={onPushAllToSheets}
+                  className={`min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 font-display uppercase tracking-wider text-xs font-bold text-white cursor-pointer disabled:opacity-50 ${
+                    hasPendingSync
+                      ? 'bg-[#15803d] hover:bg-[#166534]'
+                      : 'bg-[#111113] dark:bg-[#ea6c1f] hover:bg-[#d35400]'
+                  }`}
+                >
+                  <ArrowUpFromLine className="w-3.5 h-3.5" />
+                  {hasPendingSync ? 'Sinkronkan Perubahan' : 'Sinkronkan Manual'}
+                </button>
+
+                {onAttachCustomSpreadsheet && (
+                  <button
+                    type="button"
+                    onClick={() => setShowSwitchSheet((prev) => !prev)}
+                    className="min-h-[44px] px-3 py-2 border border-[#111113]/40 dark:border-[#3B4659] bg-white dark:bg-[#1E2530] font-mono text-[10px] font-bold uppercase tracking-wider text-[#111113]/75 dark:text-[#F3F1EC]/75 hover:border-[#111113] hover:text-[#111113] dark:hover:text-[#F3F1EC] cursor-pointer"
+                  >
+                    {showSwitchSheet ? 'Tutup Ganti Sheet' : 'Ganti Sheet'}
+                  </button>
+                )}
               </div>
             </div>
 
-            <div className="lg:col-span-7 flex flex-wrap items-center justify-start lg:justify-end gap-2">
-              <label className="min-h-[44px] inline-flex items-center gap-2 px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#1E2530] font-mono text-[11px] font-bold text-[#111113] dark:text-[#F3F1EC] cursor-pointer">
+            {showSwitchSheet && onAttachCustomSpreadsheet && (
+              <div className="p-3 bg-[#F8F7F4] dark:bg-[#1E2530] border border-[#111113] dark:border-[#3B4659] flex flex-col sm:flex-row gap-2">
                 <input
-                  type="checkbox"
-                  checked={workspaceConfig.autoPullEnabled}
-                  onChange={(e) => onToggleAutoPull(e.target.checked)}
-                  className="w-4 h-4 accent-[#d35400]"
+                  type="text"
+                  value={customSheetInput}
+                  onChange={(e) => setCustomSheetInput(e.target.value)}
+                  placeholder="Tempel URL atau ID Google Spreadsheet baru milik Anda..."
+                  className="flex-1 min-h-[40px] px-3 py-1.5 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-xs text-[#111113] dark:text-[#F3F1EC]"
                 />
-                Sinkron Otomatis Real-Time
-              </label>
-
-              <button
-                type="button"
-                disabled={syncing}
-                onClick={handleManualPull}
-                className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#1E2530] font-mono text-[11px] font-bold uppercase tracking-wider text-[#111113] dark:text-[#F3F1EC] hover:bg-[#F8F7F4] dark:hover:bg-[#0D1117] cursor-pointer disabled:opacity-50"
-              >
-                <ArrowDownToLine className="w-3.5 h-3.5" />
-                Tarik dari Drive
-              </button>
-
-              <button
-                type="button"
-                disabled={syncing}
-                onClick={onPushAllToSheets}
-                className={`min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 font-display uppercase tracking-wider text-xs font-bold text-white cursor-pointer disabled:opacity-50 ${
-                  hasPendingSync
-                    ? 'bg-[#15803d] hover:bg-[#166534]'
-                    : 'bg-[#111113] dark:bg-[#ea6c1f] hover:bg-[#d35400]'
-                }`}
-              >
-                <ArrowUpFromLine className="w-3.5 h-3.5" />
-                {hasPendingSync ? 'Sinkronkan Perubahan' : 'Sinkronkan Manual'}
-              </button>
-            </div>
+                <button
+                  type="button"
+                  disabled={syncing || !customSheetInput.trim()}
+                  onClick={() => {
+                    onAttachCustomSpreadsheet(customSheetInput);
+                    setShowSwitchSheet(false);
+                  }}
+                  className="min-h-[40px] px-4 py-1.5 bg-[#111113] dark:bg-[#ea6c1f] text-white font-display uppercase tracking-wider text-xs font-bold hover:bg-[#d35400] cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                >
+                  Tautkan Spreadsheet Ini
+                </button>
+              </div>
+            )}
           </div>
         )}
 

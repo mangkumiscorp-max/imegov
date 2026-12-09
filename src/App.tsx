@@ -1,21 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  collection,
-  deleteDoc,
-  doc,
-  getDocs,
-  limit,
-  onSnapshot,
-  query,
-  runTransaction,
-  serverTimestamp,
-  setDoc,
-  Timestamp,
-  updateDoc,
-  where,
-  writeBatch,
-} from 'firebase/firestore';
-import {
   BookOpen,
   ClipboardCheck,
   CreditCard,
@@ -46,17 +30,18 @@ import {
   WorkspaceConfirmRequest,
 } from './components/WorkspaceConfirmModal';
 import {
-  db,
   getAccessToken,
+  getFirebaseIdToken,
   googleSignIn,
-  handleFirestoreError,
   initAuth,
   logout as firebaseLogout,
-  OperationType,
+  refreshFirebaseIdToken,
 } from './firebase';
 import {
   createHrSpreadsheet,
   diffPegawaiRowsWithEmployees,
+  ensureRequiredTabs,
+  extractSpreadsheetIdFromInput,
   findExistingHrSpreadsheet,
   LiveSheetSnapshot,
   parseHrAccountsFromSheetRows,
@@ -82,16 +67,7 @@ import {
   RankId,
   WorkspaceSheetConfig,
 } from './types/hr';
-import {
-  createLocalClientToken,
-  decodeLocalClientToken,
-  fetchAuthLookupFromFirestore,
-  getDeterministicPortalSyncKey,
-  hashPasswordScryptClient,
-  makeUniqueId,
-  safeFetchJson,
-  verifyScryptHashClient,
-} from './utils/portalAuth';
+import { makeUniqueId, safeFetchJson } from './utils/portalAuth';
 import { getIndonesiaDateString } from './utils/indonesiaTime';
 import { User } from 'firebase/auth';
 
@@ -167,7 +143,6 @@ const ALL_NAV_ITEMS: {
 const STORAGE_KEYS = {
   sessionToken: 'sa_hr_session_token',
   sessionUser: 'sa_hr_session_user',
-  portalSyncKey: 'sa_hr_portal_sync_key',
   workspaceOwnerUid: 'sa_hr_workspace_owner_uid',
   terminalLocked: 'sa_hr_terminal_locked',
   theme: 'sa_hr_theme',
@@ -191,8 +166,46 @@ function readStoredJson<T>(key: string): T | null {
   }
 }
 
+function toEmployeeFromPublicRoster(item: {
+  id: string;
+  nip: string;
+  fullName: string;
+  rankId?: string;
+  departmentId?: string | null;
+  weeklyDutyHours?: number;
+  ownerUid?: string;
+}): EmployeeRecord {
+  return {
+    id: item.id,
+    nip: item.nip,
+    fullName: item.fullName,
+    rankId: (item.rankId as RankId) || 'intern',
+    departmentId: (item.departmentId as DepartmentId | null) ?? null,
+    joinDate: '',
+    activeDaysInRank: 0,
+    weeklyDutyHours: typeof item.weeklyDutyHours === 'number' ? item.weeklyDutyHours : 0,
+    ethicsDeductionPoints: 0,
+    activeSP: 'None',
+    fitAndProperStatus: 'Belum Tes',
+    prokerPresented: false,
+    homRecommendation: 'Belum Ada',
+    discResult: null,
+    competencyScores: {
+      pemahaman_dasar: 0,
+      sop_pelayanan: 0,
+      etika_disiplin: 0,
+      pengetahuan_divisi: 0,
+      overall: 0,
+    },
+    recommendedDepartmentId: null,
+    infractionHistory: [],
+    notes: '',
+    ownerUid: item.ownerUid || 'admin_primary',
+  };
+}
+
 function PortalShell() {
-  // Firebase + Google Drive OAuth state (Google OAuth accessToken stays strictly in-memory)
+  // Firebase Auth & Google Drive OAuth state (tokens kept strictly in-memory)
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [accessToken, setAccessToken] = useState<string | null>(null);
   const [authReady, setAuthReady] = useState(false);
@@ -204,11 +217,8 @@ function PortalShell() {
   const [sessionUser, setSessionUser] = useState<AuthSessionUser | null>(() =>
     readStoredJson<AuthSessionUser>(STORAGE_KEYS.sessionUser)
   );
-  const [portalSyncKey, setPortalSyncKey] = useState<string | null>(() =>
-    readStoredString(STORAGE_KEYS.portalSyncKey)
-  );
   const [workspaceOwnerUid, setWorkspaceOwnerUid] = useState<string>(
-    () => readStoredString(STORAGE_KEYS.workspaceOwnerUid) || 'workspace_mirror'
+    () => readStoredString(STORAGE_KEYS.workspaceOwnerUid) || 'admin_primary'
   );
   const [authStatus, setAuthStatus] = useState<AuthServerStatus>({
     adminClaimed: false,
@@ -268,15 +278,13 @@ function PortalShell() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [adminLoginModalOpen, signingIn]);
 
-  // Raw Firestore & Mirror streams
-  const [rawEmployees, setRawEmployees] = useState<EmployeeRecord[]>([]);
-  const [rawAssessments, setRawAssessments] = useState<SavedAssessmentSession[]>([]);
-  const [rawOfficialAttendance, setRawOfficialAttendance] = useState<AttendanceRecord[]>([]);
-  const [rawPublicAttendance, setRawPublicAttendance] = useState<AttendanceRecord[]>([]);
+  // Operational data backed by PostgreSQL + Real-time SSE
+  const [employees, setEmployees] = useState<EmployeeRecord[]>([]);
+  const [assessments, setAssessments] = useState<SavedAssessmentSession[]>([]);
+  const [attendanceLogs, setAttendanceLogs] = useState<AttendanceRecord[]>([]);
   const [hrAccounts, setHrAccounts] = useState<HrAccountCredential[]>([]);
   const [workspaceConfig, setWorkspaceConfig] = useState<WorkspaceSheetConfig | null>(null);
   const [dataLoading, setDataLoading] = useState(false);
-  const [hrFirestoreFallback, setHrFirestoreFallback] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
   // Google Drive & Sheets Sync state
@@ -287,22 +295,17 @@ function PortalShell() {
   const [confirmRequest, setConfirmRequest] = useState<WorkspaceConfirmRequest | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [autoOpenedDrive, setAutoOpenedDrive] = useState(false);
-  const [claimedAdminHashDraft, setClaimedAdminHashDraft] = useState<string | null>(null);
 
-  const reconcilingPublicRef = useRef(false);
-  const syncedPortalSecretRef = useRef<string | null>(null);
-  const hasRunBackfillRef = useRef(false);
+  const initialLoadDoneRef = useRef(false);
 
   const persistPortalSession = useCallback(
-    (token: string, user: AuthSessionUser, syncKey?: string, ownerUid?: string) => {
+    (token: string, user: AuthSessionUser, ownerUid?: string) => {
       setSessionToken(token);
       setSessionUser(user);
-      if (syncKey) setPortalSyncKey(syncKey);
       if (ownerUid) setWorkspaceOwnerUid(ownerUid);
       try {
         window.localStorage.setItem(STORAGE_KEYS.sessionToken, token);
         window.localStorage.setItem(STORAGE_KEYS.sessionUser, JSON.stringify(user));
-        if (syncKey) window.localStorage.setItem(STORAGE_KEYS.portalSyncKey, syncKey);
         if (ownerUid) window.localStorage.setItem(STORAGE_KEYS.workspaceOwnerUid, ownerUid);
       } catch {
         // ignore storage quota errors
@@ -314,14 +317,11 @@ function PortalShell() {
   const clearPortalSession = useCallback(() => {
     setSessionToken(null);
     setSessionUser(null);
-    setPortalSyncKey(null);
     setTerminalLockedMode(false);
-    setHrFirestoreFallback(false);
-    hasRunBackfillRef.current = false;
+    initialLoadDoneRef.current = false;
     try {
       window.localStorage.removeItem(STORAGE_KEYS.sessionToken);
       window.localStorage.removeItem(STORAGE_KEYS.sessionUser);
-      window.localStorage.removeItem(STORAGE_KEYS.portalSyncKey);
       window.localStorage.removeItem(STORAGE_KEYS.workspaceOwnerUid);
       window.localStorage.removeItem(STORAGE_KEYS.terminalLocked);
     } catch {
@@ -341,23 +341,29 @@ function PortalShell() {
     }
   }, [sessionUser, terminalLockedMode]);
 
+  const getAuthHeaders = useCallback(
+    async (includeJson = false): Promise<Record<string, string>> => {
+      const headers: Record<string, string> = {};
+      if (includeJson) {
+        headers['Content-Type'] = 'application/json';
+      }
+      const fbToken = getFirebaseIdToken() || (await refreshFirebaseIdToken());
+      const bearer = sessionToken || fbToken;
+      if (bearer) {
+        headers.Authorization = `Bearer ${bearer}`;
+      }
+      if (fbToken) {
+        headers['X-Firebase-Token'] = fbToken;
+      }
+      return headers;
+    },
+    [sessionToken]
+  );
+
   const fetchAuthStatus = useCallback(async () => {
     const res = await safeFetchJson<AuthServerStatus>('/api/auth/status');
     if (res.ok && res.json) {
       setAuthStatus(res.json);
-      return;
-    }
-    if (res.apiUnavailable) {
-      const fsAdmin = await fetchAuthLookupFromFirestore('admin');
-      setAuthStatus((prev) => ({
-        ...prev,
-        adminClaimed: Boolean(
-          fsAdmin &&
-            fsAdmin.active === true &&
-            fsAdmin.role === 'admin' &&
-            fsAdmin.passwordHash?.startsWith('scrypt$')
-        ),
-      }));
     }
   }, []);
 
@@ -365,38 +371,18 @@ function PortalShell() {
     fetchAuthStatus();
   }, [fetchAuthStatus]);
 
-  // Verify persisted portal session on startup (supports server API, Netlify Functions, and static Netlify fallback)
+  // Verify persisted portal session on startup against PostgreSQL-backed API
   useEffect(() => {
     if (!sessionToken) return;
+    if (sessionToken.endsWith('.localclient')) {
+      clearPortalSession();
+      return;
+    }
+
     let cancelled = false;
-
     (async () => {
-      if (sessionToken.endsWith('.localclient')) {
-        const localUser = decodeLocalClientToken(sessionToken);
-        if (!localUser) {
-          if (!cancelled) clearPortalSession();
-          return;
-        }
-        const fsAcc = await fetchAuthLookupFromFirestore(localUser.username);
-        if (localUser.role === 'hr' && fsAcc && fsAcc.active === false) {
-          if (!cancelled) clearPortalSession();
-          return;
-        }
-        const syncKey = portalSyncKey || (await getDeterministicPortalSyncKey());
-        if (!cancelled) {
-          persistPortalSession(
-            sessionToken,
-            localUser,
-            syncKey,
-            fsAcc?.ownerUid || workspaceOwnerUid
-          );
-        }
-        return;
-      }
-
       const res = await safeFetchJson<{
         user?: AuthSessionUser;
-        portalSyncKey?: string;
         workspaceOwnerUid?: string;
       }>('/api/auth/session', {
         headers: { Authorization: `Bearer ${sessionToken}` },
@@ -411,30 +397,15 @@ function PortalShell() {
         persistPortalSession(
           sessionToken,
           res.json.user,
-          res.json.portalSyncKey,
           res.json.workspaceOwnerUid
         );
-        return;
-      }
-      if (res.apiUnavailable && !portalSyncKey) {
-        const syncKey = await getDeterministicPortalSyncKey();
-        if (!cancelled && sessionUser) {
-          persistPortalSession(sessionToken, sessionUser, syncKey, workspaceOwnerUid);
-        }
       }
     })();
 
     return () => {
       cancelled = true;
     };
-  }, [
-    sessionToken,
-    sessionUser,
-    portalSyncKey,
-    workspaceOwnerUid,
-    clearPortalSession,
-    persistPortalSession,
-  ]);
+  }, [sessionToken, clearPortalSession, persistPortalSession]);
 
   useEffect(() => {
     const unsub = initAuth((fbUser, token) => {
@@ -444,7 +415,6 @@ function PortalShell() {
         setLiveSnapshot(null);
         setAutoOpenedDrive(false);
         setDriveAutoSyncConfirmed(false);
-        syncedPortalSecretRef.current = null;
       }
       setAuthReady(true);
     });
@@ -453,53 +423,6 @@ function PortalShell() {
 
   const isAdminSession = sessionUser?.role === 'admin';
   const uid = firebaseUser?.uid ?? null;
-
-  // Derived employees & attendanceLogs merging official Firestore + real-time publicAttendance
-  const pendingHoursByEmpId = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const log of rawPublicAttendance) {
-      if (!log.reconciled && log.status === 'completed' && log.employeeId) {
-        const prev = map.get(log.employeeId) ?? 0;
-        map.set(log.employeeId, Number((prev + (Number(log.durationHours) || 0)).toFixed(2)));
-      }
-    }
-    return map;
-  }, [rawPublicAttendance]);
-
-  const employees = useMemo(() => {
-    return rawEmployees
-      .map((emp) => {
-        const extra = pendingHoursByEmpId.get(emp.id) ?? 0;
-        if (extra <= 0) return emp;
-        return {
-          ...emp,
-          weeklyDutyHours: Math.min(168, Number(((emp.weeklyDutyHours || 0) + extra).toFixed(2))),
-        };
-      })
-      .sort((a, b) => a.fullName.localeCompare(b.fullName));
-  }, [rawEmployees, pendingHoursByEmpId]);
-
-  const attendanceLogs = useMemo(() => {
-    const byId = new Map<string, AttendanceRecord>();
-    for (const log of rawOfficialAttendance) {
-      byId.set(log.id, log);
-    }
-    for (const pub of rawPublicAttendance) {
-      if (!pub.reconciled) {
-        const existing = byId.get(pub.id);
-        if (!existing || (existing.status === 'on_duty' && pub.status === 'completed')) {
-          byId.set(pub.id, pub);
-        }
-      } else if (!byId.has(pub.id)) {
-        byId.set(pub.id, pub);
-      }
-    }
-    return Array.from(byId.values()).sort((a, b) =>
-      b.clockInIso.localeCompare(a.clockInIso)
-    );
-  }, [rawOfficialAttendance, rawPublicAttendance]);
-
-  const assessments = rawAssessments;
 
   const onDutyCount = useMemo(() => {
     const activeIds = new Set<string>();
@@ -522,924 +445,238 @@ function PortalShell() {
     }
   }, [isAdminSession, activeSection]);
 
-  const toEmployeeFromPublicRoster = useCallback(
-    (item: {
-      id: string;
-      nip: string;
-      fullName: string;
-      rankId?: string;
-      departmentId?: string | null;
-      weeklyDutyHours?: number;
-      ownerUid?: string;
-    }): EmployeeRecord => ({
-      id: item.id,
-      nip: item.nip,
-      fullName: item.fullName,
-      rankId: (item.rankId as RankId) || 'intern',
-      departmentId: (item.departmentId as DepartmentId | null) ?? null,
-      joinDate: '',
-      activeDaysInRank: 0,
-      weeklyDutyHours: typeof item.weeklyDutyHours === 'number' ? item.weeklyDutyHours : 0,
-      ethicsDeductionPoints: 0,
-      activeSP: 'None',
-      fitAndProperStatus: 'Belum Tes',
-      prokerPresented: false,
-      homRecommendation: 'Belum Ada',
-      discResult: null,
-      competencyScores: {
-        pemahaman_dasar: 0,
-        sop_pelayanan: 0,
-        etika_disiplin: 0,
-        pengetahuan_divisi: 0,
-        overall: 0,
-      },
-      recommendedDepartmentId: null,
-      infractionHistory: [],
-      notes: '',
-      ownerUid: item.ownerUid || 'workspace_mirror',
-    }),
-    []
+  const loadPublicTerminalData = useCallback(async () => {
+    const res = await safeFetchJson<{
+      employees?: Array<{
+        id: string;
+        nip: string;
+        fullName: string;
+        rankId?: string;
+        departmentId?: string | null;
+        weeklyDutyHours?: number;
+        ownerUid?: string;
+      }>;
+      attendanceLogs?: AttendanceRecord[];
+      error?: string;
+    }>('/api/public/terminal-data');
+
+    if (res.ok && res.json) {
+      setEmployees(
+        Array.isArray(res.json.employees)
+          ? res.json.employees.map(toEmployeeFromPublicRoster)
+          : []
+      );
+      setAttendanceLogs(Array.isArray(res.json.attendanceLogs) ? res.json.attendanceLogs : []);
+    }
+  }, []);
+
+  const loadWorkspaceData = useCallback(
+    async (showLoader = false) => {
+      if (!sessionUser) return;
+      if (showLoader && !initialLoadDoneRef.current) {
+        setDataLoading(true);
+      }
+      try {
+        const headers = await getAuthHeaders();
+        const res = await safeFetchJson<{
+          employees?: EmployeeRecord[];
+          attendanceLogs?: AttendanceRecord[];
+          assessments?: SavedAssessmentSession[];
+          error?: string;
+        }>('/api/hr/workspace-data', { headers });
+
+        if (res.status === 401) {
+          clearPortalSession();
+          return;
+        }
+        if (res.ok && res.json) {
+          setEmployees(Array.isArray(res.json.employees) ? res.json.employees : []);
+          setAttendanceLogs(Array.isArray(res.json.attendanceLogs) ? res.json.attendanceLogs : []);
+          setAssessments(Array.isArray(res.json.assessments) ? res.json.assessments : []);
+          initialLoadDoneRef.current = true;
+        } else if (res.json?.error) {
+          setActionError(res.json.error);
+        }
+      } finally {
+        setDataLoading(false);
+      }
+    },
+    [sessionUser, getAuthHeaders, clearPortalSession]
   );
 
-  // Authenticated session controls all roster & attendance access
+  const loadAdminBootstrap = useCallback(async () => {
+    if (!isAdminSession) return;
+    const headers = await getAuthHeaders();
+    const res = await safeFetchJson<{
+      hrAccounts?: HrAccountCredential[];
+      workspaceConfig?: WorkspaceSheetConfig | null;
+    }>('/api/admin/bootstrap', { headers });
 
+    if (res.ok && res.json) {
+      setHrAccounts(Array.isArray(res.json.hrAccounts) ? res.json.hrAccounts : []);
+      setWorkspaceConfig(res.json.workspaceConfig ?? null);
+    }
+  }, [isAdminSession, getAuthHeaders]);
 
-  // Real-time stream 1: publicAttendance (always live so employees can Tap ID even when Admin/HR is logged out)
+  // Initial load + Real-time SSE sync across all cities + tab visibility refresh
   useEffect(() => {
     if (!authReady) return;
-    const pubAttQuery = query(
-      collection(db, 'publicAttendance'),
-      where('visibility', '==', 'public'),
-      limit(500)
-    );
-    const unsub = onSnapshot(
-      pubAttQuery,
-      (snapshot) => {
-        const list = snapshot.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<AttendanceRecord, 'id'>),
-        }));
-        setRawPublicAttendance(list);
-      },
-      (err) => {
-        console.warn('publicAttendance listener warning:', err);
+    const isTerminalView = !sessionUser || terminalLockedMode;
+
+    const refreshCurrentView = (showLoader = false) => {
+      if (isTerminalView) {
+        loadPublicTerminalData();
+      } else {
+        loadWorkspaceData(showLoader);
+        if (isAdminSession) {
+          loadAdminBootstrap();
+        }
       }
-    );
-    return unsub;
-  }, [authReady]);
+    };
 
-  // Real-time stream 2: Public Kiosk / Terminal Locked Mode -> Firestore publicRoster (no login required for attendance)
-  useEffect(() => {
-    if (!authReady || (sessionUser && !terminalLockedMode)) return;
+    refreshCurrentView(!isTerminalView);
 
-    const rosterQuery = query(
-      collection(db, 'publicRoster'),
-      where('visibility', '==', 'public'),
-      limit(500)
-    );
-    const unsubRoster = onSnapshot(
-      rosterQuery,
-      (snapshot) => {
-        const list = snapshot.docs.map((d) => {
-          const raw = d.data() as {
-            nip: string;
-            fullName: string;
-            rankId?: string;
-            departmentId?: string | null;
-            weeklyDutyHours?: number;
-            ownerUid?: string;
-          };
-          return toEmployeeFromPublicRoster({
-            id: d.id,
-            nip: raw.nip,
-            fullName: raw.fullName,
-            rankId: raw.rankId,
-            departmentId: raw.departmentId,
-            weeklyDutyHours: raw.weeklyDutyHours,
-            ownerUid: raw.ownerUid,
-          });
-        });
-        if (list.length > 0) {
-          setRawEmployees(list);
+    const es = new EventSource('/api/events');
+    es.onmessage = (event) => {
+      try {
+        const payload = JSON.parse(event.data) as { scope?: string };
+        const scope = payload?.scope || 'all';
+        if (isTerminalView) {
+          if (scope === 'attendance' || scope === 'employees' || scope === 'all') {
+            loadPublicTerminalData();
+          }
+        } else if (scope === 'admin') {
+          if (isAdminSession) {
+            loadAdminBootstrap();
+          }
+          fetchAuthStatus();
         } else {
-          safeFetchJson<{
-            employees?: Array<{
-              id: string;
-              nip: string;
-              fullName: string;
-              rankId?: string;
-              departmentId?: string | null;
-              weeklyDutyHours?: number;
-            }>;
-            attendanceLogs?: AttendanceRecord[];
-          }>('/api/public/terminal-data').then((res) => {
-            if (res.ok && res.json) {
-              if (Array.isArray(res.json.employees) && res.json.employees.length > 0) {
-                setRawEmployees(res.json.employees.map(toEmployeeFromPublicRoster));
-              }
-              if (Array.isArray(res.json.attendanceLogs) && res.json.attendanceLogs.length > 0) {
-                setRawOfficialAttendance((prev) =>
-                  prev.length === 0 ? res.json!.attendanceLogs! : prev
-                );
-              }
-            }
-          });
-        }
-      },
-      (err) => {
-        console.warn('publicRoster listener warning:', err);
-      }
-    );
-
-    return () => {
-      unsubRoster();
-    };
-  }, [authReady, sessionUser, terminalLockedMode, toEmployeeFromPublicRoster]);
-
-  // Real-time stream 3: Admin Firestore collections (works with Google Auth OR password-only via syncKey across 30 concurrent users)
-  useEffect(() => {
-    if (!authReady || !isAdminSession) return;
-
-    const logListenerError = (err: unknown, path: string) => {
-      try {
-        handleFirestoreError(err, OperationType.LIST, path);
-      } catch (wrapped) {
-        console.error(wrapped);
-        setActionError(
-          `Koneksi real-time ke ${path} terkendala izin Firestore. Pastikan Admin sudah menghubungkan Google Drive Admin minimal sekali.`
-        );
-      }
-    };
-
-    if (!uid) {
-      if (!portalSyncKey) {
-        setDataLoading(false);
-        return;
-      }
-      setDataLoading(true);
-      const unsubEmp = onSnapshot(
-        query(collection(db, 'employees'), where('syncKey', '==', portalSyncKey), limit(500)),
-        (snapshot) => {
-          setRawEmployees(
-            snapshot.docs.map((d) => ({
-              id: d.id,
-              ...(d.data() as Omit<EmployeeRecord, 'id'>),
-            }))
-          );
-          setDataLoading(false);
-        },
-        () => {
-          setDataLoading(false);
-          if (sessionToken) {
-            safeFetchJson<{
-              employees?: EmployeeRecord[];
-              attendanceLogs?: AttendanceRecord[];
-              assessments?: SavedAssessmentSession[];
-            }>('/api/hr/workspace-data', {
-              headers: { Authorization: `Bearer ${sessionToken}` },
-            }).then((r) => {
-              if (r.ok && r.json) {
-                setRawEmployees(r.json.employees || []);
-                setRawOfficialAttendance(r.json.attendanceLogs || []);
-                setRawAssessments(r.json.assessments || []);
-              }
-            });
+          loadWorkspaceData(false);
+          if (isAdminSession && scope === 'all') {
+            loadAdminBootstrap();
           }
         }
-      );
-
-      const unsubAssess = onSnapshot(
-        query(collection(db, 'assessments'), where('syncKey', '==', portalSyncKey), limit(200)),
-        (snapshot) => {
-          setRawAssessments(
-            snapshot.docs.map((d) => ({
-              id: d.id,
-              ...(d.data() as Omit<SavedAssessmentSession, 'id'>),
-            }))
-          );
-        },
-        () => {}
-      );
-
-      const unsubAtt = onSnapshot(
-        query(collection(db, 'attendanceLogs'), where('syncKey', '==', portalSyncKey), limit(500)),
-        (snapshot) => {
-          setRawOfficialAttendance(
-            snapshot.docs.map((d) => ({
-              id: d.id,
-              ...(d.data() as Omit<AttendanceRecord, 'id'>),
-            }))
-          );
-        },
-        () => {}
-      );
-
-      return () => {
-        unsubEmp();
-        unsubAssess();
-        unsubAtt();
-      };
-    }
-
-    setDataLoading(true);
-
-    const empQuery = query(collection(db, 'employees'), limit(500));
-    const unsubEmployees = onSnapshot(
-      empQuery,
-      (snapshot) => {
-        const list = snapshot.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<EmployeeRecord, 'id'>),
-        }));
-        setRawEmployees(list);
-        setDataLoading(false);
-      },
-      (error) => {
-        setDataLoading(false);
-        logListenerError(error, 'employees');
-      }
-    );
-
-    const assessQuery = query(collection(db, 'assessments'), limit(200));
-    const unsubAssessments = onSnapshot(
-      assessQuery,
-      (snapshot) => {
-        const list = snapshot.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<SavedAssessmentSession, 'id'>),
-        }));
-        setRawAssessments(list);
-      },
-      (error) => logListenerError(error, 'assessments')
-    );
-
-    const attQuery = query(collection(db, 'attendanceLogs'), limit(500));
-    const unsubAttendance = onSnapshot(
-      attQuery,
-      (snapshot) => {
-        const list = snapshot.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<AttendanceRecord, 'id'>),
-        }));
-        setRawOfficialAttendance(list);
-      },
-      (error) => logListenerError(error, 'attendanceLogs')
-    );
-
-    const hrQuery = query(collection(db, 'hrAccounts'), limit(100));
-    const unsubHr = onSnapshot(
-      hrQuery,
-      (snapshot) => {
-        const list = snapshot.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<HrAccountCredential, 'id'>),
-        }));
-        list.sort((a, b) => a.username.localeCompare(b.username));
-        setHrAccounts(list);
-      },
-      (error) => logListenerError(error, 'hrAccounts')
-    );
-
-    const wsRef = doc(db, 'workspaceConfigs', uid);
-    const unsubWs = onSnapshot(
-      wsRef,
-      (snap) => {
-        if (snap.exists()) {
-          setWorkspaceConfig({
-            id: snap.id,
-            ...(snap.data() as Omit<WorkspaceSheetConfig, 'id'>),
-          });
-        } else {
-          setWorkspaceConfig(null);
-        }
-      },
-      (error) => logListenerError(error, `workspaceConfigs/${uid}`)
-    );
-
-    return () => {
-      unsubEmployees();
-      unsubAssessments();
-      unsubAttendance();
-      unsubHr();
-      unsubWs();
-    };
-  }, [authReady, uid, isAdminSession, portalSyncKey, sessionToken]);
-
-  // Real-time stream 4: HR multi-computer Firestore listeners (up to 30+ concurrent HR/staff sessions)
-  useEffect(() => {
-    if (!authReady || sessionUser?.role !== 'hr') return;
-
-    const loadFromMirror = () => {
-      if (!sessionToken || sessionToken.endsWith('.localclient')) {
-        setDataLoading(false);
-        return;
-      }
-      safeFetchJson<{
-        employees?: EmployeeRecord[];
-        attendanceLogs?: AttendanceRecord[];
-        assessments?: SavedAssessmentSession[];
-      }>('/api/hr/workspace-data', {
-        headers: { Authorization: `Bearer ${sessionToken}` },
-      })
-        .then((res) => {
-          if (res.ok && res.json) {
-            setRawEmployees(res.json.employees || []);
-            setRawOfficialAttendance(res.json.attendanceLogs || []);
-            setRawAssessments(res.json.assessments || []);
-          }
-        })
-        .finally(() => setDataLoading(false));
-    };
-
-    if (!portalSyncKey || hrFirestoreFallback) {
-      setDataLoading(true);
-      loadFromMirror();
-      const timer = window.setInterval(loadFromMirror, 10000);
-      return () => window.clearInterval(timer);
-    }
-
-    setDataLoading(true);
-    const empQuery = query(
-      collection(db, 'employees'),
-      where('syncKey', '==', portalSyncKey),
-      limit(500)
-    );
-    const unsubEmp = onSnapshot(
-      empQuery,
-      (snap) => {
-        const list = snap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<EmployeeRecord, 'id'>),
-        }));
-        setRawEmployees(list);
-        setDataLoading(false);
-      },
-      () => {
-        setHrFirestoreFallback(true);
-        loadFromMirror();
-      }
-    );
-
-    const assessQuery = query(
-      collection(db, 'assessments'),
-      where('syncKey', '==', portalSyncKey),
-      limit(200)
-    );
-    const unsubAssess = onSnapshot(
-      assessQuery,
-      (snap) => {
-        const list = snap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<SavedAssessmentSession, 'id'>),
-        }));
-        setRawAssessments(list);
-      },
-      () => {}
-    );
-
-    const attQuery = query(
-      collection(db, 'attendanceLogs'),
-      where('syncKey', '==', portalSyncKey),
-      limit(500)
-    );
-    const unsubAtt = onSnapshot(
-      attQuery,
-      (snap) => {
-        const list = snap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<AttendanceRecord, 'id'>),
-        }));
-        setRawOfficialAttendance(list);
-      },
-      () => {}
-    );
-
-    return () => {
-      unsubEmp();
-      unsubAssess();
-      unsubAtt();
-    };
-  }, [authReady, sessionUser?.role, sessionToken, portalSyncKey, hrFirestoreFallback]);
-
-  // Admin: ensure /portalSecrets/hrAccess is provisioned in Firestore so HR sessions work across 30+ computers
-  useEffect(() => {
-    if (!isAdminSession || !uid) return;
-    let cancelled = false;
-    (async () => {
-      const effectiveKey = portalSyncKey || (await getDeterministicPortalSyncKey());
-      if (cancelled || !effectiveKey) return;
-      if (!portalSyncKey) setPortalSyncKey(effectiveKey);
-      if (syncedPortalSecretRef.current === effectiveKey) return;
-      syncedPortalSecretRef.current = effectiveKey;
-      setDoc(doc(db, 'portalSecrets', 'hrAccess'), {
-        key: effectiveKey,
-        ownerUid: uid,
-        updatedAt: serverTimestamp(),
-      }).catch(() => {
-        syncedPortalSecretRef.current = null;
-      });
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [isAdminSession, uid, portalSyncKey]);
-
-  // Admin: mirror hrAccounts into /authLookup/{usernameKey} so Admin/HR can log in on any computer
-  useEffect(() => {
-    if (!isAdminSession || !uid || hrAccounts.length === 0) return;
-    hrAccounts.forEach((acc) => {
-      const key = acc.username.trim().toLowerCase();
-      if (!/^[a-z0-9._-]{2,64}$/.test(key) || !acc.passwordHash.startsWith('scrypt$')) return;
-      setDoc(doc(db, 'authLookup', key), {
-        username: key,
-        displayName: acc.displayName,
-        role: acc.role,
-        passwordHash: acc.passwordHash,
-        active: acc.active,
-        ownerUid: uid,
-        updatedAt: serverTimestamp(),
-      }).catch(() => {});
-    });
-  }, [isAdminSession, uid, hrAccounts]);
-
-  const upsertPublicRoster = useCallback(
-    async (emp: {
-      id: string;
-      nip: string;
-      fullName: string;
-      rankId: RankId;
-      departmentId: DepartmentId | null;
-      weeklyDutyHours: number;
-    }) => {
-      if (!uid) return;
-      try {
-        await setDoc(doc(db, 'publicRoster', emp.id), {
-          nip: emp.nip.toUpperCase(),
-          fullName: emp.fullName,
-          rankId: emp.rankId,
-          departmentId: emp.departmentId ?? null,
-          weeklyDutyHours: Number((emp.weeklyDutyHours ?? 0).toFixed(2)),
-          visibility: 'public',
-          ownerUid: uid,
-          updatedAt: serverTimestamp(),
-        });
       } catch {
-        // non-blocking roster mirror sync
+        refreshCurrentView(false);
       }
-    },
-    [uid]
-  );
-
-  // Admin: atomically reconcile completed publicAttendance docs into attendanceLogs + employees + publicRoster (race-safe with runTransaction)
-  useEffect(() => {
-    if (!isAdminSession || !uid || !portalSyncKey || dataLoading || reconcilingPublicRef.current) {
-      return;
-    }
-    const pendingCompleted = rawPublicAttendance.filter(
-      (l) => !l.reconciled && l.status === 'completed' && l.employeeId
-    );
-    if (pendingCompleted.length === 0) return;
-
-    reconcilingPublicRef.current = true;
-    (async () => {
-      try {
-        for (const pub of pendingCompleted) {
-          await runTransaction(db, async (tx) => {
-            const pubRef = doc(db, 'publicAttendance', pub.id);
-            const pubSnap = await tx.get(pubRef);
-            if (!pubSnap.exists() || pubSnap.data()?.reconciled === true) {
-              return;
-            }
-            const empRef = doc(db, 'employees', pub.employeeId);
-            const empSnap = await tx.get(empRef);
-            const addedHours = Number(pub.durationHours) || 0;
-
-            tx.set(doc(db, 'attendanceLogs', pub.id), {
-              employeeId: pub.employeeId,
-              nip: pub.nip,
-              employeeName: pub.employeeName,
-              departmentId: pub.departmentId ?? null,
-              rankId: pub.rankId,
-              date: pub.date,
-              clockInIso: pub.clockInIso,
-              clockOutIso: pub.clockOutIso ?? null,
-              durationHours: addedHours,
-              status: 'completed',
-              tapMethod: pub.tapMethod,
-              rawTapSummary: (pub.rawTapSummary || '').slice(0, 220),
-              syncKey: portalSyncKey,
-              ownerUid: uid,
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
-            tx.update(pubRef, {
-              reconciled: true,
-              updatedAt: serverTimestamp(),
-            });
-
-            if (empSnap.exists()) {
-              const empData = empSnap.data() as Partial<EmployeeRecord>;
-              const nextHours = Math.min(
-                168,
-                Number(((empData.weeklyDutyHours || 0) + addedHours).toFixed(2))
-              );
-              tx.update(empRef, {
-                weeklyDutyHours: nextHours,
-                syncKey: portalSyncKey,
-                updatedAt: serverTimestamp(),
-              });
-              tx.set(doc(db, 'publicRoster', pub.employeeId), {
-                nip: (empData.nip || pub.nip).toUpperCase(),
-                fullName: empData.fullName || pub.employeeName,
-                rankId: empData.rankId || pub.rankId,
-                departmentId: empData.departmentId ?? null,
-                weeklyDutyHours: nextHours,
-                visibility: 'public',
-                ownerUid: uid,
-                updatedAt: serverTimestamp(),
-              });
-            }
-          });
-        }
-        setHasPendingSync(true);
-      } catch (err) {
-        console.warn('Reconcile publicAttendance warning:', err);
-      } finally {
-        reconcilingPublicRef.current = false;
-      }
-    })();
-  }, [isAdminSession, uid, portalSyncKey, dataLoading, rawPublicAttendance]);
-
-  // Admin: one-time per-session backfill of syncKey & publicRoster (prevents write storms across 30 users)
-  useEffect(() => {
-    if (!isAdminSession || !uid || !portalSyncKey || dataLoading || hasRunBackfillRef.current) {
-      return;
-    }
-    if (rawEmployees.length === 0 && rawOfficialAttendance.length === 0) return;
-    hasRunBackfillRef.current = true;
-    let cancelled = false;
-    (async () => {
-      try {
-        const snap = await getDocs(
-          query(collection(db, 'publicRoster'), where('visibility', '==', 'public'), limit(500))
-        );
-        if (cancelled) return;
-        const existingMap = new Map<
-          string,
-          { nip: string; fullName: string; rankId: string; weeklyDutyHours: number; departmentId: DepartmentId | null }
-        >();
-        snap.docs.forEach((d) => {
-          const data = d.data() as {
-            nip?: string;
-            fullName?: string;
-            rankId?: string;
-            weeklyDutyHours?: number;
-            departmentId?: DepartmentId | null;
-          };
-          existingMap.set(d.id, {
-            nip: data.nip || '',
-            fullName: data.fullName || '',
-            rankId: data.rankId || 'intern',
-            weeklyDutyHours: typeof data.weeklyDutyHours === 'number' ? data.weeklyDutyHours : 0,
-            departmentId: data.departmentId ?? null,
-          });
-        });
-
-        let batch = writeBatch(db);
-        let ops = 0;
-        const commitIfNeeded = async (force = false) => {
-          if (ops >= 380 || (force && ops > 0)) {
-            await batch.commit();
-            batch = writeBatch(db);
-            ops = 0;
-          }
-        };
-
-        for (const emp of rawEmployees) {
-          if (cancelled) break;
-          if (emp.syncKey !== portalSyncKey) {
-            batch.update(doc(db, 'employees', emp.id), {
-              syncKey: portalSyncKey,
-              updatedAt: serverTimestamp(),
-            });
-            ops++;
-            await commitIfNeeded();
-          }
-          const prev = existingMap.get(emp.id);
-          if (
-            !prev ||
-            prev.nip !== emp.nip ||
-            prev.fullName !== emp.fullName ||
-            prev.rankId !== emp.rankId ||
-            prev.weeklyDutyHours !== emp.weeklyDutyHours ||
-            (prev.departmentId ?? null) !== (emp.departmentId ?? null)
-          ) {
-            batch.set(doc(db, 'publicRoster', emp.id), {
-              nip: emp.nip.toUpperCase(),
-              fullName: emp.fullName,
-              rankId: emp.rankId,
-              departmentId: emp.departmentId ?? null,
-              weeklyDutyHours: Number((emp.weeklyDutyHours ?? 0).toFixed(2)),
-              visibility: 'public',
-              ownerUid: uid,
-              updatedAt: serverTimestamp(),
-            });
-            ops++;
-            await commitIfNeeded();
-          }
-        }
-        for (const log of rawOfficialAttendance) {
-          if (cancelled) break;
-          if (log.syncKey !== portalSyncKey) {
-            batch.update(doc(db, 'attendanceLogs', log.id), {
-              syncKey: portalSyncKey,
-              updatedAt: serverTimestamp(),
-            });
-            ops++;
-            await commitIfNeeded();
-          }
-        }
-        await commitIfNeeded(true);
-      } catch {
-        // ignore non-critical backfill errors
-      }
-    })();
-    return () => {
-      cancelled = true;
     };
-  }, [isAdminSession, uid, portalSyncKey, dataLoading, rawEmployees, rawOfficialAttendance]);
 
-  const reconcilePendingPublicAttendance = useCallback(
-    async (
-      pendingPublicLogs?: AttendanceRecord[],
-      pendingEmployeeHours?: Array<{ employeeId: string; weeklyDutyHours: number }>
-    ) => {
-      if (!isAdminSession || !sessionToken || !uid) return;
-      const logsToApply = Array.isArray(pendingPublicLogs) ? pendingPublicLogs : [];
-      const hoursToApply = Array.isArray(pendingEmployeeHours) ? pendingEmployeeHours : [];
-      if (logsToApply.length === 0 && hoursToApply.length === 0) return;
-
-      const ackedLogIds: string[] = [];
-      const ackedEmpIds: string[] = [];
-
-      for (const log of logsToApply) {
-        if (!log?.id || !log?.employeeId) continue;
-        try {
-          const existsInState = rawOfficialAttendance.some((l) => l.id === log.id);
-          if (existsInState) {
-            await updateDoc(doc(db, 'attendanceLogs', log.id), {
-              clockOutIso: log.clockOutIso ?? null,
-              durationHours: log.durationHours ?? 0,
-              status: log.status,
-              updatedAt: serverTimestamp(),
-            });
-          } else {
-            await setDoc(doc(db, 'attendanceLogs', log.id), {
-              employeeId: log.employeeId,
-              nip: log.nip,
-              employeeName: log.employeeName,
-              departmentId: log.departmentId ?? null,
-              rankId: log.rankId,
-              date: log.date,
-              clockInIso: log.clockInIso,
-              clockOutIso: log.clockOutIso ?? null,
-              durationHours: log.durationHours ?? 0,
-              status: log.status,
-              tapMethod: log.tapMethod,
-              rawTapSummary: (log.rawTapSummary || '').slice(0, 220),
-              ...(portalSyncKey ? { syncKey: portalSyncKey } : {}),
-              ownerUid: uid,
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
-          }
-          ackedLogIds.push(log.id);
-        } catch {
-          // retry on next sync cycle
-        }
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        refreshCurrentView(false);
       }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
 
-      for (const item of hoursToApply) {
-        if (!item?.employeeId) continue;
-        try {
-          await updateDoc(doc(db, 'employees', item.employeeId), {
-            weeklyDutyHours: item.weeklyDutyHours,
-            updatedAt: serverTimestamp(),
-          });
-          const emp = rawEmployees.find((e) => e.id === item.employeeId);
-          if (emp) {
-            await upsertPublicRoster({
-              ...emp,
-              weeklyDutyHours: item.weeklyDutyHours,
-            });
-          }
-          ackedEmpIds.push(item.employeeId);
-        } catch {
-          // retry on next sync cycle
-        }
+    // Light safety polling fallback in case network proxy closes SSE silently
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        refreshCurrentView(false);
       }
+    }, 30000);
 
-      if (ackedLogIds.length > 0 || ackedEmpIds.length > 0) {
-        setHasPendingSync(true);
-        if (!sessionToken.endsWith('.localclient')) {
-          safeFetchJson('/api/admin/ack-public-logs', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${sessionToken}`,
-            },
-            body: JSON.stringify({ logIds: ackedLogIds, employeeIds: ackedEmpIds }),
-          }).catch(() => {});
-        }
-      }
-    },
-    [
-      isAdminSession,
-      sessionToken,
-      uid,
-      portalSyncKey,
-      rawOfficialAttendance,
-      rawEmployees,
-      upsertPublicRoster,
-    ]
-  );
-
-  // Admin: mirror hrAccounts + operational state to server when running with Node server backend
-  useEffect(() => {
-    if (!isAdminSession || !sessionToken || sessionToken.endsWith('.localclient')) return;
-    const timer = window.setTimeout(() => {
-      safeFetchJson<{
-        pendingPublicLogs?: AttendanceRecord[];
-        pendingEmployeeHours?: Array<{ employeeId: string; weeklyDutyHours: number }>;
-      }>('/api/admin/sync-state', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${sessionToken}`,
-        },
-        body: JSON.stringify({
-          hrAccounts,
-          employees,
-          attendanceLogs,
-          assessments,
-        }),
-      }).then((res) => {
-        if (!res.apiUnavailable) fetchAuthStatus();
-        if (
-          res.ok &&
-          res.json &&
-          (res.json.pendingPublicLogs?.length || res.json.pendingEmployeeHours?.length)
-        ) {
-          reconcilePendingPublicAttendance(
-            res.json.pendingPublicLogs,
-            res.json.pendingEmployeeHours
-          );
-        }
-      });
-    }, 300);
-    return () => window.clearTimeout(timer);
+    return () => {
+      es.close();
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.clearInterval(timer);
+    };
   }, [
+    authReady,
+    sessionUser,
+    terminalLockedMode,
     isAdminSession,
-    sessionToken,
-    hrAccounts,
-    employees,
-    attendanceLogs,
-    assessments,
+    loadPublicTerminalData,
+    loadWorkspaceData,
+    loadAdminBootstrap,
     fetchAuthStatus,
-    reconcilePendingPublicAttendance,
   ]);
-
-  useEffect(() => {
-    if (!isAdminSession || !uid || !claimedAdminHashDraft) return;
-    const hash = claimedAdminHashDraft;
-    setClaimedAdminHashDraft(null);
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'hrAccounts', 'admin_primary'), {
-      username: 'admin',
-      displayName: 'Administrator Utama',
-      role: 'admin',
-      passwordHash: hash,
-      active: true,
-      ownerUid: uid,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    batch.set(doc(db, 'authLookup', 'admin'), {
-      username: 'admin',
-      displayName: 'Administrator Utama',
-      role: 'admin',
-      passwordHash: hash,
-      active: true,
-      ownerUid: uid,
-      updatedAt: serverTimestamp(),
-    });
-    batch.commit().catch(() => {});
-  }, [isAdminSession, uid, claimedAdminHashDraft]);
 
   const saveWorkspaceConfig = useCallback(
     async (info: SpreadsheetInfo, syncedAt: string, autoPullEnabled = true) => {
-      if (!uid) return;
-      const ref = doc(db, 'workspaceConfigs', uid);
-      try {
-        await setDoc(ref, {
+      const headers = await getAuthHeaders(true);
+      const res = await safeFetchJson<{
+        workspaceConfig?: WorkspaceSheetConfig;
+        error?: string;
+      }>('/api/admin/workspace-config', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
           spreadsheetId: info.spreadsheetId,
           spreadsheetTitle: info.spreadsheetTitle,
           spreadsheetUrl: info.spreadsheetUrl,
           autoPullEnabled,
           lastSyncedAt: syncedAt,
-          ownerUid: uid,
-          createdAt: workspaceConfig?.createdAt ?? Timestamp.now(),
-          updatedAt: Timestamp.now(),
-        });
-      } catch (error) {
-        handleFirestoreError(error, OperationType.WRITE, `workspaceConfigs/${uid}`);
+        }),
+      });
+      if (!res.ok || !res.json?.workspaceConfig) {
+        throw new Error(res.json?.error || 'Gagal menyimpan konfigurasi Google Drive.');
       }
+      setWorkspaceConfig(res.json.workspaceConfig);
     },
-    [uid, workspaceConfig?.createdAt]
+    [getAuthHeaders]
   );
 
-  // Import Akun_HR rows read from Google Sheets back into Firestore + authLookup
-  const syncParsedAccountsIntoFirestore = useCallback(
+  // Import Akun_HR rows read from Google Sheets into PostgreSQL
+  const syncParsedAccountsFromSheet = useCallback(
     async (akunRows: string[][]) => {
-      if (!uid || akunRows.length <= 1) return;
-      const parsedAccounts = parseHrAccountsFromSheetRows(akunRows, uid);
-      for (const acc of parsedAccounts) {
+      if (!isAdminSession || akunRows.length <= 1) return;
+      const parsedAccounts = parseHrAccountsFromSheetRows(
+        akunRows,
+        uid || workspaceOwnerUid || 'admin_primary'
+      );
+      if (parsedAccounts.length === 0) return;
+
+      const changed = parsedAccounts.some((acc) => {
         const exists = hrAccounts.find((h) => h.id === acc.id);
-        if (!exists || exists.passwordHash !== acc.passwordHash || exists.active !== acc.active) {
-          const ref = doc(db, 'hrAccounts', acc.id);
-          await setDoc(ref, {
-            username: acc.username,
-            displayName: acc.displayName,
-            role: acc.role,
-            passwordHash: acc.passwordHash,
-            active: acc.active,
-            ownerUid: uid,
-            createdAt: exists?.createdAt ?? Timestamp.now(),
-            updatedAt: Timestamp.now(),
-          });
-          const key = acc.username.trim().toLowerCase();
-          if (/^[a-z0-9._-]{2,64}$/.test(key)) {
-            await setDoc(doc(db, 'authLookup', key), {
-              username: key,
-              displayName: acc.displayName,
-              role: acc.role,
-              passwordHash: acc.passwordHash,
-              active: acc.active,
-              ownerUid: uid,
-              updatedAt: serverTimestamp(),
-            }).catch(() => {});
-          }
+        return (
+          !exists ||
+          exists.passwordHash !== acc.passwordHash ||
+          exists.active !== acc.active ||
+          exists.displayName !== acc.displayName
+        );
+      });
+      if (!changed) return;
+
+      const headers = await getAuthHeaders(true);
+      const res = await safeFetchJson<{ hrAccounts?: HrAccountCredential[] }>(
+        '/api/admin/sync-accounts-from-sheet',
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ accounts: parsedAccounts }),
         }
+      );
+      if (res.ok && res.json?.hrAccounts) {
+        setHrAccounts(res.json.hrAccounts);
       }
     },
-    [uid, hrAccounts]
+    [isAdminSession, uid, workspaceOwnerUid, hrAccounts, getAuthHeaders]
   );
 
-  // Import Pegawai rows from Google Sheets into Firestore + publicRoster when Firestore is empty
+  // Import Pegawai rows from Google Sheets into PostgreSQL when database is empty
   const importEmployeesFromSheetIfEmpty = useCallback(
     async (pegawaiRows: string[][]) => {
-      if (!uid || pegawaiRows.length <= 1 || rawEmployees.length > 0) return;
-      const parsed = parsePegawaiRowsToEmployees(pegawaiRows, uid, portalSyncKey || undefined);
+      if (!isAdminSession || pegawaiRows.length <= 1 || employees.length > 0) return;
+      const parsed = parsePegawaiRowsToEmployees(
+        pegawaiRows,
+        uid || workspaceOwnerUid || 'admin_primary'
+      );
       if (parsed.length === 0) return;
-      const batch = writeBatch(db);
-      for (const emp of parsed) {
-        batch.set(doc(db, 'employees', emp.id), {
-          nip: emp.nip,
-          fullName: emp.fullName,
-          rankId: emp.rankId,
-          departmentId: emp.departmentId ?? null,
-          joinDate: emp.joinDate,
-          activeDaysInRank: emp.activeDaysInRank,
-          weeklyDutyHours: emp.weeklyDutyHours,
-          ethicsDeductionPoints: emp.ethicsDeductionPoints,
-          activeSP: emp.activeSP,
-          fitAndProperStatus: emp.fitAndProperStatus,
-          prokerPresented: emp.prokerPresented,
-          homRecommendation: emp.homRecommendation,
-          discResult: emp.discResult,
-          competencyScores: emp.competencyScores,
-          recommendedDepartmentId: emp.recommendedDepartmentId ?? null,
-          infractionHistory: emp.infractionHistory,
-          notes: emp.notes,
-          ...(portalSyncKey ? { syncKey: portalSyncKey } : {}),
-          ownerUid: uid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        batch.set(doc(db, 'publicRoster', emp.id), {
-          nip: emp.nip.toUpperCase(),
-          fullName: emp.fullName,
-          rankId: emp.rankId,
-          departmentId: emp.departmentId ?? null,
-          weeklyDutyHours: emp.weeklyDutyHours,
-          visibility: 'public',
-          ownerUid: uid,
-          updatedAt: serverTimestamp(),
-        });
+
+      const headers = await getAuthHeaders(true);
+      const res = await safeFetchJson<{ ok?: boolean }>(
+        '/api/hr/employees/import',
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ employees: parsed }),
+        }
+      );
+      if (res.ok) {
+        await loadWorkspaceData(false);
       }
-      await batch.commit().catch(() => {});
     },
-    [uid, portalSyncKey, rawEmployees.length]
+    [isAdminSession, employees.length, uid, workspaceOwnerUid, getAuthHeaders, loadWorkspaceData]
   );
 
   const handlePullFromSheets = useCallback(async (): Promise<LiveSheetSnapshot | null> => {
@@ -1450,9 +687,9 @@ function PortalShell() {
       const snap = await pullSpreadsheetLiveData(workspaceConfig.spreadsheetId, token);
       setLiveSnapshot(snap);
       if (snap.akunRows.length > 1) {
-        await syncParsedAccountsIntoFirestore(snap.akunRows);
+        await syncParsedAccountsFromSheet(snap.akunRows);
       }
-      if (snap.pegawaiRows.length > 1 && rawEmployees.length === 0) {
+      if (snap.pegawaiRows.length > 1 && employees.length === 0) {
         await importEmployeesFromSheetIfEmpty(snap.pegawaiRows);
       }
       return snap;
@@ -1462,14 +699,14 @@ function PortalShell() {
   }, [
     accessToken,
     workspaceConfig?.spreadsheetId,
-    syncParsedAccountsIntoFirestore,
+    syncParsedAccountsFromSheet,
     importEmployeesFromSheetIfEmpty,
-    rawEmployees.length,
+    employees.length,
   ]);
 
   // Automatically open & load Admin's Google Drive Spreadsheet once connected
   useEffect(() => {
-    if (!isAdminSession || !uid || !accessToken || autoOpenedDrive) return;
+    if (!isAdminSession || !accessToken || autoOpenedDrive) return;
     let cancelled = false;
     (async () => {
       try {
@@ -1484,6 +721,7 @@ function PortalShell() {
           : await findExistingHrSpreadsheet(accessToken);
 
         if (!cancelled && info) {
+          const autoEnabled = workspaceConfig ? workspaceConfig.autoPullEnabled : true;
           if (!workspaceConfig) {
             await saveWorkspaceConfig(info, '', true);
           }
@@ -1491,10 +729,13 @@ function PortalShell() {
           if (!cancelled) {
             setLiveSnapshot(snap);
             setAutoOpenedDrive(true);
-            if (snap.akunRows.length > 1) {
-              await syncParsedAccountsIntoFirestore(snap.akunRows);
+            if (autoEnabled) {
+              setDriveAutoSyncConfirmed(true);
             }
-            if (snap.pegawaiRows.length > 1 && rawEmployees.length === 0) {
+            if (snap.akunRows.length > 1) {
+              await syncParsedAccountsFromSheet(snap.akunRows);
+            }
+            if (snap.pegawaiRows.length > 1 && employees.length === 0) {
               await importEmployeesFromSheetIfEmpty(snap.pegawaiRows);
             }
           }
@@ -1508,14 +749,13 @@ function PortalShell() {
     };
   }, [
     isAdminSession,
-    uid,
     accessToken,
     autoOpenedDrive,
     workspaceConfig,
     saveWorkspaceConfig,
-    syncParsedAccountsIntoFirestore,
+    syncParsedAccountsFromSheet,
     importEmployeesFromSheetIfEmpty,
-    rawEmployees.length,
+    employees.length,
   ]);
 
   // Real-time read-only polling from Google Sheets every 15s when enabled
@@ -1656,7 +896,6 @@ function PortalShell() {
       const nextAssessments = overrideData?.assessments ?? assessments;
       const nextAccounts = overrideData?.hrAccounts ?? hrAccounts;
 
-      // If Admin already authorized continuous Drive sync in this session, push directly without modal
       if (driveAutoSyncConfirmed && workspaceConfig?.spreadsheetId) {
         runBackgroundDriveSync(overrideData);
         return;
@@ -1723,11 +962,7 @@ function PortalShell() {
               assessments: nextAssessments,
               hrAccounts: nextAccounts,
             });
-            await saveWorkspaceConfig(
-              res.info,
-              res.syncedAt,
-              true
-            );
+            await saveWorkspaceConfig(res.info, res.syncedAt, true);
             const snap = await pullSpreadsheetLiveData(workspaceConfig.spreadsheetId, token);
             setLiveSnapshot(snap);
             setHasPendingSync(false);
@@ -1752,7 +987,84 @@ function PortalShell() {
     ]
   );
 
-  // Admin / HR Password Auth handlers (Node API, Netlify Functions, + Static Netlify Client Fallback)
+  const handleAttachCustomSpreadsheet = useCallback(
+    (urlOrId: string) => {
+      if (!isAdminSession) return;
+      const token = getAccessToken() || accessToken;
+      if (!token) {
+        setActionError('Hubungkan akun Google Drive Admin terlebih dahulu.');
+        return;
+      }
+      const spreadsheetId = extractSpreadsheetIdFromInput(urlOrId);
+      if (!spreadsheetId) {
+        setActionError(
+          'Link atau ID Google Spreadsheet tidak valid. Tempel URL Google Sheets lengkap atau ID file-nya.'
+        );
+        return;
+      }
+
+      setConfirmRequest({
+        title: 'Tautkan & Sinkronkan Spreadsheet Google Drive Anda',
+        description:
+          'Aplikasi akan memeriksa atau menambahkan tab wajib (Pegawai, Absensi_Harian, Asesmen_DISC, Akun_HR) pada Spreadsheet Anda dan mengaktifkan sinkronisasi otomatis real-time.',
+        targetFileName: `Spreadsheet ID: ${spreadsheetId}`,
+        affectedSummary: [
+          `Tab ${TAB_PEGAWAI}: ${employees.length} baris pegawai (atau impor otomatis jika basis data web kosong)`,
+          `Tab ${TAB_ABSENSI}: ${attendanceLogs.length} baris log absensi`,
+          `Tab ${TAB_ASESMEN}: ${assessments.length} baris asesmen DISC`,
+          `Tab ${TAB_AKUN_HR}: ${hrAccounts.length} baris akun HR ter-hash`,
+        ],
+        confirmLabel: 'Tautkan & Aktifkan Sinkron Otomatis',
+        onConfirm: async () => {
+          setSheetSyncing(true);
+          try {
+            const info = await ensureRequiredTabs(spreadsheetId, token);
+            const existingSnap = await pullSpreadsheetLiveData(info.spreadsheetId, token);
+            if (existingSnap.akunRows.length > 1) {
+              await syncParsedAccountsFromSheet(existingSnap.akunRows);
+            }
+            let effectiveEmployees = employees;
+            if (existingSnap.pegawaiRows.length > 1 && employees.length === 0) {
+              await importEmployeesFromSheetIfEmpty(existingSnap.pegawaiRows);
+              effectiveEmployees = parsePegawaiRowsToEmployees(
+                existingSnap.pegawaiRows,
+                uid || workspaceOwnerUid || 'admin_primary'
+              );
+            }
+            const res = await syncAllDataToSpreadsheet(info.spreadsheetId, token, {
+              employees: effectiveEmployees,
+              attendanceLogs,
+              assessments,
+              hrAccounts,
+            });
+            await saveWorkspaceConfig(res.info, res.syncedAt, true);
+            const latestSnap = await pullSpreadsheetLiveData(info.spreadsheetId, token);
+            setLiveSnapshot(latestSnap);
+            setAutoOpenedDrive(true);
+            setHasPendingSync(false);
+            setDriveAutoSyncConfirmed(true);
+          } finally {
+            setSheetSyncing(false);
+          }
+        },
+      });
+    },
+    [
+      isAdminSession,
+      accessToken,
+      employees,
+      uid,
+      workspaceOwnerUid,
+      attendanceLogs,
+      assessments,
+      hrAccounts,
+      syncParsedAccountsFromSheet,
+      importEmployeesFromSheetIfEmpty,
+      saveWorkspaceConfig,
+    ]
+  );
+
+  // Admin / HR Password Auth handlers (PostgreSQL-backed server API)
   const handleClaimAdmin = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
@@ -1769,8 +1081,6 @@ function PortalShell() {
       const res = await safeFetchJson<{
         token?: string;
         user?: AuthSessionUser;
-        adminAccountHash?: string;
-        portalSyncKey?: string;
         error?: string;
       }>('/api/auth/claim-admin', {
         method: 'POST',
@@ -1778,53 +1088,16 @@ function PortalShell() {
         body: JSON.stringify({ password: claimPassword }),
       });
 
-      if (res.apiUnavailable) {
-        const fsAdmin = await fetchAuthLookupFromFirestore('admin');
-        if (
-          fsAdmin &&
-          fsAdmin.active === true &&
-          fsAdmin.role === 'admin' &&
-          fsAdmin.passwordHash?.startsWith('scrypt$')
-        ) {
-          throw new Error(
-            'Password Admin sudah dikonfigurasi. Silakan masuk menggunakan password Admin.'
-          );
-        }
-        const adminHash = await hashPasswordScryptClient(claimPassword);
-        const user: AuthSessionUser = {
-          id: 'admin_primary',
-          username: 'admin',
-          displayName: 'Administrator Utama',
-          role: 'admin',
-        };
-        const token = createLocalClientToken(user);
-        const syncKey = await getDeterministicPortalSyncKey();
-        persistPortalSession(token, user, syncKey, uid || 'workspace_mirror');
-        setClaimedAdminHashDraft(adminHash);
-        setAuthStatus((prev) => ({ ...prev, adminClaimed: true }));
-        setClaimPassword('');
-        setClaimConfirm('');
-        setAdminLoginModalOpen(false);
-        setTerminalLockedMode(false);
-        return;
-      }
-
       if (!res.ok || !res.json?.token || !res.json?.user) {
         throw new Error(res.json?.error || 'Gagal mengaktifkan password Admin.');
       }
-      persistPortalSession(
-        res.json.token,
-        res.json.user,
-        res.json.portalSyncKey,
-        uid || 'workspace_mirror'
-      );
-      if (res.json.adminAccountHash) {
-        setClaimedAdminHashDraft(res.json.adminAccountHash);
-      }
+
+      persistPortalSession(res.json.token, res.json.user, uid || 'admin_primary');
       setClaimPassword('');
       setClaimConfirm('');
       setAdminLoginModalOpen(false);
       setTerminalLockedMode(false);
+      setActiveSection('dashboard');
       await fetchAuthStatus();
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Gagal klaim Admin.');
@@ -1843,7 +1116,6 @@ function PortalShell() {
       const res = await safeFetchJson<{
         token?: string;
         user?: AuthSessionUser;
-        portalSyncKey?: string;
         workspaceOwnerUid?: string;
         error?: string;
       }>('/api/auth/login', {
@@ -1856,48 +1128,11 @@ function PortalShell() {
         }),
       });
 
-      if (res.apiUnavailable) {
-        if (credTab === 'hr' && !cleanUser) {
-          throw new Error('Username HR wajib diisi.');
-        }
-        const lookupKey = cleanUser.toLowerCase();
-        const fsAcc = await fetchAuthLookupFromFirestore(lookupKey);
-        if (
-          !fsAcc ||
-          fsAcc.active !== true ||
-          fsAcc.role !== credTab ||
-          typeof fsAcc.passwordHash !== 'string' ||
-          !(await verifyScryptHashClient(loginPassword, fsAcc.passwordHash))
-        ) {
-          throw new Error(
-            credTab === 'admin'
-              ? 'Username atau password Admin tidak valid.'
-              : 'Username atau password HR tidak valid atau akun nonaktif.'
-          );
-        }
-        const user: AuthSessionUser = {
-          id: credTab === 'admin' ? 'admin_primary' : `hr_${lookupKey}`,
-          username: fsAcc.username || lookupKey,
-          displayName:
-            fsAcc.displayName || (credTab === 'admin' ? 'Administrator Utama' : cleanUser),
-          role: credTab,
-        };
-        const token = createLocalClientToken(user);
-        const syncKey = await getDeterministicPortalSyncKey();
-        persistPortalSession(token, user, syncKey, fsAcc.ownerUid || 'workspace_mirror');
-      } else {
-        if (!res.ok || !res.json?.token || !res.json?.user) {
-          throw new Error(res.json?.error || 'Username atau password salah.');
-        }
-        persistPortalSession(
-          res.json.token,
-          res.json.user,
-          res.json.portalSyncKey,
-          res.json.workspaceOwnerUid
-        );
+      if (!res.ok || !res.json?.token || !res.json?.user) {
+        throw new Error(res.json?.error || 'Username atau password salah.');
       }
 
-      setHrFirestoreFallback(false);
+      persistPortalSession(res.json.token, res.json.user, res.json.workspaceOwnerUid);
       setLoginPassword('');
       setAdminLoginModalOpen(false);
       setTerminalLockedMode(false);
@@ -1929,16 +1164,13 @@ function PortalShell() {
   };
 
   const handleLogoutAll = async () => {
-    const hadFirebaseUser = Boolean(firebaseUser) || sessionUser?.role === 'admin';
+    const hadFirebaseUser = Boolean(firebaseUser);
     clearPortalSession();
     setActiveSection('dashboard');
     setAdminLoginModalOpen(false);
     setActionError(null);
     setAuthError(null);
-    setRawEmployees([]);
-    setRawPublicAttendance([]);
-    setRawAssessments([]);
-    setRawOfficialAttendance([]);
+    setAssessments([]);
     setHrAccounts([]);
     setWorkspaceConfig(null);
     setLiveSnapshot(null);
@@ -1948,153 +1180,79 @@ function PortalShell() {
     if (hadFirebaseUser) {
       await firebaseLogout();
     }
+    await loadPublicTerminalData();
   };
 
-  // Admin-only HR Account Management
+  // Admin-only HR Account Management (PostgreSQL)
   const handleCreateHrAccount = async (payload: {
     username: string;
     displayName: string;
     password: string;
     role: 'hr' | 'admin';
   }) => {
-    if (!isAdminSession || !sessionToken) {
+    if (!isAdminSession) {
       throw new Error('Hanya Admin yang dapat membuat akun.');
     }
-    const cleanUsername = payload.username.trim();
-    if (!/^[a-zA-Z0-9._-]{2,64}$/.test(cleanUsername)) {
-      throw new Error('Username hanya boleh berisi huruf, angka, titik (.), garis bawah (_), atau strip (-).');
+    const headers = await getAuthHeaders(true);
+    const res = await safeFetchJson<{ account?: HrAccountCredential; error?: string }>(
+      '/api/admin/hr-accounts',
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          id: makeUniqueId('hr'),
+          username: payload.username.trim().toLowerCase(),
+          displayName: payload.displayName.trim(),
+          password: payload.password,
+          role: payload.role,
+        }),
+      }
+    );
+    if (!res.ok || !res.json?.account) {
+      throw new Error(res.json?.error || 'Gagal membuat akun HR.');
     }
-    if (
-      hrAccounts.some(
-        (acc) => acc.username.toLowerCase() === cleanUsername.toLowerCase()
+    const created = res.json.account;
+    setHrAccounts((prev) =>
+      [...prev.filter((a) => a.id !== created.id), created].sort((a, b) =>
+        a.username.localeCompare(b.username)
       )
-    ) {
-      throw new Error(`Username "${cleanUsername}" sudah digunakan.`);
-    }
-
-    let passwordHash = '';
-    if (!sessionToken.endsWith('.localclient')) {
-      const hashRes = await safeFetchJson<{ passwordHash?: string; error?: string }>(
-        '/api/auth/hash-password',
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${sessionToken}`,
-          },
-          body: JSON.stringify({ password: payload.password }),
-        }
-      );
-      if (!hashRes.apiUnavailable) {
-        if (!hashRes.ok || !hashRes.json?.passwordHash) {
-          throw new Error(hashRes.json?.error || 'Gagal mengenkripsi password.');
-        }
-        passwordHash = hashRes.json.passwordHash;
-      }
-    }
-    if (!passwordHash) {
-      passwordHash = await hashPasswordScryptClient(payload.password);
-    }
-
-    const accId = makeUniqueId('hr');
-    const newAccount: HrAccountCredential = {
-      id: accId,
-      username: cleanUsername,
-      displayName: payload.displayName,
-      role: payload.role,
-      passwordHash,
-      active: true,
-      ownerUid: uid || 'admin_local',
-    };
-
-    const nextAccounts = [...hrAccounts, newAccount];
-    setHrAccounts(nextAccounts);
-
-    if (uid) {
-      try {
-        const batch = writeBatch(db);
-        batch.set(doc(db, 'hrAccounts', accId), {
-          username: newAccount.username,
-          displayName: newAccount.displayName,
-          role: newAccount.role,
-          passwordHash: newAccount.passwordHash,
-          active: true,
-          ownerUid: uid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        batch.set(doc(db, 'authLookup', cleanUsername.toLowerCase()), {
-          username: cleanUsername.toLowerCase(),
-          displayName: newAccount.displayName,
-          role: newAccount.role,
-          passwordHash: newAccount.passwordHash,
-          active: true,
-          ownerUid: uid,
-          updatedAt: serverTimestamp(),
-        });
-        await batch.commit();
-      } catch (error) {
-        handleFirestoreError(error, OperationType.CREATE, `hrAccounts/${accId}`);
-      }
-    }
-
+    );
     setHasPendingSync(true);
   };
 
   const handleToggleHrAccountActive = async (account: HrAccountCredential) => {
     if (!isAdminSession) return;
-    const nextActive = !account.active;
-    const nextAccounts = hrAccounts.map((a) =>
-      a.id === account.id ? { ...a, active: nextActive } : a
-    );
-    setHrAccounts(nextAccounts);
-    if (uid) {
-      try {
-        const batch = writeBatch(db);
-        batch.update(doc(db, 'hrAccounts', account.id), {
-          active: nextActive,
-          updatedAt: serverTimestamp(),
-        });
-        const key = account.username.trim().toLowerCase();
-        if (/^[a-z0-9._-]{2,64}$/.test(key)) {
-          batch.set(doc(db, 'authLookup', key), {
-            username: key,
-            displayName: account.displayName,
-            role: account.role,
-            passwordHash: account.passwordHash,
-            active: nextActive,
-            ownerUid: uid,
-            updatedAt: serverTimestamp(),
-          });
-        }
-        await batch.commit();
-      } catch (error) {
-        handleFirestoreError(error, OperationType.UPDATE, `hrAccounts/${account.id}`);
+    const headers = await getAuthHeaders(true);
+    const res = await safeFetchJson<{ account?: HrAccountCredential; error?: string }>(
+      `/api/admin/hr-accounts/${encodeURIComponent(account.id)}/toggle`,
+      {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ active: !account.active }),
       }
+    );
+    if (!res.ok || !res.json?.account) {
+      throw new Error(res.json?.error || 'Gagal mengubah status akun HR.');
     }
+    const updated = res.json.account;
+    setHrAccounts((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
     setHasPendingSync(true);
   };
 
   const handleDeleteHrAccount = async (accountId: string) => {
     if (!isAdminSession) return;
-    const target = hrAccounts.find((a) => a.id === accountId);
-    const nextAccounts = hrAccounts.filter((a) => a.id !== accountId);
-    setHrAccounts(nextAccounts);
-    if (uid) {
-      try {
-        const batch = writeBatch(db);
-        batch.delete(doc(db, 'hrAccounts', accountId));
-        if (target) {
-          const key = target.username.trim().toLowerCase();
-          if (/^[a-z0-9._-]{2,64}$/.test(key)) {
-            batch.delete(doc(db, 'authLookup', key));
-          }
-        }
-        await batch.commit();
-      } catch (error) {
-        handleFirestoreError(error, OperationType.DELETE, `hrAccounts/${accountId}`);
+    const headers = await getAuthHeaders();
+    const res = await safeFetchJson<{ ok?: boolean; error?: string }>(
+      `/api/admin/hr-accounts/${encodeURIComponent(accountId)}`,
+      {
+        method: 'DELETE',
+        headers,
       }
+    );
+    if (!res.ok) {
+      throw new Error(res.json?.error || 'Gagal menghapus akun HR.');
     }
+    setHrAccounts((prev) => prev.filter((a) => a.id !== accountId));
     setHasPendingSync(true);
   };
 
@@ -2102,262 +1260,97 @@ function PortalShell() {
     currentPassword: string,
     newPassword: string
   ) => {
-    if (!isAdminSession || !sessionToken) {
+    if (!isAdminSession) {
       throw new Error('Hanya Admin yang dapat mengubah password Admin.');
     }
-    if (newPassword.length < 8 || newPassword.length > 128) {
-      throw new Error('Password Admin baru minimal 8 karakter.');
-    }
-
-    let nextAdminHash = '';
-    if (!sessionToken.endsWith('.localclient')) {
-      const res = await safeFetchJson<{
-        ok?: boolean;
-        adminHash?: string;
-        error?: string;
-      }>('/api/admin/change-password', {
+    const headers = await getAuthHeaders(true);
+    const res = await safeFetchJson<{ ok?: boolean; error?: string }>(
+      '/api/admin/change-password',
+      {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${sessionToken}`,
-        },
+        headers,
         body: JSON.stringify({ currentPassword, newPassword }),
-      });
-      if (!res.apiUnavailable) {
-        if (!res.ok || !res.json?.adminHash) {
-          throw new Error(res.json?.error || 'Gagal memperbarui password Admin.');
-        }
-        nextAdminHash = res.json.adminHash;
       }
+    );
+    if (!res.ok) {
+      throw new Error(res.json?.error || 'Gagal memperbarui password Admin.');
     }
-
-    if (!nextAdminHash) {
-      const fsAdmin = await fetchAuthLookupFromFirestore('admin');
-      if (
-        fsAdmin &&
-        typeof fsAdmin.passwordHash === 'string' &&
-        !(await verifyScryptHashClient(currentPassword, fsAdmin.passwordHash))
-      ) {
-        throw new Error('Password Admin saat ini tidak sesuai.');
-      }
-      if (!uid) {
-        throw new Error(
-          'Hubungkan akun Google Drive Admin terlebih dahulu agar password baru tersimpan ke database.'
-        );
-      }
-      nextAdminHash = await hashPasswordScryptClient(newPassword);
-    }
-
-    if (uid) {
-      const existingAdminRow = hrAccounts.find(
-        (h) => h.role === 'admin' && h.username.toLowerCase() === 'admin'
-      );
-      const adminDocId = existingAdminRow?.id || 'admin_primary';
-      const adminRecord: HrAccountCredential = {
-        id: adminDocId,
-        username: 'admin',
-        displayName: 'Administrator Utama',
-        role: 'admin',
-        passwordHash: nextAdminHash,
-        active: true,
-        ownerUid: uid,
-      };
-      const nextAccounts = existingAdminRow
-        ? hrAccounts.map((h) => (h.id === adminDocId ? adminRecord : h))
-        : [adminRecord, ...hrAccounts];
-      setHrAccounts(nextAccounts);
-      const batch = writeBatch(db);
-      batch.set(doc(db, 'hrAccounts', adminDocId), {
-        username: adminRecord.username,
-        displayName: adminRecord.displayName,
-        role: 'admin',
-        passwordHash: adminRecord.passwordHash,
-        active: true,
-        ownerUid: uid,
-        createdAt: existingAdminRow?.createdAt ?? serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      batch.set(doc(db, 'authLookup', 'admin'), {
-        username: 'admin',
-        displayName: adminRecord.displayName,
-        role: 'admin',
-        passwordHash: adminRecord.passwordHash,
-        active: true,
-        ownerUid: uid,
-        updatedAt: serverTimestamp(),
-      });
-      await batch.commit();
-      setHasPendingSync(true);
-    }
+    await loadAdminBootstrap();
+    setHasPendingSync(true);
   };
 
-  // Operational CRUD (real-time Firestore writeBatch for Admin & HR across 30+ computers, with server fallback)
-  const canUseDirectFirestore =
-    (isAdminSession && (Boolean(uid) || Boolean(portalSyncKey))) ||
-    (sessionUser?.role === 'hr' && Boolean(portalSyncKey) && !hrFirestoreFallback);
-
-  const getBaseWeeklyHours = useCallback(
-    (empId: string, displayedHours: number) =>
-      Math.max(0, Number((displayedHours - (pendingHoursByEmpId.get(empId) ?? 0)).toFixed(2))),
-    [pendingHoursByEmpId]
-  );
-
+  // Operational CRUD (PostgreSQL + Real-time SSE)
   const handleCreateEmployee = async (
     payload: Omit<EmployeeRecord, 'id' | 'ownerUid' | 'createdAt' | 'updatedAt'>
   ) => {
     const empId = makeUniqueId('emp');
-    const targetOwnerUid = uid || workspaceOwnerUid || 'workspace_mirror';
-    const cleanNip = payload.nip.trim().toUpperCase().slice(0, 32);
-    const cleanFullName = payload.fullName.trim().slice(0, 100);
-    const cleanDays = Math.min(5000, Math.max(0, Math.round(Number(payload.activeDaysInRank) || 0)));
-    const cleanHours = Math.min(168, Math.max(0, Number((Number(payload.weeklyDutyHours) || 0).toFixed(2))));
-    const cleanEthics = Math.min(500, Math.max(0, Math.round(Number(payload.ethicsDeductionPoints) || 0)));
-    const cleanNotes = (payload.notes || '').slice(0, 1000);
-
     const createdEmp: EmployeeRecord = {
       ...payload,
-      nip: cleanNip,
-      fullName: cleanFullName,
-      activeDaysInRank: cleanDays,
-      weeklyDutyHours: cleanHours,
-      ethicsDeductionPoints: cleanEthics,
-      notes: cleanNotes,
+      nip: payload.nip.trim().toUpperCase().slice(0, 32),
+      fullName: payload.fullName.trim().slice(0, 100),
+      activeDaysInRank: Math.min(5000, Math.max(0, Math.round(Number(payload.activeDaysInRank) || 0))),
+      weeklyDutyHours: Math.min(168, Math.max(0, Number((Number(payload.weeklyDutyHours) || 0).toFixed(2)))),
+      ethicsDeductionPoints: Math.min(500, Math.max(0, Math.round(Number(payload.ethicsDeductionPoints) || 0))),
+      notes: (payload.notes || '').slice(0, 1000),
       id: empId,
-      ...(portalSyncKey ? { syncKey: portalSyncKey } : {}),
-      ownerUid: targetOwnerUid,
+      ownerUid: uid || workspaceOwnerUid || 'admin_primary',
     };
 
-    if (canUseDirectFirestore) {
-      try {
-        const batch = writeBatch(db);
-        batch.set(doc(db, 'employees', empId), {
-          ...createdEmp,
-          departmentId: createdEmp.departmentId ?? null,
-          ...(portalSyncKey ? { syncKey: portalSyncKey } : {}),
-          ownerUid: targetOwnerUid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        batch.set(doc(db, 'publicRoster', empId), {
-          nip: cleanNip,
-          fullName: cleanFullName,
-          rankId: createdEmp.rankId,
-          departmentId: createdEmp.departmentId ?? null,
-          weeklyDutyHours: cleanHours,
-          visibility: 'public',
-          ownerUid: targetOwnerUid,
-          updatedAt: serverTimestamp(),
-        });
-        await batch.commit();
-        if (isAdminSession) setHasPendingSync(true);
-        return;
-      } catch (error) {
-        if (isAdminSession && uid) {
-          handleFirestoreError(error, OperationType.CREATE, `employees/${empId}`);
-        }
-      }
-    }
-
-    if (sessionToken && !sessionToken.endsWith('.localclient')) {
-      setRawEmployees((prev) => [...prev, createdEmp]);
-      await safeFetchJson('/api/hr/employee', {
+    const headers = await getAuthHeaders(true);
+    const res = await safeFetchJson<{ ok?: boolean; employee?: EmployeeRecord; error?: string }>(
+      '/api/hr/employee',
+      {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${sessionToken}`,
-        },
-        body: JSON.stringify({ employee: createdEmp }),
-      });
-    } else {
-      throw new Error(
-        'Gagal menyimpan pegawai ke Firestore. Pastikan Admin sudah menghubungkan Google Drive Admin minimal sekali.'
-      );
+        headers,
+        body: JSON.stringify({ mode: 'create', employee: createdEmp }),
+      }
+    );
+    if (!res.ok || !res.json?.employee) {
+      throw new Error(res.json?.error || 'Gagal menyimpan data pegawai ke database.');
     }
+    const saved = res.json.employee;
+    setEmployees((prev) =>
+      [...prev.filter((e) => e.id !== saved.id), saved].sort((a, b) =>
+        a.fullName.localeCompare(b.fullName)
+      )
+    );
+    if (isAdminSession) setHasPendingSync(true);
   };
 
   const handleUpdateEmployee = async (employee: EmployeeRecord) => {
-    const baseHours = Math.min(168, Math.max(0, getBaseWeeklyHours(employee.id, employee.weeklyDutyHours)));
-    const cleanDays = Math.min(5000, Math.max(0, Math.round(Number(employee.activeDaysInRank) || 0)));
-    const cleanEthics = Math.min(500, Math.max(0, Math.round(Number(employee.ethicsDeductionPoints) || 0)));
-    const cleanName = employee.fullName.trim().slice(0, 100);
-    const cleanNotes = (employee.notes || '').slice(0, 1000);
-    const targetOwnerUid = employee.ownerUid || uid || workspaceOwnerUid || 'workspace_mirror';
-
-    if (canUseDirectFirestore) {
-      try {
-        const batch = writeBatch(db);
-        batch.update(doc(db, 'employees', employee.id), {
-          fullName: cleanName,
-          rankId: employee.rankId,
-          departmentId: employee.departmentId ?? null,
-          activeDaysInRank: cleanDays,
-          weeklyDutyHours: baseHours,
-          ethicsDeductionPoints: cleanEthics,
-          activeSP: employee.activeSP,
-          fitAndProperStatus: employee.fitAndProperStatus,
-          prokerPresented: employee.prokerPresented,
-          homRecommendation: employee.homRecommendation,
-          infractionHistory: employee.infractionHistory.slice(0, 50),
-          notes: cleanNotes,
-          updatedAt: serverTimestamp(),
-        });
-        batch.set(doc(db, 'publicRoster', employee.id), {
-          nip: employee.nip.toUpperCase().slice(0, 32),
-          fullName: cleanName,
-          rankId: employee.rankId,
-          departmentId: employee.departmentId ?? null,
-          weeklyDutyHours: baseHours,
-          visibility: 'public',
-          ownerUid: targetOwnerUid,
-          updatedAt: serverTimestamp(),
-        });
-        await batch.commit();
-        if (isAdminSession) setHasPendingSync(true);
-        return;
-      } catch (error) {
-        if (isAdminSession && uid) {
-          handleFirestoreError(error, OperationType.UPDATE, `employees/${employee.id}`);
-        }
-      }
-    }
-
-    if (sessionToken && !sessionToken.endsWith('.localclient')) {
-      const updatedBase = { ...employee, fullName: cleanName, activeDaysInRank: cleanDays, ethicsDeductionPoints: cleanEthics, notes: cleanNotes, weeklyDutyHours: baseHours };
-      setRawEmployees((prev) => prev.map((e) => (e.id === employee.id ? updatedBase : e)));
-      await safeFetchJson('/api/hr/employee', {
+    const headers = await getAuthHeaders(true);
+    const res = await safeFetchJson<{ ok?: boolean; employee?: EmployeeRecord; error?: string }>(
+      '/api/hr/employee',
+      {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${sessionToken}`,
-        },
-        body: JSON.stringify({ employee: updatedBase }),
-      });
+        headers,
+        body: JSON.stringify({ mode: 'update', employee }),
+      }
+    );
+    if (!res.ok || !res.json?.employee) {
+      throw new Error(res.json?.error || 'Gagal memperbarui data pegawai.');
     }
+    const saved = res.json.employee;
+    setEmployees((prev) => prev.map((e) => (e.id === saved.id ? saved : e)));
+    if (isAdminSession) setHasPendingSync(true);
   };
 
   const handleDeleteEmployee = async (employeeId: string) => {
-    if (canUseDirectFirestore) {
-      try {
-        const batch = writeBatch(db);
-        batch.delete(doc(db, 'employees', employeeId));
-        batch.delete(doc(db, 'publicRoster', employeeId));
-        await batch.commit();
-        if (isAdminSession) setHasPendingSync(true);
-        return;
-      } catch (error) {
-        if (isAdminSession && uid) {
-          handleFirestoreError(error, OperationType.DELETE, `employees/${employeeId}`);
-        }
-      }
-    }
-
-    if (sessionToken && !sessionToken.endsWith('.localclient')) {
-      setRawEmployees((prev) => prev.filter((e) => e.id !== employeeId));
-      await safeFetchJson(`/api/hr/employee/${encodeURIComponent(employeeId)}`, {
+    const headers = await getAuthHeaders();
+    const res = await safeFetchJson<{ ok?: boolean; error?: string }>(
+      `/api/hr/employee/${encodeURIComponent(employeeId)}`,
+      {
         method: 'DELETE',
-        headers: { Authorization: `Bearer ${sessionToken}` },
-      });
+        headers,
+      }
+    );
+    if (!res.ok) {
+      throw new Error(res.json?.error || 'Gagal menghapus pegawai.');
     }
+    setEmployees((prev) => prev.filter((e) => e.id !== employeeId));
+    setAttendanceLogs((prev) => prev.filter((l) => l.employeeId !== employeeId));
+    setAssessments((prev) => prev.filter((a) => a.employeeId !== employeeId));
+    if (isAdminSession) setHasPendingSync(true);
   };
 
   const handleSaveAssessment = async (payload: {
@@ -2373,167 +1366,55 @@ function PortalShell() {
     recommendedDepartmentId: DepartmentId | null;
   }) => {
     const targetEmpId = payload.existingEmployeeId ?? makeUniqueId('emp');
-    let targetName = '';
-    let targetNip = '';
-    const targetOwnerUid = uid || workspaceOwnerUid || 'workspace_mirror';
-
     const passedStatus =
       payload.competencyScores.overall >= 75
-        ? 'Lulus'
+        ? ('Lulus' as const)
         : payload.competencyScores.overall >= 60
-        ? 'Lulus Bersyarat'
-        : 'Tidak Lulus';
+        ? ('Lulus Bersyarat' as const)
+        : ('Tidak Lulus' as const);
 
     const assessId = makeUniqueId('asmt');
-
-    if (canUseDirectFirestore) {
-      try {
-        const batch = writeBatch(db);
-        if (payload.mode === 'new' && payload.newEmployee) {
-          targetName = payload.newEmployee.fullName.trim().slice(0, 100);
-          targetNip = payload.newEmployee.nip.trim().toUpperCase().slice(0, 32);
-          batch.set(doc(db, 'employees', targetEmpId), {
-            nip: targetNip,
-            fullName: targetName,
-            rankId: 'intern',
-            departmentId: payload.newEmployee.departmentId ?? null,
-            joinDate: new Date().toISOString().slice(0, 10),
-            activeDaysInRank: 1,
-            weeklyDutyHours: 0,
-            ethicsDeductionPoints: 0,
-            activeSP: 'None',
-            fitAndProperStatus: passedStatus,
-            prokerPresented: false,
-            homRecommendation: 'Belum Ada',
-            discResult: payload.discResult,
-            competencyScores: payload.competencyScores,
-            recommendedDepartmentId: payload.recommendedDepartmentId ?? null,
-            infractionHistory: [],
-            notes: `Hasil asesmen awal DISC (${payload.discResult.profileCode}) & uji pedoman.`,
-            ...(portalSyncKey ? { syncKey: portalSyncKey } : {}),
-            ownerUid: targetOwnerUid,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-          batch.set(doc(db, 'publicRoster', targetEmpId), {
-            nip: targetNip,
-            fullName: targetName,
-            rankId: 'intern',
-            departmentId: payload.newEmployee.departmentId ?? null,
-            weeklyDutyHours: 0,
-            visibility: 'public',
-            ownerUid: targetOwnerUid,
-            updatedAt: serverTimestamp(),
-          });
-        } else if (payload.existingEmployeeId) {
-          const existingEmp = rawEmployees.find((e) => e.id === payload.existingEmployeeId);
-          targetName = (existingEmp?.fullName ?? 'Pegawai').slice(0, 100);
-          targetNip = (existingEmp?.nip ?? 'SA-GOV-0000').toUpperCase().slice(0, 32);
-          batch.update(doc(db, 'employees', targetEmpId), {
-            discResult: payload.discResult,
-            competencyScores: payload.competencyScores,
-            recommendedDepartmentId: payload.recommendedDepartmentId ?? null,
-            fitAndProperStatus: passedStatus,
-            updatedAt: serverTimestamp(),
-          });
-        }
-
-        batch.set(doc(db, 'assessments', assessId), {
-          employeeId: targetEmpId,
-          employeeName: targetName,
-          nip: targetNip,
-          discResult: payload.discResult,
-          competencyScores: payload.competencyScores,
-          recommendedDepartmentId: payload.recommendedDepartmentId ?? null,
-          ...(portalSyncKey ? { syncKey: portalSyncKey } : {}),
-          ownerUid: targetOwnerUid,
-          createdAt: serverTimestamp(),
-        });
-
-        await batch.commit();
-        if (isAdminSession) setHasPendingSync(true);
-        return;
-      } catch (error) {
-        if (isAdminSession && uid) {
-          handleFirestoreError(error, OperationType.WRITE, `assessments/${targetEmpId}`);
-        }
-      }
-    }
-
-    if (sessionToken && !sessionToken.endsWith('.localclient')) {
-      let updatedEmployee: EmployeeRecord | undefined;
-      if (payload.mode === 'new' && payload.newEmployee) {
-        targetName = payload.newEmployee.fullName.trim().slice(0, 100);
-        targetNip = payload.newEmployee.nip.trim().toUpperCase().slice(0, 32);
-        updatedEmployee = {
-          id: targetEmpId,
-          nip: targetNip,
-          fullName: targetName,
-          rankId: 'intern',
-          departmentId: payload.newEmployee.departmentId,
-          joinDate: new Date().toISOString().slice(0, 10),
-          activeDaysInRank: 1,
-          weeklyDutyHours: 0,
-          ethicsDeductionPoints: 0,
-          activeSP: 'None',
-          fitAndProperStatus: passedStatus,
-          prokerPresented: false,
-          homRecommendation: 'Belum Ada',
-          discResult: payload.discResult,
-          competencyScores: payload.competencyScores,
-          recommendedDepartmentId: payload.recommendedDepartmentId,
-          infractionHistory: [],
-          notes: `Hasil asesmen awal DISC (${payload.discResult.profileCode}) & uji pedoman.`,
-          ownerUid: targetOwnerUid,
-        };
-        setRawEmployees((prev) => [...prev, updatedEmployee!]);
-      } else if (payload.existingEmployeeId) {
-        const existingEmp = rawEmployees.find((e) => e.id === payload.existingEmployeeId);
-        targetName = existingEmp?.fullName ?? 'Pegawai';
-        targetNip = existingEmp?.nip ?? 'SA-GOV-0000';
-        if (existingEmp) {
-          updatedEmployee = {
-            ...existingEmp,
-            discResult: payload.discResult,
-            competencyScores: payload.competencyScores,
-            recommendedDepartmentId: payload.recommendedDepartmentId,
-            fitAndProperStatus: passedStatus,
-          };
-          setRawEmployees((prev) =>
-            prev.map((e) => (e.id === updatedEmployee!.id ? updatedEmployee! : e))
-          );
-        }
-      }
-
-      const newAssessment: SavedAssessmentSession = {
-        id: assessId,
+    const headers = await getAuthHeaders(true);
+    const res = await safeFetchJson<{
+      ok?: boolean;
+      assessment?: SavedAssessmentSession;
+      error?: string;
+    }>('/api/hr/assessment', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        mode: payload.mode,
         employeeId: targetEmpId,
-        employeeName: targetName,
-        nip: targetNip,
+        assessmentId: assessId,
+        newEmployee:
+          payload.mode === 'new' && payload.newEmployee
+            ? {
+                fullName: payload.newEmployee.fullName.trim().slice(0, 100),
+                nip: payload.newEmployee.nip.trim().toUpperCase().slice(0, 32),
+                departmentId: payload.newEmployee.departmentId ?? null,
+                joinDate: getIndonesiaDateString(new Date()),
+              }
+            : undefined,
         discResult: payload.discResult,
         competencyScores: payload.competencyScores,
-        recommendedDepartmentId: payload.recommendedDepartmentId,
-      };
-      setRawAssessments((prev) => [newAssessment, ...prev]);
+        recommendedDepartmentId: payload.recommendedDepartmentId ?? null,
+        passedStatus,
+      }),
+    });
 
-      await safeFetchJson('/api/hr/assessment', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${sessionToken}`,
-        },
-        body: JSON.stringify({ assessment: newAssessment, employee: updatedEmployee }),
-      });
+    if (!res.ok) {
+      throw new Error(res.json?.error || 'Gagal menyimpan hasil asesmen.');
     }
+
+    await loadWorkspaceData(false);
+    if (isAdminSession) setHasPendingSync(true);
   };
 
   const handlePromoteEmployee = async (employee: EmployeeRecord, nextRankId: RankId) => {
-    const baseHours = getBaseWeeklyHours(employee.id, employee.weeklyDutyHours);
     const promoted: EmployeeRecord = {
       ...employee,
       rankId: nextRankId,
       departmentId: employee.recommendedDepartmentId ?? employee.departmentId ?? null,
-      weeklyDutyHours: baseHours,
       activeDaysInRank: 0,
       fitAndProperStatus: 'Belum Tes',
       prokerPresented: false,
@@ -2549,7 +1430,7 @@ function PortalShell() {
     await handleUpdateEmployee({ ...employee, departmentId: deptId });
   };
 
-  // Tap ID Government Clock In & Clock Out handlers (works both when logged in AND when Admin/HR is logged out; race-safe across 30+ users)
+  // Tap ID Government Clock In & Clock Out handlers (Atomic PostgreSQL transactions + real-time SSE)
   const handleClockIn = async (
     employee: EmployeeRecord,
     method: AttendanceMethod,
@@ -2562,247 +1443,97 @@ function PortalShell() {
       throw new Error(`${employee.fullName} saat ini masih berstatus Sedang Bertugas.`);
     }
 
-    const now = new Date();
-    const nowIso = now.toISOString();
-    const dateStr = getIndonesiaDateString(now);
-    const targetOwnerUid = uid || employee.ownerUid || workspaceOwnerUid || 'workspace_mirror';
-    const isAuthenticatedOperational = Boolean(sessionUser) && canUseDirectFirestore && !terminalLockedMode;
-
-    if (isAuthenticatedOperational) {
-      const logId = makeUniqueId('att');
-      try {
-        await setDoc(doc(db, 'attendanceLogs', logId), {
-          employeeId: employee.id,
-          nip: employee.nip.toUpperCase().slice(0, 32),
-          employeeName: employee.fullName.slice(0, 100),
-          departmentId: employee.departmentId ?? null,
-          rankId: employee.rankId,
-          date: dateStr,
-          clockInIso: nowIso,
-          clockOutIso: null,
-          durationHours: 0,
-          status: 'on_duty',
-          tapMethod: method,
-          rawTapSummary: rawTapSummary.slice(0, 220),
-          ...(portalSyncKey ? { syncKey: portalSyncKey } : {}),
-          ownerUid: targetOwnerUid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        if (isAdminSession) setHasPendingSync(true);
-        return;
-      } catch (error) {
-        if (isAdminSession && uid) {
-          handleFirestoreError(error, OperationType.CREATE, `attendanceLogs/${logId}`);
-        }
-      }
-    }
-
-    // Real-time Firestore publicAttendance path (works even when Admin/HR is logged out across all computers)
-    const pubLogId = makeUniqueId('pubatt');
-    try {
-      await setDoc(doc(db, 'publicAttendance', pubLogId), {
-        employeeId: employee.id,
-        nip: employee.nip.toUpperCase().slice(0, 32),
-        employeeName: employee.fullName.slice(0, 100),
-        departmentId: employee.departmentId ?? null,
-        rankId: employee.rankId,
-        date: dateStr,
-        clockInIso: nowIso,
-        clockOutIso: null,
-        durationHours: 0,
-        status: 'on_duty',
-        tapMethod: method,
-        rawTapSummary: rawTapSummary.slice(0, 220),
-        visibility: 'public',
-        reconciled: false,
-        ownerUid: targetOwnerUid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      return;
-    } catch {
-      // fall through to API mirror if available
-    }
+    const useHrEndpoint = Boolean(sessionUser) && !terminalLockedMode;
+    const headers = useHrEndpoint
+      ? await getAuthHeaders(true)
+      : { 'Content-Type': 'application/json' };
 
     const res = await safeFetchJson<{ ok?: boolean; log?: AttendanceRecord; error?: string }>(
-      '/api/public/clock-in',
+      useHrEndpoint ? '/api/hr/clock-in' : '/api/public/clock-in',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
+          logId: makeUniqueId('att'),
           employeeId: employee.id,
           tapMethod: method,
           rawTapSummary,
         }),
       }
     );
+
     if (!res.ok || !res.json?.log) {
-      throw new Error(res.json?.error || 'Gagal mencatat Absen Masuk ke server real-time.');
+      throw new Error(res.json?.error || 'Gagal mencatat Absen Masuk ke database.');
     }
-    setRawOfficialAttendance((prev) => [res.json!.log!, ...prev]);
+
+    const createdLog = res.json.log;
+    setAttendanceLogs((prev) => [createdLog, ...prev.filter((l) => l.id !== createdLog.id)]);
+    if (isAdminSession) setHasPendingSync(true);
   };
 
   const handleClockOut = async (
     employee: EmployeeRecord,
     activeLog: AttendanceRecord
   ) => {
-    const now = new Date();
-    const nowIso = now.toISOString();
-    const startMs = new Date(activeLog.clockInIso).getTime();
-    const elapsedHours = Number.isNaN(startMs)
-      ? 0.05
-      : Math.max(0.01, Math.min(48, Number(((now.getTime() - startMs) / 3600000).toFixed(2))));
-
-    const isPublicLog =
-      activeLog.id.startsWith('pubatt_') ||
-      activeLog.visibility === 'public' ||
-      rawPublicAttendance.some((p) => p.id === activeLog.id);
-
-    if (isPublicLog) {
-      await updateDoc(doc(db, 'publicAttendance', activeLog.id), {
-        clockOutIso: nowIso,
-        durationHours: elapsedHours,
-        status: 'completed',
-        updatedAt: serverTimestamp(),
-      });
-      return;
-    }
-
-    const targetOwnerUid = employee.ownerUid || uid || workspaceOwnerUid || 'workspace_mirror';
-
-    if (canUseDirectFirestore) {
-      try {
-        await runTransaction(db, async (tx) => {
-          const logRef = doc(db, 'attendanceLogs', activeLog.id);
-          const empRef = doc(db, 'employees', employee.id);
-          const [logSnap, empSnap] = await Promise.all([tx.get(logRef), tx.get(empRef)]);
-          if (!logSnap.exists() || logSnap.data()?.status === 'completed') {
-            return;
-          }
-          const currentHours = empSnap.exists()
-            ? Number((empSnap.data() as Partial<EmployeeRecord>).weeklyDutyHours) || 0
-            : getBaseWeeklyHours(employee.id, employee.weeklyDutyHours);
-          const nextHours = Math.min(168, Number((currentHours + elapsedHours).toFixed(2)));
-
-          tx.update(logRef, {
-            clockOutIso: nowIso,
-            durationHours: elapsedHours,
-            status: 'completed',
-            updatedAt: serverTimestamp(),
-          });
-          if (empSnap.exists()) {
-            tx.update(empRef, {
-              weeklyDutyHours: nextHours,
-              updatedAt: serverTimestamp(),
-            });
-          }
-          tx.set(doc(db, 'publicRoster', employee.id), {
-            nip: employee.nip.toUpperCase().slice(0, 32),
-            fullName: employee.fullName.slice(0, 100),
-            rankId: employee.rankId,
-            departmentId: employee.departmentId ?? null,
-            weeklyDutyHours: nextHours,
-            visibility: 'public',
-            ownerUid: targetOwnerUid,
-            updatedAt: serverTimestamp(),
-          });
-        });
-        if (isAdminSession) setHasPendingSync(true);
-        return;
-      } catch (error) {
-        if (isAdminSession && uid) {
-          handleFirestoreError(error, OperationType.UPDATE, `attendanceLogs/${activeLog.id}`);
-        }
-      }
-    }
-
-    const baseHours = getBaseWeeklyHours(employee.id, employee.weeklyDutyHours);
-    const nextBaseHours = Math.min(168, Number((baseHours + elapsedHours).toFixed(2)));
-
-    if (sessionToken && !sessionToken.endsWith('.localclient')) {
-      setRawOfficialAttendance((prev) =>
-        prev.map((l) =>
-          l.id === activeLog.id
-            ? { ...l, clockOutIso: nowIso, durationHours: elapsedHours, status: 'completed' }
-            : l
-        )
-      );
-      setRawEmployees((prev) =>
-        prev.map((e) =>
-          e.id === employee.id ? { ...e, weeklyDutyHours: nextBaseHours } : e
-        )
-      );
-      await safeFetchJson('/api/hr/clock-out', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${sessionToken}`,
-        },
-        body: JSON.stringify({
-          logId: activeLog.id,
-          clockOutIso: nowIso,
-          durationHours: elapsedHours,
-          employeeId: employee.id,
-          weeklyDutyHours: nextBaseHours,
-        }),
-      });
-      return;
-    }
+    const useHrEndpoint = Boolean(sessionUser) && !terminalLockedMode;
+    const headers = useHrEndpoint
+      ? await getAuthHeaders(true)
+      : { 'Content-Type': 'application/json' };
 
     const res = await safeFetchJson<{
       ok?: boolean;
       log?: AttendanceRecord;
       weeklyDutyHours?: number;
       error?: string;
-    }>('/api/public/clock-out', {
+    }>(useHrEndpoint ? '/api/hr/clock-out' : '/api/public/clock-out', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ employeeId: employee.id }),
+      headers,
+      body: JSON.stringify({
+        employeeId: employee.id,
+        logId: activeLog.id,
+      }),
     });
+
     if (!res.ok || !res.json?.log) {
       throw new Error(res.json?.error || 'Gagal mencatat Absen Pulang.');
     }
-    setRawOfficialAttendance((prev) =>
-      prev.map((l) => (l.id === activeLog.id ? res.json!.log! : l))
+
+    const updatedLog = res.json.log;
+    setAttendanceLogs((prev) =>
+      prev.map((l) => (l.id === updatedLog.id ? updatedLog : l))
     );
     if (typeof res.json.weeklyDutyHours === 'number') {
-      setRawEmployees((prev) =>
-        prev.map((e) =>
-          e.id === employee.id ? { ...e, weeklyDutyHours: res.json!.weeklyDutyHours! } : e
-        )
+      const nextHours = res.json.weeklyDutyHours;
+      setEmployees((prev) =>
+        prev.map((e) => (e.id === employee.id ? { ...e, weeklyDutyHours: nextHours } : e))
       );
     }
+    if (isAdminSession) setHasPendingSync(true);
   };
 
   const handleApplyEmployeeUpdatesFromSheet = async (
     updates: Array<{ employee: EmployeeRecord; fields: Partial<EmployeeRecord> }>
   ) => {
-    if (!uid || updates.length === 0) return;
-    try {
-      const batch = writeBatch(db);
-      for (const item of updates) {
-        const merged = { ...item.employee, ...item.fields };
-        batch.update(doc(db, 'employees', item.employee.id), {
-          ...item.fields,
-          updatedAt: serverTimestamp(),
-        });
-        batch.set(doc(db, 'publicRoster', item.employee.id), {
-          nip: merged.nip.toUpperCase(),
-          fullName: merged.fullName,
-          rankId: merged.rankId,
-          departmentId: merged.departmentId ?? null,
-          weeklyDutyHours: Number((merged.weeklyDutyHours ?? 0).toFixed(2)),
-          visibility: 'public',
-          ownerUid: merged.ownerUid || uid,
-          updatedAt: serverTimestamp(),
-        });
+    if (!isAdminSession || updates.length === 0) return;
+    const headers = await getAuthHeaders(true);
+    const res = await safeFetchJson<{ ok?: boolean; error?: string }>(
+      '/api/hr/employees/sheet-updates',
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          updates: updates.map((item) => ({
+            id: item.employee.id,
+            fields: item.fields,
+          })),
+        }),
       }
-      await batch.commit();
-      setHasPendingSync(true);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, 'employees');
+    );
+    if (!res.ok) {
+      throw new Error(res.json?.error || 'Gagal menerapkan pembaruan dari Google Sheets.');
     }
+    await loadWorkspaceData(false);
+    setHasPendingSync(true);
   };
 
   const handleSaveInlineEmployeeAndPush = (updated: EmployeeRecord) => {
@@ -2836,11 +1567,7 @@ function PortalShell() {
               assessments,
               hrAccounts,
             });
-            await saveWorkspaceConfig(
-              res.info,
-              res.syncedAt,
-              true
-            );
+            await saveWorkspaceConfig(res.info, res.syncedAt, true);
             const snap = await pullSpreadsheetLiveData(workspaceConfig.spreadsheetId, token);
             setLiveSnapshot(snap);
             setHasPendingSync(false);
@@ -2858,16 +1585,20 @@ function PortalShell() {
   };
 
   const handleToggleAutoPull = async (enabled: boolean) => {
-    if (!uid || !workspaceConfig) return;
-    const ref = doc(db, 'workspaceConfigs', uid);
-    try {
-      await updateDoc(ref, {
-        autoPullEnabled: enabled,
-        updatedAt: Timestamp.now(),
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `workspaceConfigs/${uid}`);
+    if (!isAdminSession || !workspaceConfig) return;
+    const headers = await getAuthHeaders(true);
+    const res = await safeFetchJson<{
+      workspaceConfig?: WorkspaceSheetConfig;
+      error?: string;
+    }>('/api/admin/workspace-config/auto-pull', {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ autoPullEnabled: enabled }),
+    });
+    if (!res.ok || !res.json?.workspaceConfig) {
+      throw new Error(res.json?.error || 'Gagal mengubah pengaturan sinkron otomatis.');
     }
+    setWorkspaceConfig(res.json.workspaceConfig);
   };
 
   if (!authReady) {
@@ -3644,6 +2375,8 @@ function PortalShell() {
               {activeSection === 'drive_db' && isAdminSession && (
                 <GoogleSheetsDatabaseView
                   accessToken={accessToken}
+                  connectedGoogleEmail={firebaseUser?.email ?? null}
+                  driveAutoSyncConfirmed={driveAutoSyncConfirmed}
                   workspaceConfig={workspaceConfig}
                   employees={employees}
                   attendanceLogs={attendanceLogs}
@@ -3655,6 +2388,7 @@ function PortalShell() {
                   hasEnvAdminPasscode={authStatus.hasEnvAdminPasscode}
                   onConnectGoogleWorkspace={handleConnectGoogleDrive}
                   onInitializeOrAttachSpreadsheet={() => requestPushAllToSheets()}
+                  onAttachCustomSpreadsheet={handleAttachCustomSpreadsheet}
                   onPushAllToSheets={() => requestPushAllToSheets()}
                   onPullFromSheets={handlePullFromSheets}
                   onToggleAutoPull={handleToggleAutoPull}

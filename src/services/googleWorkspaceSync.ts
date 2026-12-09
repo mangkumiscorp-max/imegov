@@ -177,6 +177,15 @@ export async function findExistingHrSpreadsheet(
   return getSpreadsheetMetadata(file.id, accessToken);
 }
 
+export function extractSpreadsheetIdFromInput(input: string): string | null {
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+  const urlMatch = trimmed.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]{15,128})/);
+  if (urlMatch?.[1]) return urlMatch[1];
+  if (/^[a-zA-Z0-9_-]{15,128}$/.test(trimmed)) return trimmed;
+  return null;
+}
+
 export async function createHrSpreadsheet(accessToken: string): Promise<SpreadsheetInfo> {
   const created = await workspaceFetch<{
     spreadsheetId: string;

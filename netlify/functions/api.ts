@@ -20,11 +20,38 @@ interface SessionClaims {
 }
 
 const configAny = firebaseConfig as typeof firebaseConfig & { firestoreDatabaseId?: string };
-const FB_PROJECT_ID = configAny.projectId || 'summer-grail-fw2pc';
-const FB_API_KEY = configAny.apiKey || '';
+const envProjectId = (
+  process.env.VITE_FIREBASE_PROJECT_ID ||
+  process.env.FIREBASE_PROJECT_ID ||
+  ''
+).trim();
+const FB_PROJECT_ID = envProjectId || configAny.projectId || 'summer-grail-fw2pc';
+const FB_API_KEY = (
+  process.env.VITE_FIREBASE_API_KEY ||
+  process.env.FIREBASE_API_KEY ||
+  configAny.apiKey ||
+  ''
+).trim();
+const FB_APP_ID = (
+  process.env.VITE_FIREBASE_APP_ID ||
+  process.env.FIREBASE_APP_ID ||
+  configAny.appId ||
+  ''
+).trim();
+const envDbId = (
+  process.env.VITE_FIREBASE_DATABASE_ID ||
+  process.env.FIREBASE_DATABASE_ID ||
+  ''
+).trim();
 const FB_DATABASE_ID =
-  configAny.firestoreDatabaseId || 'ai-studio-f0adb2c7-02dd-413a-9002-40cec4b27e81';
-const DETERMINISTIC_SEED = `${FB_PROJECT_ID}|${configAny.appId || ''}|${FB_API_KEY}`;
+  envDbId ||
+  (envProjectId
+    ? '(default)'
+    : configAny.firestoreDatabaseId ||
+      (FB_PROJECT_ID === 'summer-grail-fw2pc'
+        ? 'ai-studio-f0adb2c7-02dd-413a-9002-40cec4b27e81'
+        : '(default)'));
+const DETERMINISTIC_SEED = `${FB_PROJECT_ID}|${FB_APP_ID}|${FB_API_KEY}`;
 
 const SESSION_SECRET =
   process.env.SESSION_SECRET ||
