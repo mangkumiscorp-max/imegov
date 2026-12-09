@@ -1,8 +1,11 @@
 import { SavedAssessmentSession } from '../components/AssessmentView';
 import { DEPARTMENTS, RANKS } from '../data/handbookData';
 import {
+  AttendanceMethod,
   AttendanceRecord,
   DepartmentId,
+  DISCDimension,
+  DISCProfileResult,
   EmployeeRecord,
   FitAndProperStatus,
   HOMRecommendationStatus,
@@ -730,3 +733,134 @@ export function parsePegawaiRowsToEmployees(
 
   return imported;
 }
+
+const VALID_METHODS = new Set<string>(['copy_paste', 'camera', 'upload', 'manual_hr']);
+
+export function parseAbsensiRowsToAttendance(
+  absensiRows: string[][],
+  ownerUid: string
+): AttendanceRecord[] {
+  if (absensiRows.length <= 1) return [];
+  const parsed: AttendanceRecord[] = [];
+  for (let i = 1; i < absensiRows.length; i++) {
+    const row = absensiRows[i] ?? [];
+    const id = (row[0] ?? '').trim();
+    const employeeId = (row[1] ?? '').trim();
+    const nip = (row[2] ?? '').trim().toUpperCase();
+    const employeeName = (row[3] ?? '').trim();
+    const deptRaw = (row[4] ?? '').trim();
+    const departmentId: DepartmentId | null = VALID_DEPTS.has(deptRaw)
+      ? (deptRaw as DepartmentId)
+      : null;
+    const rankRaw = (row[5] ?? '').trim();
+    const rankId: RankId = VALID_RANKS.has(rankRaw) ? (rankRaw as RankId) : 'intern';
+    const date = (row[6] ?? '').trim();
+    const clockInIso = (row[7] ?? '').trim();
+    const clockOutRaw = (row[8] ?? '').trim();
+    const clockOutIso = clockOutRaw ? clockOutRaw : null;
+    const durNum = Number(row[9]);
+    const durationHours = !Number.isNaN(durNum) && durNum >= 0 ? Number(durNum.toFixed(2)) : 0;
+    const statusRaw = (row[10] ?? '').trim().toUpperCase();
+    const status =
+      statusRaw === 'SEDANG BERTUGAS' || statusRaw === 'ON_DUTY' ? 'on_duty' : 'completed';
+    const methodRaw = (row[11] ?? '').trim();
+    const tapMethod: AttendanceMethod = VALID_METHODS.has(methodRaw)
+      ? (methodRaw as AttendanceMethod)
+      : 'upload';
+    const rawTapSummary = (row[12] ?? '').trim();
+
+    if (id && nip && employeeName && clockInIso) {
+      parsed.push({
+        id,
+        employeeId: employeeId || `emp_sheet_${nip}`,
+        nip,
+        employeeName,
+        departmentId,
+        rankId,
+        date: date || clockInIso.slice(0, 10),
+        clockInIso,
+        clockOutIso,
+        durationHours,
+        status,
+        tapMethod,
+        rawTapSummary,
+        ownerUid,
+      });
+    }
+  }
+  return parsed;
+}
+
+export function parseAsesmenRowsToAssessments(
+  asesmenRows: string[][]
+): SavedAssessmentSession[] {
+  if (asesmenRows.length <= 1) return [];
+  const parsed: SavedAssessmentSession[] = [];
+  for (let i = 1; i < asesmenRows.length; i++) {
+    const row = asesmenRows[i] ?? [];
+    const id = (row[0] ?? '').trim();
+    const employeeId = (row[1] ?? '').trim();
+    const nip = (row[2] ?? '').trim().toUpperCase();
+    const employeeName = (row[3] ?? '').trim();
+    const profileCode = (row[4] ?? '').trim() || 'D';
+    const archetypeTitle = (row[5] ?? '').trim() || 'Profil DISC';
+    const dScore = Number(row[6]) || 0;
+    const iScore = Number(row[7]) || 0;
+    const sScore = Number(row[8]) || 0;
+    const cScore = Number(row[9]) || 0;
+    const pemahaman_dasar = Number(row[10]) || 0;
+    const sop_pelayanan = Number(row[11]) || 0;
+    const etika_disiplin = Number(row[12]) || 0;
+    const pengetahuan_divisi = Number(row[13]) || 0;
+    const overall = Number(row[14]) || 0;
+    const recDeptRaw = (row[15] ?? '').trim();
+    const recommendedDepartmentId: DepartmentId | null = VALID_DEPTS.has(recDeptRaw)
+      ? (recDeptRaw as DepartmentId)
+      : null;
+    const summary = (row[16] ?? '').trim();
+
+    if (!id || !nip || !employeeName) continue;
+
+    const scores = { D: dScore, I: iScore, S: sScore, C: cScore };
+    const dims = (['D', 'I', 'S', 'C'] as DISCDimension[]).sort(
+      (a, b) => scores[b] - scores[a]
+    );
+    const primaryType = dims[0];
+    const secondaryType = dims[1];
+
+    const discResult: DISCProfileResult = {
+      scores,
+      adaptedScores: scores,
+      naturalScores: scores,
+      primaryType,
+      secondaryType,
+      profileCode,
+      archetypeTitle,
+      summary: summary || `Profil DISC ${profileCode} (${archetypeTitle})`,
+      communicationStyle: '',
+      idealEnvironment: '',
+      stressBehavior: '',
+      strengths: [],
+      developmentAreas: [],
+      supervisionTips: [],
+    };
+
+    parsed.push({
+      id,
+      employeeId: employeeId || `emp_sheet_${nip}`,
+      employeeName,
+      nip,
+      discResult,
+      competencyScores: {
+        pemahaman_dasar,
+        sop_pelayanan,
+        etika_disiplin,
+        pengetahuan_divisi,
+        overall,
+      },
+      recommendedDepartmentId,
+    });
+  }
+  return parsed;
+}
+

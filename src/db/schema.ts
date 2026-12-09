@@ -106,6 +106,12 @@ export const workspaceConfigs = pgTable('workspace_configs', {
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
 
+export const portalSettings = pgTable('portal_settings', {
+  key: text('key').primaryKey(),
+  value: text('value').notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
 export const employeesRelations = relations(employees, ({ many }) => ({
   assessments: many(assessments),
   attendanceLogs: many(attendanceLogs),

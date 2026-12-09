@@ -1,4 +1,4 @@
-import { asc, desc, eq } from 'drizzle-orm';
+import { asc, desc, eq, notInArray } from 'drizzle-orm';
 import type { SavedAssessmentSession } from '../components/AssessmentView.tsx';
 import type {
   AttendanceMethod,
@@ -22,6 +22,7 @@ import {
   attendanceLogs,
   employees,
   hrAccounts,
+  portalSettings,
   workspaceConfigs,
 } from './schema.ts';
 
@@ -702,5 +703,275 @@ export async function updateWorkspaceAutoPull(id: string, autoPullEnabled: boole
     if (error instanceof DomainError) throw error;
     console.error('Database query failed in updateWorkspaceAutoPull:', error);
     throw new Error('Gagal mengubah mode sinkron otomatis.', { cause: error });
+  }
+}
+
+export async function getSessionEpoch(): Promise<string> {
+  try {
+    const rows = await db
+      .select()
+      .from(portalSettings)
+      .where(eq(portalSettings.key, 'session_epoch'))
+      .limit(1);
+    if (rows[0]?.value) {
+      return rows[0].value;
+    }
+    const initialEpoch = `epoch_${Date.now()}`;
+    await db
+      .insert(portalSettings)
+      .values({ key: 'session_epoch', value: initialEpoch })
+      .onConflictDoNothing();
+    const after = await db
+      .select()
+      .from(portalSettings)
+      .where(eq(portalSettings.key, 'session_epoch'))
+      .limit(1);
+    return after[0]?.value || initialEpoch;
+  } catch (error) {
+    console.error('Database query failed in getSessionEpoch:', error);
+    throw new Error('Gagal memeriksa versi sesi aktif.', { cause: error });
+  }
+}
+
+export async function rotateSessionEpoch(): Promise<string> {
+  try {
+    const nextEpoch = `epoch_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    await db
+      .insert(portalSettings)
+      .values({
+        key: 'session_epoch',
+        value: nextEpoch,
+        updatedAt: new Date(),
+      })
+      .onConflictDoUpdate({
+        target: portalSettings.key,
+        set: {
+          value: nextEpoch,
+          updatedAt: new Date(),
+        },
+      });
+    return nextEpoch;
+  } catch (error) {
+    console.error('Database query failed in rotateSessionEpoch:', error);
+    throw new Error('Gagal mereset seluruh sesi aktif.', { cause: error });
+  }
+}
+
+export async function hydrateFromGoogleSheetTransactional(params: {
+  employees: EmployeeRecord[];
+  attendanceLogs?: AttendanceRecord[];
+  assessments?: SavedAssessmentSession[];
+  hrAccounts?: HrAccountCredential[];
+  replaceMissing?: boolean;
+  ownerUid: string;
+}) {
+  try {
+    await db.transaction(async (tx) => {
+      const sheetEmpIds = params.employees.map((e) => e.id).filter(Boolean);
+
+      if (params.replaceMissing) {
+        if (sheetEmpIds.length > 0) {
+          await tx.delete(employees).where(notInArray(employees.id, sheetEmpIds));
+        } else {
+          await tx.delete(employees);
+        }
+      }
+
+      for (const emp of params.employees) {
+        await tx
+          .insert(employees)
+          .values({
+            id: emp.id,
+            nip: emp.nip.trim().toUpperCase().slice(0, 32),
+            fullName: emp.fullName.trim().slice(0, 100),
+            rankId: emp.rankId,
+            departmentId: emp.departmentId ?? null,
+            joinDate: emp.joinDate,
+            activeDaysInRank: Math.min(5000, Math.max(0, Math.round(Number(emp.activeDaysInRank) || 0))),
+            weeklyDutyHours: Math.min(168, Math.max(0, Number((Number(emp.weeklyDutyHours) || 0).toFixed(2)))),
+            ethicsDeductionPoints: Math.min(500, Math.max(0, Math.round(Number(emp.ethicsDeductionPoints) || 0))),
+            activeSP: emp.activeSP,
+            fitAndProperStatus: emp.fitAndProperStatus,
+            prokerPresented: Boolean(emp.prokerPresented),
+            homRecommendation: emp.homRecommendation,
+            discResult: emp.discResult ?? null,
+            competencyScores: emp.competencyScores,
+            recommendedDepartmentId: emp.recommendedDepartmentId ?? null,
+            infractionHistory: Array.isArray(emp.infractionHistory) ? emp.infractionHistory.slice(0, 50) : [],
+            notes: (emp.notes || '').slice(0, 1000),
+            ownerUid: emp.ownerUid || params.ownerUid,
+          })
+          .onConflictDoUpdate({
+            target: employees.id,
+            set: {
+              nip: emp.nip.trim().toUpperCase().slice(0, 32),
+              fullName: emp.fullName.trim().slice(0, 100),
+              rankId: emp.rankId,
+              departmentId: emp.departmentId ?? null,
+              joinDate: emp.joinDate,
+              activeDaysInRank: Math.min(5000, Math.max(0, Math.round(Number(emp.activeDaysInRank) || 0))),
+              weeklyDutyHours: Math.min(168, Math.max(0, Number((Number(emp.weeklyDutyHours) || 0).toFixed(2)))),
+              ethicsDeductionPoints: Math.min(500, Math.max(0, Math.round(Number(emp.ethicsDeductionPoints) || 0))),
+              activeSP: emp.activeSP,
+              fitAndProperStatus: emp.fitAndProperStatus,
+              prokerPresented: Boolean(emp.prokerPresented),
+              homRecommendation: emp.homRecommendation,
+              recommendedDepartmentId: emp.recommendedDepartmentId ?? null,
+              notes: (emp.notes || '').slice(0, 1000),
+              updatedAt: new Date(),
+            },
+          });
+      }
+
+      const existingEmps = await tx.select({ id: employees.id, nip: employees.nip }).from(employees);
+      const validEmpIds = new Set(existingEmps.map((e) => e.id));
+      const empIdByNip = new Map(existingEmps.map((e) => [e.nip.toUpperCase(), e.id]));
+
+      if (Array.isArray(params.assessments)) {
+        const validAssessments = params.assessments
+          .map((a) => {
+            const resolvedId = validEmpIds.has(a.employeeId)
+              ? a.employeeId
+              : empIdByNip.get((a.nip || '').toUpperCase());
+            return resolvedId ? { ...a, employeeId: resolvedId } : null;
+          })
+          .filter((a): a is SavedAssessmentSession => Boolean(a));
+
+        if (params.replaceMissing) {
+          const assessIds = validAssessments.map((a) => a.id);
+          if (assessIds.length > 0) {
+            await tx.delete(assessments).where(notInArray(assessments.id, assessIds));
+          } else {
+            await tx.delete(assessments);
+          }
+        }
+
+        for (const a of validAssessments) {
+          await tx
+            .insert(assessments)
+            .values({
+              id: a.id,
+              employeeId: a.employeeId,
+              employeeName: a.employeeName,
+              nip: a.nip,
+              discResult: a.discResult,
+              competencyScores: a.competencyScores,
+              recommendedDepartmentId: a.recommendedDepartmentId ?? null,
+              ownerUid: params.ownerUid,
+            })
+            .onConflictDoUpdate({
+              target: assessments.id,
+              set: {
+                employeeId: a.employeeId,
+                employeeName: a.employeeName,
+                nip: a.nip,
+                discResult: a.discResult,
+                competencyScores: a.competencyScores,
+                recommendedDepartmentId: a.recommendedDepartmentId ?? null,
+              },
+            });
+
+          await tx
+            .update(employees)
+            .set({
+              discResult: a.discResult,
+              competencyScores: a.competencyScores,
+              recommendedDepartmentId: a.recommendedDepartmentId ?? null,
+              updatedAt: new Date(),
+            })
+            .where(eq(employees.id, a.employeeId));
+        }
+      }
+
+      if (Array.isArray(params.attendanceLogs)) {
+        const validLogs = params.attendanceLogs
+          .map((l) => {
+            const resolvedId = validEmpIds.has(l.employeeId)
+              ? l.employeeId
+              : empIdByNip.get((l.nip || '').toUpperCase());
+            return resolvedId ? { ...l, employeeId: resolvedId } : null;
+          })
+          .filter((l): l is AttendanceRecord => Boolean(l));
+
+        if (params.replaceMissing) {
+          const logIds = validLogs.map((l) => l.id);
+          if (logIds.length > 0) {
+            await tx.delete(attendanceLogs).where(notInArray(attendanceLogs.id, logIds));
+          } else {
+            await tx.delete(attendanceLogs);
+          }
+        }
+
+        for (const log of validLogs) {
+          await tx
+            .insert(attendanceLogs)
+            .values({
+              id: log.id,
+              employeeId: log.employeeId,
+              nip: log.nip,
+              employeeName: log.employeeName,
+              departmentId: log.departmentId ?? null,
+              rankId: log.rankId,
+              date: log.date,
+              clockInIso: log.clockInIso,
+              clockOutIso: log.clockOutIso ?? null,
+              durationHours: Number(log.durationHours) || 0,
+              status: log.status,
+              tapMethod: log.tapMethod,
+              rawTapSummary: (log.rawTapSummary || '').slice(0, 220),
+              ownerUid: log.ownerUid || params.ownerUid,
+            })
+            .onConflictDoUpdate({
+              target: attendanceLogs.id,
+              set: {
+                clockOutIso: log.clockOutIso ?? null,
+                durationHours: Number(log.durationHours) || 0,
+                status: log.status,
+                updatedAt: new Date(),
+              },
+            });
+        }
+      }
+
+      if (Array.isArray(params.hrAccounts)) {
+        for (const acc of params.hrAccounts) {
+          if (
+            acc &&
+            acc.id &&
+            acc.username &&
+            acc.displayName &&
+            (acc.role === 'admin' || acc.role === 'hr') &&
+            typeof acc.passwordHash === 'string' &&
+            acc.passwordHash.startsWith('scrypt$')
+          ) {
+            await tx
+              .insert(hrAccounts)
+              .values({
+                id: acc.id,
+                username: acc.username.trim().toLowerCase(),
+                displayName: acc.displayName.trim(),
+                role: acc.role,
+                passwordHash: acc.passwordHash,
+                active: acc.active,
+                ownerUid: acc.ownerUid || params.ownerUid,
+              })
+              .onConflictDoUpdate({
+                target: hrAccounts.id,
+                set: {
+                  username: acc.username.trim().toLowerCase(),
+                  displayName: acc.displayName.trim(),
+                  role: acc.role,
+                  passwordHash: acc.passwordHash,
+                  active: acc.active,
+                  updatedAt: new Date(),
+                },
+              });
+          }
+        }
+      }
+    });
+  } catch (error) {
+    console.error('Database query failed in hydrateFromGoogleSheetTransactional:', error);
+    throw new Error('Gagal menyinkronkan database dari Google Sheet Admin.', { cause: error });
   }
 }

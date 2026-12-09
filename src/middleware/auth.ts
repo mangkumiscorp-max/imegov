@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
 import type { DecodedIdToken } from 'firebase-admin/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { getSessionEpoch } from '../db/repository.ts';
 import { getOrCreateUser } from '../db/users.ts';
 import { adminAuth } from '../lib/firebase-admin.ts';
 
@@ -19,6 +20,7 @@ export interface SessionClaims {
   username: string;
   displayName: string;
   role: 'admin' | 'hr';
+  ver: string;
   exp: number;
 }
 
@@ -40,7 +42,7 @@ export function signSessionToken(claims: Omit<SessionClaims, 'exp'>): string {
   return `${payload}.${sig}`;
 }
 
-export function verifySessionToken(token: string): SessionClaims | null {
+export function verifySessionToken(token: string, expectedEpoch?: string): SessionClaims | null {
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [payload, sig] = parts;
@@ -61,6 +63,9 @@ export function verifySessionToken(token: string): SessionClaims | null {
       return null;
     }
     if (decoded.role !== 'admin' && decoded.role !== 'hr') return null;
+    if (expectedEpoch && (!decoded.ver || decoded.ver !== expectedEpoch)) {
+      return null;
+    }
     return decoded;
   } catch {
     return null;
@@ -104,7 +109,15 @@ export const requireAuth = async (
     return;
   }
 
-  const portalSession = verifySessionToken(token);
+  let currentEpoch: string;
+  try {
+    currentEpoch = await getSessionEpoch();
+  } catch {
+    res.status(500).json({ error: 'Gagal memvalidasi sesi server.' });
+    return;
+  }
+
+  const portalSession = verifySessionToken(token, currentEpoch);
   if (portalSession) {
     req.session = portalSession;
     await verifyOptionalFirebaseUser(req);
@@ -125,12 +138,13 @@ export const requireAuth = async (
       username: decodedToken.email || 'admin',
       displayName: decodedToken.name || decodedToken.email || 'Administrator',
       role: 'admin',
+      ver: currentEpoch,
       exp: Date.now() + 60 * 60 * 1000,
     };
     next();
   } catch (error) {
     console.error('Error verifying authentication token:', error);
-    res.status(401).json({ error: 'Autentikasi tidak valid atau sesi telah berakhir.' });
+    res.status(401).json({ error: 'Sesi telah direset atau berakhir. Silakan login kembali.' });
   }
 };
 

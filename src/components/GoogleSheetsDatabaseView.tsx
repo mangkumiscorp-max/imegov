@@ -26,6 +26,7 @@ import {
 } from '../services/googleWorkspaceSync';
 import { SavedAssessmentSession } from './AssessmentView';
 import { GoogleSignInButton } from './GoogleSignInButton';
+import { getActiveFirebaseProjectInfo } from '../firebase';
 import {
   formatIndonesiaDateLabel,
   formatIndonesiaTimeShort,
@@ -57,6 +58,7 @@ interface GoogleSheetsDatabaseViewProps {
   onAttachCustomSpreadsheet?: (urlOrId: string) => void;
   onPushAllToSheets: () => void;
   onPullFromSheets: () => Promise<LiveSheetSnapshot | null>;
+  onHydrateFromSheetReplace?: () => Promise<void>;
   onToggleAutoPull: (enabled: boolean) => Promise<void>;
   onApplyEmployeeUpdatesFromSheet: (
     updates: Array<{ employee: EmployeeRecord; fields: Partial<EmployeeRecord> }>
@@ -71,6 +73,7 @@ interface GoogleSheetsDatabaseViewProps {
   onToggleHrAccountActive: (account: HrAccountCredential) => Promise<void>;
   onDeleteHrAccount: (accountId: string) => Promise<void>;
   onChangeAdminPassword: (currentPassword: string, newPassword: string) => Promise<void>;
+  onResetAllSessions: () => Promise<void>;
 }
 
 export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> = ({
@@ -91,6 +94,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
   onAttachCustomSpreadsheet,
   onPushAllToSheets,
   onPullFromSheets,
+  onHydrateFromSheetReplace,
   onToggleAutoPull,
   onApplyEmployeeUpdatesFromSheet,
   onSaveInlineEmployeeAndPush,
@@ -98,6 +102,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
   onToggleHrAccountActive,
   onDeleteHrAccount,
   onChangeAdminPassword,
+  onResetAllSessions,
 }) => {
   const [activeSheetTab, setActiveSheetTab] = useState<
     'pegawai' | 'absensi' | 'asesmen' | 'akun_hr'
@@ -118,11 +123,13 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
   const [accountMsg, setAccountMsg] = useState<string | null>(null);
   const [accountErr, setAccountErr] = useState<string | null>(null);
 
-  // Admin password change state
+  // Admin password change & session reset state
   const [curAdminPw, setCurAdminPw] = useState('');
   const [nextAdminPw, setNextAdminPw] = useState('');
   const [adminPwMsg, setAdminPwMsg] = useState<string | null>(null);
   const [adminPwErr, setAdminPwErr] = useState<string | null>(null);
+  const [resetSessionsBusy, setResetSessionsBusy] = useState(false);
+  const [confirmResetSessions, setConfirmResetSessions] = useState(false);
 
   const detectedDiffs = liveSnapshot
     ? diffPegawaiRowsWithEmployees(liveSnapshot.pegawaiRows, employees)
@@ -243,10 +250,10 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                 Akses Terbatas Khusus Admin
               </div>
               <h2 className="text-lg font-bold text-[#111113] dark:text-[#F3F1EC]">
-                Database Spreadsheet &amp; Kredensial — Google Drive Admin
+                Database Utama Google Sheet Admin &amp; Kredensial
               </h2>
               <p className="text-xs text-[#111113]/65 dark:text-[#F3F1EC]/65 mt-0.5">
-                Seluruh data pegawai, asesmen, absensi, serta hash password akun HR/Admin tersimpan di Google Drive Admin dan terbuka otomatis ke web.
+                Seluruh data pegawai, asesmen, absensi, serta akun HR menjadikan Google Sheet Admin sebagai sumber utama dan tersinkron otomatis ke seluruh kota.
               </p>
             </div>
           </div>
@@ -267,22 +274,39 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
 
         {/* Access Token / Spreadsheet Linking States */}
         {!accessToken ? (
-          <div className="p-4 bg-[#fff7ed] dark:bg-amber-950/40 border-2 border-[#d35400] dark:border-amber-700 flex flex-wrap items-center justify-between gap-4">
-            <div className="space-y-1 text-xs text-[#111113] dark:text-[#F3F1EC] max-w-xl">
-              <div className="font-bold flex items-center gap-1.5 text-[#d35400] dark:text-[#fb923c]">
-                <Unplug className="w-4 h-4" />
-                Hubungkan Akun Google Drive Admin
+          <div className="p-4 bg-[#fff7ed] dark:bg-amber-950/40 border-2 border-[#d35400] dark:border-amber-700 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="space-y-1 text-xs text-[#111113] dark:text-[#F3F1EC] max-w-xl">
+                <div className="font-bold flex items-center gap-1.5 text-[#d35400] dark:text-[#fb923c]">
+                  <Unplug className="w-4 h-4" />
+                  Hubungkan Akun Google Drive Admin
+                </div>
+                <p className="text-[#111113]/80 dark:text-[#F3F1EC]/80">
+                  Masuk dengan akun Google Admin Anda agar file Spreadsheet database di Google Drive terbuka otomatis ke web dan setiap penambahan akun/password HR tersinkron ke Drive.
+                </p>
               </div>
-              <p className="text-[#111113]/80 dark:text-[#F3F1EC]/80">
-                Masuk dengan akun Google Admin Anda agar file Spreadsheet database di Google Drive terbuka otomatis ke web dan setiap penambahan akun/password HR tersinkron ke Drive.
-              </p>
+              <div className="w-full sm:w-64 shrink-0">
+                <GoogleSignInButton
+                  onClick={onConnectGoogleWorkspace}
+                  label="Hubungkan Google Drive Admin"
+                />
+              </div>
             </div>
-            <div className="w-full sm:w-64 shrink-0">
-              <GoogleSignInButton
-                onClick={onConnectGoogleWorkspace}
-                label="Hubungkan Google Drive Admin"
-              />
-            </div>
+            {(() => {
+              const fbInfo = getActiveFirebaseProjectInfo();
+              if (!fbInfo.currentHostname || fbInfo.currentHostname === 'localhost') return null;
+              return (
+                <div className="pt-2.5 border-t border-[#d35400]/30 font-mono text-[11px] text-[#111113]/75 dark:text-[#F3F1EC]/75">
+                  Catatan Deploy Netlify: Pastikan domain{' '}
+                  <strong className="text-[#111113] dark:text-[#F3F1EC]">
+                    {fbInfo.currentHostname}
+                  </strong>{' '}
+                  terdaftar pada{' '}
+                  <strong>Firebase Console ({fbInfo.projectId}) → Authentication → Settings → Authorized domains</strong>{' '}
+                  agar login Google Drive tidak memunculkan <code>auth/unauthorized-domain</code>.
+                </div>
+              );
+            })()}
           </div>
         ) : !workspaceConfig ? (
           <div className="p-4 bg-[#F8F7F4] dark:bg-[#1E2530] border border-[#111113] dark:border-[#3B4659] space-y-4">
@@ -379,8 +403,33 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                   className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#1E2530] font-mono text-[11px] font-bold uppercase tracking-wider text-[#111113] dark:text-[#F3F1EC] hover:bg-[#F8F7F4] dark:hover:bg-[#0D1117] cursor-pointer disabled:opacity-50"
                 >
                   <ArrowDownToLine className="w-3.5 h-3.5" />
-                  Tarik dari Drive
+                  Tarik dari Sheet Admin
                 </button>
+
+                {onHydrateFromSheetReplace && (
+                  <button
+                    type="button"
+                    disabled={syncing}
+                    onClick={async () => {
+                      setPullError(null);
+                      setPullNotice(null);
+                      try {
+                        await onHydrateFromSheetReplace();
+                        setPullNotice(
+                          'Seluruh data web (Pegawai, Absensi, Asesmen, Akun HR) telah disamakan persis dengan isi Google Sheet Admin.'
+                        );
+                      } catch (err) {
+                        setPullError(
+                          err instanceof Error ? err.message : 'Gagal memuat penuh dari Google Sheet.'
+                        );
+                      }
+                    }}
+                    className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 border border-[#111113] dark:border-[#3B4659] bg-[#fff7ed] dark:bg-amber-950/50 font-mono text-[11px] font-bold uppercase tracking-wider text-[#d35400] dark:text-amber-300 hover:bg-[#d35400] hover:text-white cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+                    Muat Penuh dari Sheet
+                  </button>
+                )}
 
                 <button
                   type="button"
@@ -393,7 +442,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                   }`}
                 >
                   <ArrowUpFromLine className="w-3.5 h-3.5" />
-                  {hasPendingSync ? 'Sinkronkan Perubahan' : 'Sinkronkan Manual'}
+                  {hasPendingSync ? 'Sinkronkan Perubahan' : 'Kirim ke Sheet Admin'}
                 </button>
 
                 {onAttachCustomSpreadsheet && (
@@ -492,7 +541,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                 Kelola Akun &amp; Password HR (Otomatis Masuk Tab {TAB_AKUN_HR} Drive)
               </h3>
               <p className="text-[11px] text-[#111113]/65 dark:text-[#F3F1EC]/65">
-                Password dienkripsi satu arah (scrypt) di server sebelum disimpan ke Firestore &amp; Google Drive.
+                Password dienkripsi satu arah (scrypt) di server dan otomatis tersimpan ke tab {TAB_AKUN_HR} Google Sheet Admin. Staf HR tidak dapat logout sendiri tanpa otorisasi Admin.
               </p>
             </div>
           </div>
@@ -675,6 +724,57 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
               </button>
             </form>
           )}
+
+          {/* Session Lock & Global Reset */}
+          <div className="pt-4 border-t-2 border-[#111113]/20 dark:border-[#3B4659] space-y-2.5">
+            <div className="font-mono text-[10px] font-bold uppercase tracking-wider text-[#b91c1c] dark:text-red-400">
+              Kontrol Sesi &amp; Reset Paksa (Khusus Admin)
+            </div>
+            <p className="text-[11px] text-[#111113]/70 dark:text-[#F3F1EC]/70 leading-relaxed">
+              Staf HR tidak memiliki tombol logout. Gunakan tombol ini untuk memutus seluruh sesi Admin &amp; Staf HR yang sedang aktif di semua perangkat.
+            </p>
+            {!confirmResetSessions ? (
+              <button
+                type="button"
+                onClick={() => setConfirmResetSessions(true)}
+                className="w-full min-h-[44px] py-2.5 px-3 border-2 border-[#b91c1c] dark:border-red-600 bg-[#fef2f2] dark:bg-red-950/40 text-[#b91c1c] dark:text-red-300 font-display uppercase tracking-wider text-xs font-bold hover:bg-[#b91c1c] hover:text-white transition-colors cursor-pointer"
+              >
+                Reset Semua Sesi Aktif Sekarang
+              </button>
+            ) : (
+              <div className="p-3 bg-[#fef2f2] dark:bg-red-950/60 border-2 border-[#b91c1c] dark:border-red-700 space-y-2.5 text-xs">
+                <div className="font-bold text-[#991b1b] dark:text-red-200">
+                  Konfirmasi Reset Semua Sesi? Seluruh perangkat HR &amp; Admin akan keluar ke terminal Absensi Goverment dan wajib login ulang.
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={resetSessionsBusy}
+                    onClick={async () => {
+                      setResetSessionsBusy(true);
+                      try {
+                        await onResetAllSessions();
+                      } finally {
+                        setResetSessionsBusy(false);
+                        setConfirmResetSessions(false);
+                      }
+                    }}
+                    className="flex-1 min-h-[40px] px-3 py-2 bg-[#b91c1c] text-white font-display uppercase tracking-wider font-bold hover:bg-[#7f1d1d] cursor-pointer disabled:opacity-50"
+                  >
+                    {resetSessionsBusy ? 'Mereset...' : 'Ya, Reset Semua Sesi'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={resetSessionsBusy}
+                    onClick={() => setConfirmResetSessions(false)}
+                    className="min-h-[40px] px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#161B22] font-mono text-[11px] font-bold uppercase text-[#111113] dark:text-[#F3F1EC] cursor-pointer"
+                  >
+                    Batal
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       </div>
 

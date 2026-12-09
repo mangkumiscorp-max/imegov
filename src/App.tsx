@@ -44,6 +44,8 @@ import {
   extractSpreadsheetIdFromInput,
   findExistingHrSpreadsheet,
   LiveSheetSnapshot,
+  parseAbsensiRowsToAttendance,
+  parseAsesmenRowsToAssessments,
   parseHrAccountsFromSheetRows,
   parsePegawaiRowsToEmployees,
   pullSpreadsheetLiveData,
@@ -233,6 +235,13 @@ function PortalShell() {
   const [loginPassword, setLoginPassword] = useState('');
   const [claimPassword, setClaimPassword] = useState('');
   const [claimConfirm, setClaimConfirm] = useState('');
+  const [adminOverrideUsername, setAdminOverrideUsername] = useState('admin');
+  const [adminOverridePassword, setAdminOverridePassword] = useState('');
+  const [adminOverrideBusy, setAdminOverrideBusy] = useState(false);
+  const [adminOverrideError, setAdminOverrideError] = useState<string | null>(null);
+  const [sessionChecking, setSessionChecking] = useState<boolean>(() =>
+    Boolean(readStoredString(STORAGE_KEYS.sessionToken))
+  );
   const [authError, setAuthError] = useState<string | null>(null);
   const [signingIn, setSigningIn] = useState(false);
 
@@ -373,32 +382,45 @@ function PortalShell() {
 
   // Verify persisted portal session on startup against PostgreSQL-backed API
   useEffect(() => {
-    if (!sessionToken) return;
+    if (!sessionToken) {
+      setSessionChecking(false);
+      return;
+    }
     if (sessionToken.endsWith('.localclient')) {
       clearPortalSession();
+      firebaseLogout().catch(() => {});
+      setSessionChecking(false);
       return;
     }
 
     let cancelled = false;
+    setSessionChecking(true);
     (async () => {
-      const res = await safeFetchJson<{
-        user?: AuthSessionUser;
-        workspaceOwnerUid?: string;
-      }>('/api/auth/session', {
-        headers: { Authorization: `Bearer ${sessionToken}` },
-      });
+      try {
+        const res = await safeFetchJson<{
+          user?: AuthSessionUser;
+          workspaceOwnerUid?: string;
+        }>('/api/auth/session', {
+          headers: { Authorization: `Bearer ${sessionToken}` },
+        });
 
-      if (cancelled) return;
-      if (res.status === 401) {
-        clearPortalSession();
-        return;
-      }
-      if (res.ok && res.json?.user) {
-        persistPortalSession(
-          sessionToken,
-          res.json.user,
-          res.json.workspaceOwnerUid
-        );
+        if (cancelled) return;
+        if (res.status === 401) {
+          clearPortalSession();
+          firebaseLogout().catch(() => {});
+          return;
+        }
+        if (res.ok && res.json?.user) {
+          persistPortalSession(
+            sessionToken,
+            res.json.user,
+            res.json.workspaceOwnerUid
+          );
+        }
+      } finally {
+        if (!cancelled) {
+          setSessionChecking(false);
+        }
       }
     })();
 
@@ -487,6 +509,7 @@ function PortalShell() {
 
         if (res.status === 401) {
           clearPortalSession();
+          firebaseLogout().catch(() => {});
           return;
         }
         if (res.ok && res.json) {
@@ -512,20 +535,44 @@ function PortalShell() {
       workspaceConfig?: WorkspaceSheetConfig | null;
     }>('/api/admin/bootstrap', { headers });
 
+    if (res.status === 401) {
+      clearPortalSession();
+      firebaseLogout().catch(() => {});
+      return;
+    }
     if (res.ok && res.json) {
       setHrAccounts(Array.isArray(res.json.hrAccounts) ? res.json.hrAccounts : []);
       setWorkspaceConfig(res.json.workspaceConfig ?? null);
     }
-  }, [isAdminSession, getAuthHeaders]);
+  }, [isAdminSession, getAuthHeaders, clearPortalSession]);
 
-  // Initial load + Real-time SSE sync across all cities + tab visibility refresh
+  // Initial load + Real-time SSE (Node) or fast polling (Netlify) across all cities
   useEffect(() => {
-    if (!authReady) return;
+    if (!authReady || sessionChecking) return;
     const isTerminalView = !sessionUser || terminalLockedMode;
+    let cancelled = false;
+    let es: EventSource | null = null;
+    let timer: number | null = null;
+
+    const verifyActiveSession = async () => {
+      if (!sessionToken || sessionToken.endsWith('.localclient')) return;
+      const res = await safeFetchJson<{ user?: AuthSessionUser }>('/api/auth/session', {
+        headers: { Authorization: `Bearer ${sessionToken}` },
+      });
+      if (!cancelled && res.status === 401) {
+        clearPortalSession();
+        firebaseLogout().catch(() => {});
+        loadPublicTerminalData();
+        fetchAuthStatus();
+      }
+    };
 
     const refreshCurrentView = (showLoader = false) => {
       if (isTerminalView) {
         loadPublicTerminalData();
+        if (sessionUser) {
+          verifyActiveSession();
+        }
       } else {
         loadWorkspaceData(showLoader);
         if (isAdminSession) {
@@ -536,30 +583,72 @@ function PortalShell() {
 
     refreshCurrentView(!isTerminalView);
 
-    const es = new EventSource('/api/events');
-    es.onmessage = (event) => {
-      try {
-        const payload = JSON.parse(event.data) as { scope?: string };
-        const scope = payload?.scope || 'all';
-        if (isTerminalView) {
-          if (scope === 'attendance' || scope === 'employees' || scope === 'all') {
-            loadPublicTerminalData();
+    (async () => {
+      const health = await safeFetchJson<{ realtime?: 'sse' | 'polling' }>('/api/health');
+      if (cancelled) return;
+      const useSse = health.ok && health.json?.realtime === 'sse';
+
+      if (useSse) {
+        es = new EventSource('/api/events');
+        es.onmessage = (event) => {
+          try {
+            const payload = JSON.parse(event.data) as { scope?: string };
+            const scope = payload?.scope || 'all';
+            if (scope === 'session_reset') {
+              clearPortalSession();
+              setActiveSection('dashboard');
+              setAdminLoginModalOpen(false);
+              setAssessments([]);
+              setHrAccounts([]);
+              setWorkspaceConfig(null);
+              setLiveSnapshot(null);
+              setDriveAutoSyncConfirmed(false);
+              setHasPendingSync(false);
+              firebaseLogout().catch(() => {});
+              loadPublicTerminalData();
+              fetchAuthStatus();
+              return;
+            }
+            if (isTerminalView) {
+              if (scope === 'attendance' || scope === 'employees' || scope === 'all') {
+                loadPublicTerminalData();
+              }
+              if (
+                isAdminSession &&
+                (scope === 'attendance' || scope === 'employees' || scope === 'assessments')
+              ) {
+                setHasPendingSync(true);
+              }
+            } else if (scope === 'admin') {
+              if (isAdminSession) {
+                loadAdminBootstrap();
+              }
+              fetchAuthStatus();
+            } else {
+              loadWorkspaceData(false);
+              if (isAdminSession && scope === 'all') {
+                loadAdminBootstrap();
+              }
+              if (
+                isAdminSession &&
+                (scope === 'attendance' || scope === 'employees' || scope === 'assessments')
+              ) {
+                setHasPendingSync(true);
+              }
+            }
+          } catch {
+            refreshCurrentView(false);
           }
-        } else if (scope === 'admin') {
-          if (isAdminSession) {
-            loadAdminBootstrap();
-          }
-          fetchAuthStatus();
-        } else {
-          loadWorkspaceData(false);
-          if (isAdminSession && scope === 'all') {
-            loadAdminBootstrap();
-          }
-        }
-      } catch {
-        refreshCurrentView(false);
+        };
       }
-    };
+
+      const pollMs = useSse ? 30000 : 6000;
+      timer = window.setInterval(() => {
+        if (document.visibilityState === 'visible') {
+          refreshCurrentView(false);
+        }
+      }, pollMs);
+    })();
 
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
@@ -568,23 +657,22 @@ function PortalShell() {
     };
     document.addEventListener('visibilitychange', handleVisibility);
 
-    // Light safety polling fallback in case network proxy closes SSE silently
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        refreshCurrentView(false);
-      }
-    }, 30000);
-
     return () => {
-      es.close();
+      cancelled = true;
+      es?.close();
       document.removeEventListener('visibilitychange', handleVisibility);
-      window.clearInterval(timer);
+      if (timer !== null) {
+        window.clearInterval(timer);
+      }
     };
   }, [
     authReady,
+    sessionChecking,
     sessionUser,
+    sessionToken,
     terminalLockedMode,
     isAdminSession,
+    clearPortalSession,
     loadPublicTerminalData,
     loadWorkspaceData,
     loadAdminBootstrap,
@@ -653,30 +741,54 @@ function PortalShell() {
     [isAdminSession, uid, workspaceOwnerUid, hrAccounts, getAuthHeaders]
   );
 
-  // Import Pegawai rows from Google Sheets into PostgreSQL when database is empty
-  const importEmployeesFromSheetIfEmpty = useCallback(
-    async (pegawaiRows: string[][]) => {
-      if (!isAdminSession || pegawaiRows.length <= 1 || employees.length > 0) return;
-      const parsed = parsePegawaiRowsToEmployees(
-        pegawaiRows,
-        uid || workspaceOwnerUid || 'admin_primary'
-      );
-      if (parsed.length === 0) return;
+  // Hydrate all 4 Google Sheet Admin tabs (Pegawai, Absensi_Harian, Asesmen_DISC, Akun_HR)
+  const hydrateAllTabsFromSnapshot = useCallback(
+    async (snap: LiveSheetSnapshot, replaceMissing = false) => {
+      if (!isAdminSession) return;
+      const owner = uid || workspaceOwnerUid || 'admin_primary';
+      const parsedEmployees = parsePegawaiRowsToEmployees(snap.pegawaiRows, owner);
+      const parsedAttendance = parseAbsensiRowsToAttendance(snap.absensiRows, owner);
+      const parsedAssessments = parseAsesmenRowsToAssessments(snap.asesmenRows);
+      const parsedAccounts = parseHrAccountsFromSheetRows(snap.akunRows, owner);
+
+      if (parsedEmployees.length === 0 && !replaceMissing) {
+        if (parsedAccounts.length > 0) {
+          await syncParsedAccountsFromSheet(snap.akunRows);
+        }
+        return;
+      }
 
       const headers = await getAuthHeaders(true);
-      const res = await safeFetchJson<{ ok?: boolean }>(
-        '/api/hr/employees/import',
-        {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({ employees: parsed }),
-        }
-      );
-      if (res.ok) {
-        await loadWorkspaceData(false);
+      const res = await safeFetchJson<{
+        ok?: boolean;
+        employees?: EmployeeRecord[];
+        attendanceLogs?: AttendanceRecord[];
+        assessments?: SavedAssessmentSession[];
+        hrAccounts?: HrAccountCredential[];
+        error?: string;
+      }>('/api/admin/hydrate-from-sheet', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          employees: parsedEmployees,
+          attendanceLogs: parsedAttendance,
+          assessments: parsedAssessments,
+          hrAccounts: parsedAccounts,
+          replaceMissing,
+        }),
+      });
+
+      if (!res.ok || !res.json) {
+        throw new Error(res.json?.error || 'Gagal memuat 4 tab Google Sheet Admin ke portal.');
       }
+
+      if (Array.isArray(res.json.employees)) setEmployees(res.json.employees);
+      if (Array.isArray(res.json.attendanceLogs)) setAttendanceLogs(res.json.attendanceLogs);
+      if (Array.isArray(res.json.assessments)) setAssessments(res.json.assessments);
+      if (Array.isArray(res.json.hrAccounts)) setHrAccounts(res.json.hrAccounts);
+      initialLoadDoneRef.current = true;
     },
-    [isAdminSession, employees.length, uid, workspaceOwnerUid, getAuthHeaders, loadWorkspaceData]
+    [isAdminSession, uid, workspaceOwnerUid, getAuthHeaders, syncParsedAccountsFromSheet]
   );
 
   const handlePullFromSheets = useCallback(async (): Promise<LiveSheetSnapshot | null> => {
@@ -690,7 +802,7 @@ function PortalShell() {
         await syncParsedAccountsFromSheet(snap.akunRows);
       }
       if (snap.pegawaiRows.length > 1 && employees.length === 0) {
-        await importEmployeesFromSheetIfEmpty(snap.pegawaiRows);
+        await hydrateAllTabsFromSnapshot(snap, false);
       }
       return snap;
     } finally {
@@ -700,7 +812,7 @@ function PortalShell() {
     accessToken,
     workspaceConfig?.spreadsheetId,
     syncParsedAccountsFromSheet,
-    importEmployeesFromSheetIfEmpty,
+    hydrateAllTabsFromSnapshot,
     employees.length,
   ]);
 
@@ -736,7 +848,7 @@ function PortalShell() {
               await syncParsedAccountsFromSheet(snap.akunRows);
             }
             if (snap.pegawaiRows.length > 1 && employees.length === 0) {
-              await importEmployeesFromSheetIfEmpty(snap.pegawaiRows);
+              await hydrateAllTabsFromSnapshot(snap, false);
             }
           }
         }
@@ -754,7 +866,7 @@ function PortalShell() {
     workspaceConfig,
     saveWorkspaceConfig,
     syncParsedAccountsFromSheet,
-    importEmployeesFromSheetIfEmpty,
+    hydrateAllTabsFromSnapshot,
     employees.length,
   ]);
 
@@ -764,7 +876,10 @@ function PortalShell() {
       !isAdminSession ||
       !accessToken ||
       !workspaceConfig?.spreadsheetId ||
-      !workspaceConfig.autoPullEnabled
+      !workspaceConfig.autoPullEnabled ||
+      hasPendingSync ||
+      sheetSyncing ||
+      terminalLockedMode
     ) {
       return;
     }
@@ -779,6 +894,9 @@ function PortalShell() {
     accessToken,
     workspaceConfig?.spreadsheetId,
     workspaceConfig?.autoPullEnabled,
+    hasPendingSync,
+    sheetSyncing,
+    terminalLockedMode,
     handlePullFromSheets,
   ]);
 
@@ -852,7 +970,9 @@ function PortalShell() {
       !workspaceConfig.autoPullEnabled ||
       !driveAutoSyncConfirmed ||
       !hasPendingSync ||
-      sheetSyncing
+      sheetSyncing ||
+      terminalLockedMode ||
+      !initialLoadDoneRef.current
     ) {
       return;
     }
@@ -868,6 +988,7 @@ function PortalShell() {
     driveAutoSyncConfirmed,
     hasPendingSync,
     sheetSyncing,
+    terminalLockedMode,
     runBackgroundDriveSync,
   ]);
 
@@ -1025,7 +1146,7 @@ function PortalShell() {
             }
             let effectiveEmployees = employees;
             if (existingSnap.pegawaiRows.length > 1 && employees.length === 0) {
-              await importEmployeesFromSheetIfEmpty(existingSnap.pegawaiRows);
+              await hydrateAllTabsFromSnapshot(existingSnap, false);
               effectiveEmployees = parsePegawaiRowsToEmployees(
                 existingSnap.pegawaiRows,
                 uid || workspaceOwnerUid || 'admin_primary'
@@ -1059,7 +1180,7 @@ function PortalShell() {
       assessments,
       hrAccounts,
       syncParsedAccountsFromSheet,
-      importEmployeesFromSheetIfEmpty,
+      hydrateAllTabsFromSnapshot,
       saveWorkspaceConfig,
     ]
   );
@@ -1163,11 +1284,13 @@ function PortalShell() {
     }
   };
 
-  const handleLogoutAll = async () => {
+  const performSessionClear = useCallback(async () => {
     const hadFirebaseUser = Boolean(firebaseUser);
     clearPortalSession();
     setActiveSection('dashboard');
     setAdminLoginModalOpen(false);
+    setAdminOverridePassword('');
+    setAdminOverrideError(null);
     setActionError(null);
     setAuthError(null);
     setAssessments([]);
@@ -1181,6 +1304,62 @@ function PortalShell() {
       await firebaseLogout();
     }
     await loadPublicTerminalData();
+  }, [firebaseUser, clearPortalSession, loadPublicTerminalData]);
+
+  const handleLogoutAll = async () => {
+    if (!isAdminSession) {
+      setAdminOverrideError(null);
+      setAdminLoginModalOpen(true);
+      return;
+    }
+    await performSessionClear();
+  };
+
+  const handleAdminAuthorizedLogout = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAdminOverrideError(null);
+    setAdminOverrideBusy(true);
+    try {
+      const res = await safeFetchJson<{ ok?: boolean; error?: string }>(
+        '/api/auth/admin-logout-override',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            username: adminOverrideUsername.trim() || 'admin',
+            password: adminOverridePassword,
+          }),
+        }
+      );
+      if (!res.ok || !res.json?.ok) {
+        throw new Error(res.json?.error || 'Password Admin tidak valid.');
+      }
+      await performSessionClear();
+    } catch (err) {
+      setAdminOverrideError(
+        err instanceof Error ? err.message : 'Gagal memverifikasi otorisasi Admin.'
+      );
+    } finally {
+      setAdminOverrideBusy(false);
+    }
+  };
+
+  const handleResetAllSessions = async () => {
+    if (!isAdminSession) {
+      throw new Error('Hanya Admin yang dapat mereset seluruh sesi aktif.');
+    }
+    const headers = await getAuthHeaders(true);
+    const res = await safeFetchJson<{ ok?: boolean; error?: string }>(
+      '/api/admin/reset-all-sessions',
+      {
+        method: 'POST',
+        headers,
+      }
+    );
+    if (!res.ok) {
+      throw new Error(res.json?.error || 'Gagal mereset semua sesi aktif.');
+    }
+    await performSessionClear();
   };
 
   // Admin-only HR Account Management (PostgreSQL)
@@ -1601,7 +1780,26 @@ function PortalShell() {
     setWorkspaceConfig(res.json.workspaceConfig);
   };
 
-  if (!authReady) {
+  const handleHydrateFromSheetReplace = async () => {
+    if (!isAdminSession) {
+      throw new Error('Hanya Admin yang dapat memuat penuh database dari Google Sheet.');
+    }
+    const token = getAccessToken() || accessToken;
+    if (!token || !workspaceConfig?.spreadsheetId) {
+      throw new Error('Hubungkan Google Drive Admin dan tautkan Spreadsheet terlebih dahulu.');
+    }
+    setSheetSyncing(true);
+    try {
+      const snap = await pullSpreadsheetLiveData(workspaceConfig.spreadsheetId, token);
+      setLiveSnapshot(snap);
+      await hydrateAllTabsFromSnapshot(snap, true);
+      setHasPendingSync(false);
+    } finally {
+      setSheetSyncing(false);
+    }
+  };
+
+  if (!authReady || sessionChecking) {
     return (
       <div className="min-h-screen bg-[#F8F7F4] dark:bg-[#0D1117] flex items-center justify-center p-6">
         <div className="bg-white dark:bg-[#161B22] border-2 border-[#111113] dark:border-[#3B4659] shadow-[6px_6px_0px_#111113] dark:shadow-[6px_6px_0px_#000000] px-6 py-5 flex items-center gap-4">
@@ -1611,7 +1809,7 @@ function PortalShell() {
             className="w-10 h-10 rounded-full object-contain shrink-0"
           />
           <span className="font-mono text-xs uppercase tracking-widest text-[#111113] dark:text-[#F3F1EC]">
-            Memuat portal kepegawaian...
+            Memeriksa sesi portal...
           </span>
         </div>
       </div>
@@ -1663,14 +1861,16 @@ function PortalShell() {
                   >
                     Kembali ke Portal
                   </button>
-                  <button
-                    type="button"
-                    onClick={handleLogoutAll}
-                    className="min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#1E2530] text-[#b91c1c] dark:text-red-400 font-display uppercase tracking-wider text-xs font-bold hover:bg-[#b91c1c] hover:text-white transition-colors cursor-pointer"
-                  >
-                    <LogOut className="w-3.5 h-3.5" />
-                    Logout
-                  </button>
+                  {isAdminSession && (
+                    <button
+                      type="button"
+                      onClick={handleLogoutAll}
+                      className="min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#1E2530] text-[#b91c1c] dark:text-red-400 font-display uppercase tracking-wider text-xs font-bold hover:bg-[#b91c1c] hover:text-white transition-colors cursor-pointer"
+                    >
+                      <LogOut className="w-3.5 h-3.5" />
+                      Logout
+                    </button>
+                  )}
                 </>
               )}
             </div>
@@ -1767,14 +1967,60 @@ function PortalShell() {
                     >
                       Kembali ke Portal SDM
                     </button>
-                    <button
-                      type="button"
-                      onClick={handleLogoutAll}
-                      className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 py-3 px-4 border border-[#111113] dark:border-[#3B4659] bg-transparent font-display uppercase tracking-wider text-xs font-bold text-[#b91c1c] dark:text-red-400 hover:bg-[#b91c1c] hover:text-white transition-colors cursor-pointer"
-                    >
-                      <LogOut className="w-3.5 h-3.5" />
-                      Logout Sesi Sekarang
-                    </button>
+
+                    {isAdminSession ? (
+                      <button
+                        type="button"
+                        onClick={handleLogoutAll}
+                        className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 py-3 px-4 border border-[#111113] dark:border-[#3B4659] bg-transparent font-display uppercase tracking-wider text-xs font-bold text-[#b91c1c] dark:text-red-400 hover:bg-[#b91c1c] hover:text-white transition-colors cursor-pointer"
+                      >
+                        <LogOut className="w-3.5 h-3.5" />
+                        Logout Sesi Sekarang
+                      </button>
+                    ) : (
+                      <form
+                        onSubmit={handleAdminAuthorizedLogout}
+                        className="p-4 bg-[#F8F7F4] dark:bg-[#1E2530] border border-[#111113] dark:border-[#3B4659] space-y-3"
+                      >
+                        <div className="flex items-center gap-2 text-xs font-display uppercase tracking-wider font-bold text-[#9a3412] dark:text-[#fb923c]">
+                          <Lock className="w-3.5 h-3.5 shrink-0" />
+                          <span>Sesi HR Terkunci · Logout Hanya Admin</span>
+                        </div>
+                        <p className="text-[11px] text-[#111113]/75 dark:text-[#F3F1EC]/75 leading-relaxed">
+                          Staf HR tidak dapat melakukan logout mandiri. Masukkan kredensial Administrator untuk mengotorisasi logout di perangkat ini.
+                        </p>
+                        {adminOverrideError && (
+                          <div className="p-2.5 bg-red-50 dark:bg-red-950/50 border border-[#b91c1c] text-[11px] font-mono text-[#991b1b] dark:text-red-300">
+                            {adminOverrideError}
+                          </div>
+                        )}
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <input
+                            type="text"
+                            value={adminOverrideUsername}
+                            onChange={(e) => setAdminOverrideUsername(e.target.value)}
+                            placeholder="Username Admin (admin)"
+                            className="min-h-[40px] px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-xs text-[#111113] dark:text-[#F3F1EC]"
+                          />
+                          <input
+                            type="password"
+                            value={adminOverridePassword}
+                            onChange={(e) => setAdminOverridePassword(e.target.value)}
+                            placeholder="Password Admin"
+                            required
+                            className="min-h-[40px] px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-xs text-[#111113] dark:text-[#F3F1EC]"
+                          />
+                        </div>
+                        <button
+                          type="submit"
+                          disabled={adminOverrideBusy}
+                          className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 py-2.5 px-4 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#161B22] text-[#b91c1c] dark:text-red-400 font-display uppercase tracking-wider text-xs font-bold hover:bg-[#b91c1c] hover:text-white transition-colors cursor-pointer disabled:opacity-50"
+                        >
+                          <LogOut className="w-3.5 h-3.5" />
+                          {adminOverrideBusy ? 'Memverifikasi Admin...' : 'Verifikasi Admin & Logout'}
+                        </button>
+                      </form>
+                    )}
                   </div>
                 </div>
               ) : (
@@ -2055,14 +2301,21 @@ function PortalShell() {
             Mode Absensi Goverment
           </button>
 
-          <button
-            type="button"
-            onClick={handleLogoutAll}
-            className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#161B22] text-[#b91c1c] dark:text-red-400 font-display uppercase tracking-wider text-xs font-bold hover:bg-[#b91c1c] hover:text-white transition-colors cursor-pointer"
-          >
-            <LogOut className="w-3.5 h-3.5" />
-            Logout
-          </button>
+          {isAdminSession ? (
+            <button
+              type="button"
+              onClick={handleLogoutAll}
+              className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#161B22] text-[#b91c1c] dark:text-red-400 font-display uppercase tracking-wider text-xs font-bold hover:bg-[#b91c1c] hover:text-white transition-colors cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              Logout
+            </button>
+          ) : (
+            <div className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 border border-[#111113]/25 dark:border-[#3B4659] bg-white/70 dark:bg-[#161B22] text-[#111113]/65 dark:text-[#F3F1EC]/65 font-mono uppercase tracking-wider text-[10px] font-bold">
+              <Lock className="w-3 h-3 shrink-0" />
+              <span>Logout Khusus Admin</span>
+            </div>
+          )}
         </div>
       </aside>
 
@@ -2154,14 +2407,21 @@ function PortalShell() {
                 <Lock className="w-3.5 h-3.5" />
                 Mode Absensi Goverment
               </button>
-              <button
-                type="button"
-                onClick={handleLogoutAll}
-                className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#161B22] text-[#b91c1c] dark:text-red-400 font-display uppercase tracking-wider text-xs font-bold cursor-pointer"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                Logout
-              </button>
+              {isAdminSession ? (
+                <button
+                  type="button"
+                  onClick={handleLogoutAll}
+                  className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#161B22] text-[#b91c1c] dark:text-red-400 font-display uppercase tracking-wider text-xs font-bold cursor-pointer"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  Logout
+                </button>
+              ) : (
+                <div className="w-full min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3 py-2 border border-[#111113]/25 dark:border-[#3B4659] bg-white/70 dark:bg-[#161B22] text-[#111113]/65 dark:text-[#F3F1EC]/65 font-mono uppercase tracking-wider text-[10px] font-bold">
+                  <Lock className="w-3 h-3 shrink-0" />
+                  <span>Logout Khusus Admin</span>
+                </div>
+              )}
             </div>
           </aside>
         </div>
@@ -2255,15 +2515,17 @@ function PortalShell() {
               </>
             )}
 
-            <button
-              type="button"
-              onClick={handleLogoutAll}
-              title="Logout dari akun saat ini"
-              className="hidden sm:inline-flex min-h-[36px] items-center gap-1.5 px-3 py-1.5 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#1E2530] text-[#b91c1c] dark:text-red-400 font-display uppercase tracking-wider text-xs font-bold hover:bg-[#b91c1c] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              <span>Logout</span>
-            </button>
+            {isAdminSession && (
+              <button
+                type="button"
+                onClick={handleLogoutAll}
+                title="Logout dari akun Admin saat ini"
+                className="hidden sm:inline-flex min-h-[36px] items-center gap-1.5 px-3 py-1.5 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#1E2530] text-[#b91c1c] dark:text-red-400 font-display uppercase tracking-wider text-xs font-bold hover:bg-[#b91c1c] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span>Logout</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -2391,6 +2653,7 @@ function PortalShell() {
                   onAttachCustomSpreadsheet={handleAttachCustomSpreadsheet}
                   onPushAllToSheets={() => requestPushAllToSheets()}
                   onPullFromSheets={handlePullFromSheets}
+                  onHydrateFromSheetReplace={handleHydrateFromSheetReplace}
                   onToggleAutoPull={handleToggleAutoPull}
                   onApplyEmployeeUpdatesFromSheet={handleApplyEmployeeUpdatesFromSheet}
                   onSaveInlineEmployeeAndPush={handleSaveInlineEmployeeAndPush}
@@ -2398,6 +2661,7 @@ function PortalShell() {
                   onToggleHrAccountActive={handleToggleHrAccountActive}
                   onDeleteHrAccount={handleDeleteHrAccount}
                   onChangeAdminPassword={handleChangeAdminPassword}
+                  onResetAllSessions={handleResetAllSessions}
                 />
               )}
 

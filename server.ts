@@ -6,6 +6,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import type { SavedAssessmentSession } from './src/components/AssessmentView.tsx';
 import {
   applySheetEmployeeFieldUpdates,
   batchImportEmployees,
@@ -17,9 +18,12 @@ import {
   DomainError,
   findHrAccountByUsername,
   getPublicTerminalSnapshot,
+  getSessionEpoch,
   getWorkspaceConfigRecord,
   getWorkspaceSnapshot,
+  hydrateFromGoogleSheetTransactional,
   listHrAccounts,
+  rotateSessionEpoch,
   saveAssessmentTransactional,
   saveWorkspaceConfigRecord,
   setHrAccountActiveStatus,
@@ -35,6 +39,7 @@ import {
 } from './src/middleware/auth.ts';
 import type {
   AttendanceMethod,
+  AttendanceRecord,
   CompetencyScores,
   DepartmentId,
   DISCProfileResult,
@@ -50,7 +55,9 @@ const PORT = Number(process.env.PORT || 3000);
 const realtimeBus = new EventEmitter();
 realtimeBus.setMaxListeners(200);
 
-function broadcastChange(scope: 'attendance' | 'employees' | 'assessments' | 'admin' | 'all') {
+function broadcastChange(
+  scope: 'attendance' | 'employees' | 'assessments' | 'admin' | 'session_reset' | 'all'
+) {
   realtimeBus.emit('change', {
     scope,
     at: new Date().toISOString(),
@@ -109,7 +116,12 @@ async function startServer() {
   app.use(express.json({ limit: '25mb' }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, database: 'postgresql' });
+    res.json({
+      ok: true,
+      database: 'postgresql',
+      runtime: 'node',
+      realtime: 'sse',
+    });
   });
 
   // Real-time Server-Sent Events stream across all cities & sessions
@@ -216,6 +228,7 @@ async function startServer() {
         ownerUid: 'admin_primary',
       });
 
+      const ver = await getSessionEpoch();
       const user = {
         id: 'admin_primary',
         username: 'admin',
@@ -227,6 +240,7 @@ async function startServer() {
         username: user.username,
         displayName: user.displayName,
         role: user.role,
+        ver,
       });
       broadcastChange('admin');
       res.json({ token, user });
@@ -250,6 +264,8 @@ async function startServer() {
         res.status(400).json({ error: 'Password wajib diisi.' });
         return;
       }
+
+      const ver = await getSessionEpoch();
 
       if (loginType === 'admin') {
         const envPasscode = (process.env.ADMIN_PASSCODE || '').trim();
@@ -289,6 +305,7 @@ async function startServer() {
           username: user.username,
           displayName: user.displayName,
           role: 'admin',
+          ver,
         });
         res.json({ token, user });
         return;
@@ -322,10 +339,50 @@ async function startServer() {
         username: user.username,
         displayName: user.displayName,
         role: 'hr',
+        ver,
       });
       res.json({ token, user, workspaceOwnerUid: matchedHr.ownerUid });
     } catch (error) {
       handleRouteError(res, error, 'Gagal login ke portal.');
+    }
+  });
+
+  // Verify Admin credentials before allowing logout on a locked HR terminal/session
+  app.post('/api/auth/admin-logout-override', async (req, res) => {
+    try {
+      const body = req.body as { username?: string; password?: string };
+      const username = typeof body?.username === 'string' && body.username.trim()
+        ? body.username.trim()
+        : 'admin';
+      const password = typeof body?.password === 'string' ? body.password : '';
+      if (!password) {
+        res.status(400).json({ error: 'Password Admin wajib diisi untuk logout.' });
+        return;
+      }
+
+      const envPasscode = (process.env.ADMIN_PASSCODE || '').trim();
+      let authorized = false;
+      if (envPasscode) {
+        authorized = verifyEnvPasscode(password, envPasscode);
+      } else {
+        const lookup = await findHrAccountByUsername(username);
+        if (
+          lookup &&
+          lookup.active &&
+          lookup.role === 'admin' &&
+          verifyScryptHash(password, lookup.passwordHash)
+        ) {
+          authorized = true;
+        }
+      }
+
+      if (!authorized) {
+        res.status(401).json({ error: 'Otorisasi Admin ditolak. Password Admin tidak sesuai.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (error) {
+      handleRouteError(res, error, 'Gagal memverifikasi otorisasi Admin.');
     }
   });
 
@@ -523,6 +580,53 @@ async function startServer() {
       res.json({ workspaceConfig: updated });
     } catch (error) {
       handleRouteError(res, error, 'Gagal mengubah pengaturan sinkron otomatis.');
+    }
+  });
+
+  app.post('/api/admin/reset-all-sessions', requireAdmin, async (_req, res) => {
+    try {
+      const nextEpoch = await rotateSessionEpoch();
+      broadcastChange('session_reset');
+      res.json({ ok: true, sessionEpoch: nextEpoch });
+    } catch (error) {
+      handleRouteError(res, error, 'Gagal mereset seluruh sesi aktif.');
+    }
+  });
+
+  app.post('/api/admin/hydrate-from-sheet', requireAdmin, async (req: AuthRequest, res) => {
+    try {
+      const body = req.body as {
+        employees?: EmployeeRecord[];
+        attendanceLogs?: AttendanceRecord[];
+        assessments?: SavedAssessmentSession[];
+        hrAccounts?: HrAccountCredential[];
+        replaceMissing?: boolean;
+      };
+      if (!Array.isArray(body?.employees)) {
+        res.status(400).json({ error: 'Data Pegawai dari Google Sheet tidak valid.' });
+        return;
+      }
+      const ownerUid = req.user?.uid || req.session?.sub || 'admin_primary';
+      await hydrateFromGoogleSheetTransactional({
+        employees: body.employees,
+        attendanceLogs: Array.isArray(body.attendanceLogs) ? body.attendanceLogs : undefined,
+        assessments: Array.isArray(body.assessments) ? body.assessments : undefined,
+        hrAccounts: Array.isArray(body.hrAccounts) ? body.hrAccounts : undefined,
+        replaceMissing: Boolean(body.replaceMissing),
+        ownerUid,
+      });
+      const [workspaceSnap, hrList] = await Promise.all([
+        getWorkspaceSnapshot(),
+        listHrAccounts(),
+      ]);
+      broadcastChange('all');
+      res.json({
+        ok: true,
+        ...workspaceSnap,
+        hrAccounts: hrList,
+      });
+    } catch (error) {
+      handleRouteError(res, error, 'Gagal menyinkronkan data Google Sheet Admin ke portal.');
     }
   });
 
