@@ -35,22 +35,22 @@ export class ErrorBoundary extends React.Component<
       }
 
       return (
-        <div className="min-h-screen bg-[#F8F7F4] flex items-center justify-center p-6">
-          <div className="max-w-lg w-full bg-white border-2 border-[#111113] shadow-[8px_8px_0px_#111113] p-8">
+        <div className="min-h-screen bg-[#F8F7F4] dark:bg-[#0D1117] flex items-center justify-center p-4 sm:p-6">
+          <div className="max-w-lg w-full bg-white dark:bg-[#161B22] border-2 border-[#111113] dark:border-[#3B4659] shadow-[8px_8px_0px_#111113] dark:shadow-[8px_8px_0px_#000000] p-6 sm:p-8">
             <div className="flex items-start gap-3">
               <AlertTriangle className="w-5 h-5 text-[#d35400] shrink-0 mt-1" />
               <div className="space-y-2">
                 <div className="v1-label">Peringatan Sistem</div>
-                <h2 className="text-xl font-bold text-[#111113]">
+                <h2 className="text-xl font-bold text-[#111113] dark:text-[#F3F1EC]">
                   Gangguan Sistem Terdeteksi
                 </h2>
-                <p className="text-sm text-[#111113]/80 leading-relaxed break-words">
+                <p className="text-sm text-[#111113]/80 dark:text-[#F3F1EC]/80 leading-relaxed break-words">
                   {friendlyMessage}
                 </p>
                 <button
                   type="button"
                   onClick={() => window.location.reload()}
-                  className="mt-4 inline-flex items-center gap-2 px-4 py-2.5 bg-[#111113] text-[#F8F7F4] font-display uppercase tracking-wider text-xs font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer"
+                  className="mt-4 min-h-[44px] inline-flex items-center gap-2 px-4 py-2.5 bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white font-display uppercase tracking-wider text-xs font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
                   Muat Ulang Halaman

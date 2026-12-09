@@ -850,6 +850,12 @@ async function startServer() {
 
     const now = new Date();
     const nowIso = now.toISOString();
+    const dateStr = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Jakarta',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(now);
     const logId = `att_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const newLog: Record<string, unknown> = {
       id: logId,
@@ -861,7 +867,7 @@ async function startServer() {
           ? emp.departmentId
           : null,
       rankId: String(emp.rankId ?? 'intern'),
-      date: nowIso.slice(0, 10),
+      date: dateStr,
       clockInIso: nowIso,
       clockOutIso: null,
       durationHours: 0,
@@ -1255,6 +1261,7 @@ async function startServer() {
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
+        allowedHosts: true,
         hmr: process.env.DISABLE_HMR !== 'true',
       },
       appType: 'spa',

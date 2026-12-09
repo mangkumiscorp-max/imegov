@@ -22,12 +22,13 @@ import {
   FileSpreadsheet,
   GitBranch,
   KeyRound,
-  Landmark,
   LayoutDashboard,
   Lock,
   LogOut,
   Menu,
+  Moon,
   RefreshCw,
+  Sun,
   Users,
   X,
 } from 'lucide-react';
@@ -91,6 +92,7 @@ import {
   safeFetchJson,
   verifyScryptHashClient,
 } from './utils/portalAuth';
+import { getIndonesiaDateString } from './utils/indonesiaTime';
 import { User } from 'firebase/auth';
 
 type ActiveSection =
@@ -102,7 +104,6 @@ type ActiveSection =
   | 'drive_db'
   | 'handbook';
 
-type LoginPortalTab = 'admin_hr' | 'tap_id';
 type CredentialLoginTab = 'admin' | 'hr';
 
 interface AuthServerStatus {
@@ -169,6 +170,7 @@ const STORAGE_KEYS = {
   portalSyncKey: 'sa_hr_portal_sync_key',
   workspaceOwnerUid: 'sa_hr_workspace_owner_uid',
   terminalLocked: 'sa_hr_terminal_locked',
+  theme: 'sa_hr_theme',
 } as const;
 
 function readStoredString(key: string): string | null {
@@ -214,8 +216,8 @@ function PortalShell() {
     hrAccountCount: 0,
   });
 
-  // Login UI state
-  const [loginTab, setLoginTab] = useState<LoginPortalTab>('admin_hr');
+  // Login UI state (Admin/HR Login opens inside popup modal from bottom button)
+  const [adminLoginModalOpen, setAdminLoginModalOpen] = useState(false);
   const [credTab, setCredTab] = useState<CredentialLoginTab>('admin');
   const [loginUsername, setLoginUsername] = useState('admin');
   const [loginPassword, setLoginPassword] = useState('');
@@ -230,6 +232,41 @@ function PortalShell() {
   const [activeSection, setActiveSection] = useState<ActiveSection>('dashboard');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [selectedCareerEmployeeId, setSelectedCareerEmployeeId] = useState<string | null>(null);
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    if (typeof document !== 'undefined' && document.documentElement.classList.contains('dark')) {
+      return 'dark';
+    }
+    return readStoredString(STORAGE_KEYS.theme) === 'dark' ? 'dark' : 'light';
+  });
+
+  useEffect(() => {
+    const root = document.documentElement;
+    root.classList.toggle('dark', theme === 'dark');
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.theme, theme);
+    } catch {
+      // ignore storage errors
+    }
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) {
+      meta.setAttribute('content', theme === 'dark' ? '#0D1117' : '#F8F7F4');
+    }
+  }, [theme]);
+
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  }, []);
+
+  useEffect(() => {
+    if (!adminLoginModalOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !signingIn) {
+        setAdminLoginModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [adminLoginModalOpen, signingIn]);
 
   // Raw Firestore & Mirror streams
   const [rawEmployees, setRawEmployees] = useState<EmployeeRecord[]>([]);
@@ -463,6 +500,16 @@ function PortalShell() {
   }, [rawOfficialAttendance, rawPublicAttendance]);
 
   const assessments = rawAssessments;
+
+  const onDutyCount = useMemo(() => {
+    const activeIds = new Set<string>();
+    for (const log of attendanceLogs) {
+      if (log.status === 'on_duty' && log.employeeId) {
+        activeIds.add(log.employeeId);
+      }
+    }
+    return activeIds.size;
+  }, [attendanceLogs]);
 
   const navItems = useMemo(() => {
     return ALL_NAV_ITEMS.filter((item) => !item.adminOnly || isAdminSession);
@@ -1757,6 +1804,8 @@ function PortalShell() {
         setAuthStatus((prev) => ({ ...prev, adminClaimed: true }));
         setClaimPassword('');
         setClaimConfirm('');
+        setAdminLoginModalOpen(false);
+        setTerminalLockedMode(false);
         return;
       }
 
@@ -1774,6 +1823,8 @@ function PortalShell() {
       }
       setClaimPassword('');
       setClaimConfirm('');
+      setAdminLoginModalOpen(false);
+      setTerminalLockedMode(false);
       await fetchAuthStatus();
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Gagal klaim Admin.');
@@ -1848,6 +1899,7 @@ function PortalShell() {
 
       setHrFirestoreFallback(false);
       setLoginPassword('');
+      setAdminLoginModalOpen(false);
       setTerminalLockedMode(false);
       setActiveSection('dashboard');
     } catch (err) {
@@ -1880,7 +1932,7 @@ function PortalShell() {
     const hadFirebaseUser = Boolean(firebaseUser) || sessionUser?.role === 'admin';
     clearPortalSession();
     setActiveSection('dashboard');
-    setLoginTab('admin_hr');
+    setAdminLoginModalOpen(false);
     setActionError(null);
     setAuthError(null);
     setRawEmployees([]);
@@ -2512,7 +2564,7 @@ function PortalShell() {
 
     const now = new Date();
     const nowIso = now.toISOString();
-    const dateStr = nowIso.slice(0, 10);
+    const dateStr = getIndonesiaDateString(now);
     const targetOwnerUid = uid || employee.ownerUid || workspaceOwnerUid || 'workspace_mirror';
     const isAuthenticatedOperational = Boolean(sessionUser) && canUseDirectFirestore && !terminalLockedMode;
 
@@ -2820,317 +2872,351 @@ function PortalShell() {
 
   if (!authReady) {
     return (
-      <div className="min-h-screen bg-[#F8F7F4] flex items-center justify-center p-6">
-        <div className="bg-white border-2 border-[#111113] shadow-[6px_6px_0px_#111113] px-6 py-4 font-mono text-xs uppercase tracking-widest text-[#111113]">
-          Memuat portal kepegawaian...
+      <div className="min-h-screen bg-[#F8F7F4] dark:bg-[#0D1117] flex items-center justify-center p-6">
+        <div className="bg-white dark:bg-[#161B22] border-2 border-[#111113] dark:border-[#3B4659] shadow-[6px_6px_0px_#111113] dark:shadow-[6px_6px_0px_#000000] px-6 py-5 flex items-center gap-4">
+          <img
+            src="/assets/aistudio/logo_gov_95abdaf7.png"
+            alt="Logo Pemerintah San Andreas"
+            className="w-10 h-10 rounded-full object-contain shrink-0"
+          />
+          <span className="font-mono text-xs uppercase tracking-widest text-[#111113] dark:text-[#F3F1EC]">
+            Memuat portal kepegawaian...
+          </span>
         </div>
       </div>
     );
   }
 
-  // Dual-Mode Gate: Admin/HR Portal requires Login, while Employees can Tap ID Attendance even when Admin is logged out
+  // Dual-Mode Gate: Initial screen goes straight to Absensi Goverment; Admin/HR Login opens via bottom popup button
   if (!sessionUser || terminalLockedMode) {
     const showAdminFirstClaim =
       credTab === 'admin' && !authStatus.adminClaimed && !authStatus.hasEnvAdminPasscode;
 
     return (
-      <div className="min-h-screen bg-[#F8F7F4] py-8 px-4 sm:px-6 flex flex-col justify-center">
-        {loginTab === 'admin_hr' ? (
-          <div className="w-full max-w-[500px] mx-auto bg-white border-2 border-[#111113] shadow-[8px_8px_0px_#111113] p-8">
-            {/* Variation 1 Underlined Monospace Nav Tabs */}
-            <div className="flex flex-wrap items-center justify-between gap-3 mb-7">
-              <div className="flex items-center gap-5">
-                <button
-                  type="button"
-                  onClick={() => setLoginTab('admin_hr')}
-                  className="font-mono text-[11px] uppercase tracking-[0.12em] font-bold underline underline-offset-4 decoration-2 decoration-[#d35400] text-[#111113] cursor-pointer whitespace-nowrap"
-                >
-                  {sessionUser ? 'Status Sesi' : 'Admin Login'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setLoginTab('tap_id')}
-                  className="font-mono text-[11px] uppercase tracking-[0.12em] underline underline-offset-4 text-[#111113]/45 hover:text-[#111113] transition-opacity cursor-pointer whitespace-nowrap"
-                >
-                  Absensi Goverment
-                </button>
-              </div>
-
-              {sessionUser && (
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setTerminalLockedMode(false)}
-                    className="px-2.5 py-1 bg-[#111113] text-[#F8F7F4] font-display uppercase tracking-wider text-[11px] font-bold hover:bg-[#d35400] cursor-pointer"
-                  >
-                    Portal
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleLogoutAll}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 border border-[#111113] text-[#b91c1c] font-display uppercase tracking-wider text-[11px] font-bold hover:bg-[#b91c1c] hover:text-white cursor-pointer"
-                  >
-                    <LogOut className="w-3 h-3" />
-                    Logout
-                  </button>
-                </div>
-              )}
-            </div>
-
-            <h1 className="text-[2rem] leading-[0.95] font-bold text-[#111113] tracking-[-0.04em]">
-              Portal SDM &amp;
-              <br />
-              Absensi Goverment
-            </h1>
-            <div className="v1-label mt-2">Pemerintah San Andreas</div>
-
-            <hr className="my-6 border border-[#111113]" />
-
-            {sessionUser ? (
-              <div className="space-y-4">
-                <div className="p-4 bg-[#F8F7F4] border border-[#111113] text-xs space-y-1">
-                  <div className="v1-label">Sesi Aktif</div>
-                  <div className="font-bold text-[#111113] text-sm">
-                    {sessionUser.displayName} ({sessionUser.role.toUpperCase()})
-                  </div>
-                  <div className="font-mono text-[#111113]/70">@{sessionUser.username}</div>
-                </div>
-                <div className="space-y-2.5">
-                  <button
-                    type="button"
-                    onClick={() => setTerminalLockedMode(false)}
-                    className="w-full py-3.5 px-4 bg-[#111113] text-[#F8F7F4] font-display uppercase tracking-wider text-sm font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer"
-                  >
-                    Kembali ke Portal SDM
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleLogoutAll}
-                    className="w-full inline-flex items-center justify-center gap-2 py-3 px-4 border border-[#111113] bg-transparent font-display uppercase tracking-wider text-xs font-bold text-[#b91c1c] hover:bg-[#b91c1c] hover:text-white transition-colors cursor-pointer"
-                  >
-                    <LogOut className="w-3.5 h-3.5" />
-                    Logout Sesi Sekarang
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="space-y-5">
-                {/* Role Switch: Admin vs HR */}
-                <div className="grid grid-cols-2 border border-[#111113] text-xs">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setCredTab('admin');
-                      setLoginUsername('admin');
-                      setAuthError(null);
-                    }}
-                    className={`py-2.5 px-3 font-mono text-[11px] uppercase tracking-wider font-bold transition-colors cursor-pointer ${
-                      credTab === 'admin'
-                        ? 'bg-[#111113] text-[#F8F7F4]'
-                        : 'bg-white text-[#111113]/65 hover:text-[#111113]'
-                    }`}
-                  >
-                    Admin (Full)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setCredTab('hr');
-                      setLoginUsername('');
-                      setAuthError(null);
-                    }}
-                    className={`py-2.5 px-3 font-mono text-[11px] uppercase tracking-wider font-bold border-l border-[#111113] transition-colors cursor-pointer ${
-                      credTab === 'hr'
-                        ? 'bg-[#111113] text-[#F8F7F4]'
-                        : 'bg-white text-[#111113]/65 hover:text-[#111113]'
-                    }`}
-                  >
-                    Staf HR
-                  </button>
-                </div>
-
-                {showAdminFirstClaim ? (
-                  <form onSubmit={handleClaimAdmin} className="space-y-4">
-                    <div className="space-y-1">
-                      <div className="v1-label inline-flex items-center gap-1.5 text-[#d35400]">
-                        <KeyRound className="w-3.5 h-3.5" />
-                        Setup Awal Administrator
-                      </div>
-                      <h2 className="text-lg font-bold text-[#111113]">
-                        Buat Password Admin Pertama Kali
-                      </h2>
-                      <p className="text-xs text-[#111113]/70 leading-relaxed">
-                        Tetapkan password Admin untuk membuka akses database Google Drive dan mengelola akun staf HR.
-                      </p>
-                    </div>
-
-                    {authError && (
-                      <div className="p-3 bg-red-50 border border-[#b91c1c] text-xs font-mono text-[#991b1b]">
-                        {authError}
-                      </div>
-                    )}
-
-                    <div className="space-y-3">
-                      <div>
-                        <label className="v1-label block mb-1">
-                          Password Admin Baru (Min. 8 Karakter)
-                        </label>
-                        <input
-                          type="password"
-                          value={claimPassword}
-                          onChange={(e) => setClaimPassword(e.target.value)}
-                          placeholder="••••••••"
-                          className="w-full p-3 border border-[#111113] bg-white font-mono text-sm text-[#111113]"
-                          required
-                        />
-                      </div>
-                      <div>
-                        <label className="v1-label block mb-1">
-                          Konfirmasi Password Admin
-                        </label>
-                        <input
-                          type="password"
-                          value={claimConfirm}
-                          onChange={(e) => setClaimConfirm(e.target.value)}
-                          placeholder="••••••••"
-                          className="w-full p-3 border border-[#111113] bg-white font-mono text-sm text-[#111113]"
-                          required
-                        />
-                      </div>
-                    </div>
-
-                    <button
-                      type="submit"
-                      disabled={signingIn}
-                      className="w-full py-3.5 px-4 bg-[#111113] text-[#F8F7F4] font-display uppercase tracking-wider text-sm font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer disabled:opacity-50"
-                    >
-                      {signingIn ? 'Mengaktifkan...' : 'Simpan & Masuk sebagai Admin'}
-                    </button>
-                  </form>
-                ) : (
-                  <form onSubmit={handlePasswordLogin} className="space-y-4">
-                    {authError && (
-                      <div className="p-3 bg-red-50 border border-[#b91c1c] text-xs font-mono text-[#991b1b]">
-                        {authError}
-                      </div>
-                    )}
-
-                    <div>
-                      <label className="v1-label block mb-1">
-                        {credTab === 'admin' ? 'Username Admin' : 'Username HR'}
-                      </label>
-                      <input
-                        type="text"
-                        value={loginUsername}
-                        onChange={(e) => setLoginUsername(e.target.value)}
-                        placeholder={credTab === 'admin' ? 'admin' : 'hr.sarah'}
-                        className="w-full p-3 border border-[#111113] bg-white font-mono text-sm text-[#111113]"
-                        required={credTab === 'hr'}
-                      />
-                    </div>
-
-                    <div>
-                      <label className="v1-label block mb-1">Password</label>
-                      <input
-                        type="password"
-                        value={loginPassword}
-                        onChange={(e) => setLoginPassword(e.target.value)}
-                        placeholder="••••••••"
-                        className="w-full p-3 border border-[#111113] bg-white font-mono text-sm text-[#111113]"
-                        required
-                      />
-                    </div>
-
-                    <button
-                      type="submit"
-                      disabled={signingIn}
-                      className="w-full py-3.5 px-4 bg-[#111113] text-[#F8F7F4] font-display uppercase tracking-wider text-sm font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer disabled:opacity-50"
-                    >
-                      {signingIn
-                        ? 'Memverifikasi...'
-                        : credTab === 'admin'
-                        ? 'Masuk sebagai Admin'
-                        : 'Masuk sebagai HR'}
-                    </button>
-
-                    {credTab === 'admin' && !firebaseUser && (
-                      <div className="pt-2">
-                        <GoogleSignInButton
-                          onClick={handleConnectGoogleDrive}
-                          disabled={signingIn}
-                          label="Hubungkan Google Drive"
-                        />
-                      </div>
-                    )}
-
-                    {credTab === 'admin' && firebaseUser && (
-                      <div className="p-3 bg-[#F8F7F4] border border-[#111113] font-mono text-[11px] text-[#111113]">
-                        DRIVE ADMIN TERHUBUNG: <strong>{firebaseUser.email}</strong>
-                      </div>
-                    )}
-                  </form>
-                )}
-              </div>
-            )}
-          </div>
-        ) : (
-          <div className="max-w-5xl w-full mx-auto space-y-6">
-            {/* Variation 1 Header Strip for Tap ID Terminal Mode */}
-            <div className="bg-white border-2 border-[#111113] shadow-[8px_8px_0px_#111113] p-6 flex flex-wrap items-center justify-between gap-4">
-              <div>
-                <div className="flex items-center gap-5 mb-3">
-                  <button
-                    type="button"
-                    onClick={() => setLoginTab('admin_hr')}
-                    className="font-mono text-[11px] uppercase tracking-[0.12em] underline underline-offset-4 text-[#111113]/50 hover:text-[#111113] cursor-pointer whitespace-nowrap"
-                  >
-                    {sessionUser ? 'Status Sesi' : 'Admin Login'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setLoginTab('tap_id')}
-                    className="font-mono text-[11px] uppercase tracking-[0.12em] font-bold underline underline-offset-4 decoration-2 decoration-[#d35400] text-[#111113] cursor-pointer whitespace-nowrap"
-                  >
-                    Absensi Goverment
-                  </button>
-                </div>
-                <h1 className="text-2xl sm:text-3xl font-bold text-[#111113] leading-none">
+      <div className="min-h-screen bg-[#F8F7F4] dark:bg-[#0D1117] py-5 sm:py-8 px-3.5 sm:px-6 flex flex-col justify-between">
+        <div className="max-w-5xl w-full mx-auto space-y-5 sm:space-y-6">
+          {/* Header Strip — Direct Absensi Goverment */}
+          <div className="bg-white dark:bg-[#161B22] border-2 border-[#111113] dark:border-[#3B4659] shadow-[6px_6px_0px_#111113] sm:shadow-[8px_8px_0px_#111113] dark:shadow-[6px_6px_0px_#000000] p-4 sm:p-6 flex flex-wrap items-center justify-between gap-4">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-3.5">
+                <img
+                  src="/assets/aistudio/logo_gov_95abdaf7.png"
+                  alt="Logo Pemerintah San Andreas"
+                  className="w-11 h-11 sm:w-12 sm:h-12 rounded-full object-contain shrink-0"
+                />
+                <h1 className="text-2xl sm:text-3xl font-bold text-[#111113] dark:text-[#F3F1EC] leading-none">
                   Absensi Goverment
                 </h1>
-                <div className="v1-label mt-1.5">
-                  Pemerintah San Andreas · Presensi Real-Time Tanpa Login Admin
-                </div>
               </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={toggleTheme}
+                aria-label={theme === 'dark' ? 'Aktifkan Mode Terang' : 'Aktifkan Mode Malam'}
+                className="min-h-[44px] min-w-[44px] px-3 inline-flex items-center justify-center gap-1.5 border border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#1E2530] text-[#111113] dark:text-[#F3F1EC] hover:bg-[#111113] hover:text-[#F8F7F4] dark:hover:bg-[#ea6c1f] dark:hover:text-white transition-colors cursor-pointer"
+              >
+                {theme === 'dark' ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4" />}
+                <span className="font-mono text-[11px] uppercase font-bold hidden sm:inline">
+                  {theme === 'dark' ? 'Terang' : 'Malam'}
+                </span>
+              </button>
 
               {sessionUser && (
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <>
                   <button
                     type="button"
                     onClick={() => setTerminalLockedMode(false)}
-                    className="px-4 py-2.5 bg-[#111113] text-[#F8F7F4] font-display uppercase tracking-wider text-xs font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer"
+                    className="min-h-[44px] px-4 py-2 bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white font-display uppercase tracking-wider text-xs font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer"
                   >
                     Kembali ke Portal
                   </button>
                   <button
                     type="button"
                     onClick={handleLogoutAll}
-                    className="inline-flex items-center gap-1.5 px-4 py-2.5 border border-[#111113] bg-white text-[#b91c1c] font-display uppercase tracking-wider text-xs font-bold hover:bg-[#b91c1c] hover:text-white transition-colors cursor-pointer"
+                    className="min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#1E2530] text-[#b91c1c] dark:text-red-400 font-display uppercase tracking-wider text-xs font-bold hover:bg-[#b91c1c] hover:text-white transition-colors cursor-pointer"
                   >
                     <LogOut className="w-3.5 h-3.5" />
                     Logout
                   </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          <TapIdAttendanceView
+            employees={employees}
+            attendanceLogs={attendanceLogs}
+            stationAuthenticated={true}
+            onClockIn={handleClockIn}
+            onClockOut={handleClockOut}
+            onSwitchToAdminLogin={() => setAdminLoginModalOpen(true)}
+          />
+        </div>
+
+        {/* Bottom Admin / HR Login Trigger */}
+        <footer className="max-w-5xl w-full mx-auto mt-6 pt-4 border-t-2 border-[#111113]/20 dark:border-[#3B4659] flex flex-wrap items-center justify-between gap-3">
+          <div className="font-mono text-[11px] uppercase tracking-wider text-[#111113]/60 dark:text-[#F3F1EC]/60">
+            Pemerintah San Andreas · Terminal Presensi Resmi
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              setAuthError(null);
+              setAdminLoginModalOpen(true);
+            }}
+            className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 border-2 border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#161B22] shadow-[4px_4px_0px_#111113] dark:shadow-[4px_4px_0px_#000000] font-display uppercase tracking-wider text-xs font-bold text-[#111113] dark:text-[#F3F1EC] hover:bg-[#111113] hover:text-[#F8F7F4] dark:hover:bg-[#ea6c1f] dark:hover:text-white transition-colors cursor-pointer"
+          >
+            <KeyRound className="w-4 h-4 text-[#d35400] dark:text-[#fb923c]" />
+            {sessionUser ? 'Status Sesi & Portal Admin' : 'Admin / HR Login'}
+          </button>
+        </footer>
+
+        {/* Popup Modal: Admin / HR Login */}
+        {adminLoginModalOpen && (
+          <div className="fixed inset-0 z-50 bg-[#111113]/70 dark:bg-black/80 backdrop-blur-xs overflow-y-auto flex items-start sm:items-center justify-center p-3.5 sm:p-6">
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="admin-login-popup-title"
+              className="w-full max-w-[500px] my-auto bg-white dark:bg-[#161B22] border-2 border-[#111113] dark:border-[#3B4659] shadow-[8px_8px_0px_#111113] dark:shadow-[8px_8px_0px_#000000] p-5 sm:p-7"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-3.5 min-w-0">
+                  <img
+                    src="/assets/aistudio/logo_gov_95abdaf7.png"
+                    alt="Logo Pemerintah San Andreas"
+                    className="w-12 h-12 rounded-full object-contain shrink-0"
+                  />
+                  <div className="min-w-0">
+                    <div className="v1-label">Pemerintah San Andreas</div>
+                    <h2
+                      id="admin-login-popup-title"
+                      className="text-xl sm:text-2xl font-bold text-[#111113] dark:text-[#F3F1EC] leading-tight"
+                    >
+                      {sessionUser ? 'Status Sesi Portal' : 'Admin & HR Login'}
+                    </h2>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={signingIn}
+                  onClick={() => setAdminLoginModalOpen(false)}
+                  aria-label="Tutup popup login"
+                  className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center border border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#1E2530] text-[#111113] dark:text-[#F3F1EC] hover:bg-[#111113] hover:text-[#F8F7F4] dark:hover:bg-[#ea6c1f] dark:hover:text-white transition-colors cursor-pointer shrink-0 disabled:opacity-50"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <hr className="my-5 border border-[#111113] dark:border-[#3B4659]" />
+
+              {sessionUser ? (
+                <div className="space-y-4">
+                  <div className="p-4 bg-[#F8F7F4] dark:bg-[#1E2530] border border-[#111113] dark:border-[#3B4659] text-xs space-y-1">
+                    <div className="v1-label">Sesi Aktif</div>
+                    <div className="font-bold text-[#111113] dark:text-[#F3F1EC] text-sm">
+                      {sessionUser.displayName} ({sessionUser.role.toUpperCase()})
+                    </div>
+                    <div className="font-mono text-[#111113]/70 dark:text-[#F3F1EC]/70">
+                      @{sessionUser.username}
+                    </div>
+                  </div>
+                  <div className="space-y-2.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAdminLoginModalOpen(false);
+                        setTerminalLockedMode(false);
+                      }}
+                      className="w-full min-h-[44px] py-3 px-4 bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white font-display uppercase tracking-wider text-sm font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer"
+                    >
+                      Kembali ke Portal SDM
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleLogoutAll}
+                      className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 py-3 px-4 border border-[#111113] dark:border-[#3B4659] bg-transparent font-display uppercase tracking-wider text-xs font-bold text-[#b91c1c] dark:text-red-400 hover:bg-[#b91c1c] hover:text-white transition-colors cursor-pointer"
+                    >
+                      <LogOut className="w-3.5 h-3.5" />
+                      Logout Sesi Sekarang
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-5">
+                  {/* Role Switch: Admin vs HR */}
+                  <div className="grid grid-cols-2 border border-[#111113] dark:border-[#3B4659] text-xs">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCredTab('admin');
+                        setLoginUsername('admin');
+                        setAuthError(null);
+                      }}
+                      className={`min-h-[44px] py-2.5 px-3 font-mono text-[11px] uppercase tracking-wider font-bold transition-colors cursor-pointer ${
+                        credTab === 'admin'
+                          ? 'bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white'
+                          : 'bg-white dark:bg-[#161B22] text-[#111113]/70 dark:text-[#F3F1EC]/70 hover:text-[#111113] dark:hover:text-[#F3F1EC]'
+                      }`}
+                    >
+                      Admin (Full)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCredTab('hr');
+                        setLoginUsername('');
+                        setAuthError(null);
+                      }}
+                      className={`min-h-[44px] py-2.5 px-3 font-mono text-[11px] uppercase tracking-wider font-bold border-l border-[#111113] dark:border-[#3B4659] transition-colors cursor-pointer ${
+                        credTab === 'hr'
+                          ? 'bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white'
+                          : 'bg-white dark:bg-[#161B22] text-[#111113]/70 dark:text-[#F3F1EC]/70 hover:text-[#111113] dark:hover:text-[#F3F1EC]'
+                      }`}
+                    >
+                      Staf HR
+                    </button>
+                  </div>
+
+                  {showAdminFirstClaim ? (
+                    <form onSubmit={handleClaimAdmin} className="space-y-4">
+                      <div className="space-y-1">
+                        <div className="v1-label inline-flex items-center gap-1.5 text-[#d35400] dark:text-[#fb923c]">
+                          <KeyRound className="w-3.5 h-3.5" />
+                          Setup Awal Administrator
+                        </div>
+                        <h3 className="text-lg font-bold text-[#111113] dark:text-[#F3F1EC]">
+                          Buat Password Admin Pertama Kali
+                        </h3>
+                        <p className="text-xs text-[#111113]/70 dark:text-[#F3F1EC]/75 leading-relaxed">
+                          Tetapkan password Admin untuk membuka akses database Google Drive dan mengelola akun staf HR.
+                        </p>
+                      </div>
+
+                      {authError && (
+                        <div className="p-3 bg-red-50 dark:bg-red-950/50 border border-[#b91c1c] dark:border-red-700 text-xs font-mono text-[#991b1b] dark:text-red-300">
+                          {authError}
+                        </div>
+                      )}
+
+                      <div className="space-y-3">
+                        <div>
+                          <label className="v1-label block mb-1">
+                            Password Admin Baru (Min. 8 Karakter)
+                          </label>
+                          <input
+                            type="password"
+                            value={claimPassword}
+                            onChange={(e) => setClaimPassword(e.target.value)}
+                            placeholder="••••••••"
+                            className="w-full min-h-[44px] p-3 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-sm text-[#111113] dark:text-[#F3F1EC]"
+                            required
+                          />
+                        </div>
+                        <div>
+                          <label className="v1-label block mb-1">
+                            Konfirmasi Password Admin
+                          </label>
+                          <input
+                            type="password"
+                            value={claimConfirm}
+                            onChange={(e) => setClaimConfirm(e.target.value)}
+                            placeholder="••••••••"
+                            className="w-full min-h-[44px] p-3 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-sm text-[#111113] dark:text-[#F3F1EC]"
+                            required
+                          />
+                        </div>
+                      </div>
+
+                      <button
+                        type="submit"
+                        disabled={signingIn}
+                        className="w-full min-h-[46px] py-3 px-4 bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white font-display uppercase tracking-wider text-sm font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        {signingIn ? 'Mengaktifkan...' : 'Simpan & Masuk sebagai Admin'}
+                      </button>
+                    </form>
+                  ) : (
+                    <form onSubmit={handlePasswordLogin} className="space-y-4">
+                      {authError && (
+                        <div className="p-3 bg-red-50 dark:bg-red-950/50 border border-[#b91c1c] dark:border-red-700 text-xs font-mono text-[#991b1b] dark:text-red-300">
+                          {authError}
+                        </div>
+                      )}
+
+                      <div>
+                        <label className="v1-label block mb-1">
+                          {credTab === 'admin' ? 'Username Admin' : 'Username HR'}
+                        </label>
+                        <input
+                          type="text"
+                          value={loginUsername}
+                          onChange={(e) => setLoginUsername(e.target.value)}
+                          placeholder={credTab === 'admin' ? 'admin' : 'hr.sarah'}
+                          className="w-full min-h-[44px] p-3 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-sm text-[#111113] dark:text-[#F3F1EC]"
+                          required={credTab === 'hr'}
+                        />
+                      </div>
+
+                      <div>
+                        <label className="v1-label block mb-1">Password</label>
+                        <input
+                          type="password"
+                          value={loginPassword}
+                          onChange={(e) => setLoginPassword(e.target.value)}
+                          placeholder="••••••••"
+                          className="w-full min-h-[44px] p-3 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-sm text-[#111113] dark:text-[#F3F1EC]"
+                          required
+                        />
+                      </div>
+
+                      <button
+                        type="submit"
+                        disabled={signingIn}
+                        className="w-full min-h-[46px] py-3 px-4 bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white font-display uppercase tracking-wider text-sm font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        {signingIn
+                          ? 'Memverifikasi...'
+                          : credTab === 'admin'
+                          ? 'Masuk sebagai Admin'
+                          : 'Masuk sebagai HR'}
+                      </button>
+
+                      {credTab === 'admin' && !firebaseUser && (
+                        <div className="pt-2">
+                          <GoogleSignInButton
+                            onClick={handleConnectGoogleDrive}
+                            disabled={signingIn}
+                            label="Hubungkan Google Drive"
+                          />
+                        </div>
+                      )}
+
+                      {credTab === 'admin' && firebaseUser && (
+                        <div className="p-3 bg-[#F8F7F4] dark:bg-[#1E2530] border border-[#111113] dark:border-[#3B4659] font-mono text-[11px] text-[#111113] dark:text-[#F3F1EC] break-all">
+                          DRIVE ADMIN TERHUBUNG: <strong>{firebaseUser.email}</strong>
+                        </div>
+                      )}
+                    </form>
+                  )}
+
+                  <div className="pt-2 border-t border-[#111113]/15 dark:border-[#3B4659]">
+                    <button
+                      type="button"
+                      disabled={signingIn}
+                      onClick={() => setAdminLoginModalOpen(false)}
+                      className="w-full min-h-[44px] py-2.5 px-4 border border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#1E2530] font-display uppercase tracking-wider text-xs font-bold text-[#111113] dark:text-[#F3F1EC] hover:bg-[#111113] hover:text-[#F8F7F4] dark:hover:bg-[#0D1117] transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      Tutup &amp; Kembali ke Absensi
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
-
-            <TapIdAttendanceView
-              employees={employees}
-              attendanceLogs={attendanceLogs}
-              stationAuthenticated={true}
-              onClockIn={handleClockIn}
-              onClockOut={handleClockOut}
-              onSwitchToAdminLogin={() => setLoginTab('admin_hr')}
-            />
           </div>
         )}
 
@@ -3149,25 +3235,29 @@ function PortalShell() {
     ? diffPegawaiRowsWithEmployees(liveSnapshot.pegawaiRows, employees).length
     : 0;
 
+  const mobilePrimaryTabs: ActiveSection[] = ['dashboard', 'attendance', 'assessment', 'employees'];
+
   return (
-    <div className="min-h-screen bg-[#F8F7F4] text-[#111113] flex">
+    <div className="min-h-screen bg-[#F8F7F4] dark:bg-[#0D1117] text-[#111113] dark:text-[#F3F1EC] flex flex-col lg:flex-row">
       {/* Sidebar Desktop */}
-      <aside className="hidden lg:flex lg:w-64 lg:flex-col bg-white border-r-2 border-[#111113] shrink-0">
-        <div className="h-16 px-5 border-b-2 border-[#111113] flex items-center gap-3">
-          <div className="w-8 h-8 bg-[#111113] text-[#F8F7F4] flex items-center justify-center shrink-0">
-            <Landmark className="w-4 h-4" />
-          </div>
+      <aside className="hidden lg:flex lg:w-64 lg:flex-col bg-white dark:bg-[#161B22] border-r-2 border-[#111113] dark:border-[#3B4659] shrink-0 sticky top-0 h-screen">
+        <div className="h-16 px-4 border-b-2 border-[#111113] dark:border-[#3B4659] flex items-center gap-3">
+          <img
+            src="/assets/aistudio/logo_gov_95abdaf7.png"
+            alt="Logo Pemerintah San Andreas"
+            className="w-9 h-9 rounded-full object-contain shrink-0"
+          />
           <div className="min-w-0">
-            <div className="font-display uppercase text-sm font-bold text-[#111113] tracking-tight truncate">
+            <div className="font-display uppercase text-sm font-bold text-[#111113] dark:text-[#F3F1EC] tracking-tight truncate">
               Portal SDM San Andreas
             </div>
-            <div className="font-mono text-[10px] uppercase tracking-[0.12em] text-[#d35400] truncate">
+            <div className="font-mono text-[10px] uppercase tracking-[0.12em] text-[#d35400] dark:text-[#fb923c] truncate">
               {isAdminSession ? 'Administrator' : 'Staf HR'}
             </div>
           </div>
         </div>
 
-        <nav className="flex-1 p-3 space-y-1.5">
+        <nav className="flex-1 p-3 space-y-1.5 overflow-y-auto">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeSection === item.id;
@@ -3178,8 +3268,8 @@ function PortalShell() {
                 onClick={() => setActiveSection(item.id)}
                 className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 text-left transition-all cursor-pointer ${
                   active
-                    ? 'bg-[#111113] text-[#F8F7F4] shadow-[3px_3px_0px_#d35400]'
-                    : 'text-[#111113]/80 border border-transparent hover:border-[#111113] hover:bg-[#F8F7F4] hover:text-[#111113]'
+                    ? 'bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white shadow-[3px_3px_0px_#d35400] dark:shadow-[3px_3px_0px_#000000]'
+                    : 'text-[#111113]/80 dark:text-[#F3F1EC]/80 border border-transparent hover:border-[#111113] dark:hover:border-[#3B4659] hover:bg-[#F8F7F4] dark:hover:bg-[#1E2530] hover:text-[#111113] dark:hover:text-[#F3F1EC]'
                 }`}
               >
                 <span className="flex items-center gap-3 min-w-0">
@@ -3189,11 +3279,7 @@ function PortalShell() {
                   </span>
                 </span>
                 {item.id === 'drive_db' && (hasPendingSync || sheetDiffCount > 0) && (
-                  <span
-                    className={`px-1.5 py-0.5 font-mono text-[10px] font-bold shrink-0 ${
-                      active ? 'bg-[#d35400] text-white' : 'bg-[#d35400] text-white'
-                    }`}
-                  >
+                  <span className="px-1.5 py-0.5 font-mono text-[10px] font-bold shrink-0 bg-[#d35400] text-white">
                     {sheetDiffCount > 0 ? sheetDiffCount : '!'}
                   </span>
                 )}
@@ -3202,16 +3288,16 @@ function PortalShell() {
           })}
         </nav>
 
-        <div className="p-4 border-t-2 border-[#111113] space-y-2.5 bg-[#F8F7F4]">
-          <div className="text-xs pb-1 border-b border-[#111113]/20">
-            <div className="font-bold text-[#111113] truncate">
+        <div className="p-4 border-t-2 border-[#111113] dark:border-[#3B4659] space-y-2.5 bg-[#F8F7F4] dark:bg-[#0D1117]">
+          <div className="text-xs pb-1 border-b border-[#111113]/20 dark:border-[#3B4659]">
+            <div className="font-bold text-[#111113] dark:text-[#F3F1EC] truncate">
               {sessionUser.displayName}
             </div>
-            <div className="font-mono text-[11px] text-[#111113]/65 truncate">
+            <div className="font-mono text-[11px] text-[#111113]/65 dark:text-[#F3F1EC]/65 truncate">
               @{sessionUser.username} · {sessionUser.role.toUpperCase()}
             </div>
             {isAdminSession && firebaseUser?.email && (
-              <div className="font-mono text-[10px] text-emerald-800 truncate mt-0.5">
+              <div className="font-mono text-[10px] text-emerald-800 dark:text-emerald-400 truncate mt-0.5">
                 DRIVE: {firebaseUser.email}
               </div>
             )}
@@ -3219,11 +3305,20 @@ function PortalShell() {
 
           <button
             type="button"
+            onClick={toggleTheme}
+            className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 bg-white dark:bg-[#161B22] border border-[#111113] dark:border-[#3B4659] font-display uppercase tracking-wider text-xs font-bold text-[#111113] dark:text-[#F3F1EC] hover:bg-[#111113] hover:text-[#F8F7F4] dark:hover:bg-[#1E2530] transition-colors cursor-pointer"
+          >
+            {theme === 'dark' ? <Sun className="w-3.5 h-3.5 text-amber-400" /> : <Moon className="w-3.5 h-3.5" />}
+            {theme === 'dark' ? 'Mode Terang' : 'Mode Malam'}
+          </button>
+
+          <button
+            type="button"
             onClick={() => {
-              setLoginTab('tap_id');
+              setAdminLoginModalOpen(false);
               setTerminalLockedMode(true);
             }}
-            className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 bg-white border border-[#111113] font-display uppercase tracking-wider text-xs font-bold text-[#111113] hover:bg-[#111113] hover:text-[#F8F7F4] transition-colors cursor-pointer"
+            className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 bg-white dark:bg-[#161B22] border border-[#111113] dark:border-[#3B4659] font-display uppercase tracking-wider text-xs font-bold text-[#111113] dark:text-[#F3F1EC] hover:bg-[#111113] hover:text-[#F8F7F4] dark:hover:bg-[#1E2530] transition-colors cursor-pointer"
           >
             <Lock className="w-3.5 h-3.5" />
             Mode Absensi Goverment
@@ -3232,7 +3327,7 @@ function PortalShell() {
           <button
             type="button"
             onClick={handleLogoutAll}
-            className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 border border-[#111113] bg-white text-[#b91c1c] font-display uppercase tracking-wider text-xs font-bold hover:bg-[#b91c1c] hover:text-white transition-colors cursor-pointer"
+            className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#161B22] text-[#b91c1c] dark:text-red-400 font-display uppercase tracking-wider text-xs font-bold hover:bg-[#b91c1c] hover:text-white transition-colors cursor-pointer"
           >
             <LogOut className="w-3.5 h-3.5" />
             Logout
@@ -3244,23 +3339,31 @@ function PortalShell() {
       {mobileNavOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
           <div
-            className="fixed inset-0 bg-[#111113]/60"
+            className="fixed inset-0 bg-[#111113]/65 dark:bg-black/75 backdrop-blur-xs"
             onClick={() => setMobileNavOpen(false)}
           />
-          <aside className="relative w-64 bg-white h-full border-r-2 border-[#111113] flex flex-col z-10">
-            <div className="h-16 px-5 border-b-2 border-[#111113] flex items-center justify-between">
-              <span className="font-display uppercase text-sm font-bold text-[#111113]">
-                Portal SDM San Andreas
-              </span>
+          <aside className="relative w-72 max-w-[85vw] bg-white dark:bg-[#161B22] h-full border-r-2 border-[#111113] dark:border-[#3B4659] flex flex-col z-10">
+            <div className="h-14 px-4 border-b-2 border-[#111113] dark:border-[#3B4659] flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <img
+                  src="/assets/aistudio/logo_gov_95abdaf7.png"
+                  alt="Logo Pemerintah San Andreas"
+                  className="w-8 h-8 rounded-full object-contain shrink-0"
+                />
+                <span className="font-display uppercase text-sm font-bold text-[#111113] dark:text-[#F3F1EC] truncate">
+                  Portal SDM San Andreas
+                </span>
+              </div>
               <button
                 type="button"
                 onClick={() => setMobileNavOpen(false)}
-                className="text-[#111113]"
+                aria-label="Tutup menu"
+                className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center text-[#111113] dark:text-[#F3F1EC] cursor-pointer"
               >
-                <X className="w-4 h-4" />
+                <X className="w-5 h-5" />
               </button>
             </div>
-            <nav className="flex-1 p-3 space-y-1.5">
+            <nav className="flex-1 p-3 space-y-1.5 overflow-y-auto">
               {navItems.map((item) => {
                 const Icon = item.icon;
                 const active = activeSection === item.id;
@@ -3272,27 +3375,50 @@ function PortalShell() {
                       setActiveSection(item.id);
                       setMobileNavOpen(false);
                     }}
-                    className={`w-full flex items-center gap-3 px-3 py-2.5 font-display uppercase tracking-wider text-xs font-bold ${
+                    className={`w-full min-h-[44px] flex items-center justify-between gap-3 px-3 py-2.5 font-display uppercase tracking-wider text-xs font-bold cursor-pointer ${
                       active
-                        ? 'bg-[#111113] text-[#F8F7F4] shadow-[3px_3px_0px_#d35400]'
-                        : 'text-[#111113]/80 hover:bg-[#F8F7F4]'
+                        ? 'bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white shadow-[3px_3px_0px_#d35400] dark:shadow-[3px_3px_0px_#000000]'
+                        : 'text-[#111113]/80 dark:text-[#F3F1EC]/85 hover:bg-[#F8F7F4] dark:hover:bg-[#1E2530]'
                     }`}
                   >
-                    <Icon className="w-4 h-4" />
-                    <span>{item.label}</span>
+                    <span className="flex items-center gap-3 min-w-0">
+                      <Icon className="w-4 h-4 shrink-0" />
+                      <span className="truncate">{item.label}</span>
+                    </span>
+                    {item.id === 'drive_db' && (hasPendingSync || sheetDiffCount > 0) && (
+                      <span className="px-1.5 py-0.5 font-mono text-[10px] font-bold shrink-0 bg-[#d35400] text-white">
+                        {sheetDiffCount > 0 ? sheetDiffCount : '!'}
+                      </span>
+                    )}
                   </button>
                 );
               })}
             </nav>
-            <div className="p-4 border-t-2 border-[#111113] space-y-2 bg-[#F8F7F4]">
+            <div className="p-4 border-t-2 border-[#111113] dark:border-[#3B4659] space-y-2.5 bg-[#F8F7F4] dark:bg-[#0D1117]">
+              <div className="text-xs pb-1 border-b border-[#111113]/20 dark:border-[#3B4659]">
+                <div className="font-bold text-[#111113] dark:text-[#F3F1EC] truncate">
+                  {sessionUser.displayName}
+                </div>
+                <div className="font-mono text-[11px] text-[#111113]/65 dark:text-[#F3F1EC]/65 truncate">
+                  @{sessionUser.username} · {sessionUser.role.toUpperCase()}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={toggleTheme}
+                className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-3 py-2 bg-white dark:bg-[#161B22] border border-[#111113] dark:border-[#3B4659] font-display uppercase tracking-wider text-xs font-bold text-[#111113] dark:text-[#F3F1EC] cursor-pointer"
+              >
+                {theme === 'dark' ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4" />}
+                {theme === 'dark' ? 'Mode Terang' : 'Mode Malam'}
+              </button>
               <button
                 type="button"
                 onClick={() => {
                   setMobileNavOpen(false);
-                  setLoginTab('tap_id');
+                  setAdminLoginModalOpen(false);
                   setTerminalLockedMode(true);
                 }}
-                className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 bg-white border border-[#111113] font-display uppercase tracking-wider text-xs font-bold text-[#111113]"
+                className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-3 py-2 bg-white dark:bg-[#161B22] border border-[#111113] dark:border-[#3B4659] font-display uppercase tracking-wider text-xs font-bold text-[#111113] dark:text-[#F3F1EC] cursor-pointer"
               >
                 <Lock className="w-3.5 h-3.5" />
                 Mode Absensi Goverment
@@ -3300,7 +3426,7 @@ function PortalShell() {
               <button
                 type="button"
                 onClick={handleLogoutAll}
-                className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 border border-[#111113] bg-white text-[#b91c1c] font-display uppercase tracking-wider text-xs font-bold"
+                className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#161B22] text-[#b91c1c] dark:text-red-400 font-display uppercase tracking-wider text-xs font-bold cursor-pointer"
               >
                 <LogOut className="w-3.5 h-3.5" />
                 Logout
@@ -3313,22 +3439,54 @@ function PortalShell() {
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0">
         {/* Top Header */}
-        <header className="h-16 bg-white border-b-2 border-[#111113] px-4 sm:px-6 flex items-center justify-between gap-4 shrink-0">
-          <div className="flex items-center gap-3 min-w-0">
-            <button
-              type="button"
-              onClick={() => setMobileNavOpen(true)}
-              className="lg:hidden p-2 border border-[#111113] text-[#111113] hover:bg-[#111113] hover:text-[#F8F7F4]"
-            >
-              <Menu className="w-4 h-4" />
-            </button>
-            <div className="font-mono text-[11px] uppercase tracking-[0.1em] text-[#111113]/60 truncate">
-              Pemerintah San Andreas <span className="mx-1.5 text-[#d35400] font-bold">/</span>{' '}
-              <span className="font-bold text-[#111113]">{currentNav.breadcrumb}</span>
+        <header className="sticky top-0 z-30 h-14 lg:h-16 bg-white dark:bg-[#161B22] border-b-2 border-[#111113] dark:border-[#3B4659] px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-4 shrink-0">
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+            <img
+              src="/assets/aistudio/logo_gov_95abdaf7.png"
+              alt="Logo Pemerintah San Andreas"
+              className="lg:hidden w-8 h-8 rounded-full object-contain shrink-0"
+            />
+            <div className="lg:hidden min-w-0">
+              <div className="font-display text-sm font-bold uppercase text-[#111113] dark:text-[#F3F1EC] truncate leading-tight">
+                {currentNav.label}
+              </div>
+              <div className="font-mono text-[9px] uppercase tracking-wider text-[#d35400] dark:text-[#fb923c] truncate">
+                Pemprov San Andreas
+              </div>
+            </div>
+            <div className="hidden lg:block font-mono text-[11px] uppercase tracking-[0.1em] text-[#111113]/60 dark:text-[#F3F1EC]/65 truncate">
+              Pemerintah San Andreas <span className="mx-1.5 text-[#d35400] dark:text-[#fb923c] font-bold">/</span>{' '}
+              <span className="font-bold text-[#111113] dark:text-[#F3F1EC]">{currentNav.breadcrumb}</span>
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setActiveSection('dashboard')}
+              title="Jumlah pegawai yang sedang On Duty secara real-time"
+              className="min-h-[40px] sm:min-h-[36px] inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 border border-[#15803d] dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/60 text-emerald-900 dark:text-emerald-300 font-mono text-[11px] font-bold uppercase tracking-wider cursor-pointer hover:bg-emerald-100 dark:hover:bg-emerald-900/60 transition-colors whitespace-nowrap tabular-nums"
+            >
+              <span className="relative flex h-2 w-2 shrink-0">
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-500 opacity-75" />
+                <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-600" />
+              </span>
+              <span>{onDutyCount} ON DUTY</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={toggleTheme}
+              aria-label={theme === 'dark' ? 'Aktifkan Mode Terang' : 'Aktifkan Mode Malam'}
+              title={theme === 'dark' ? 'Mode Terang' : 'Mode Malam'}
+              className="min-h-[40px] min-w-[40px] sm:min-h-[36px] sm:px-2.5 inline-flex items-center justify-center gap-1.5 border border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#1E2530] text-[#111113] dark:text-[#F3F1EC] hover:bg-[#111113] hover:text-[#F8F7F4] dark:hover:bg-[#ea6c1f] dark:hover:text-white transition-colors cursor-pointer"
+            >
+              {theme === 'dark' ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4" />}
+              <span className="hidden md:inline font-mono text-[10px] font-bold uppercase tracking-wider">
+                {theme === 'dark' ? 'Terang' : 'Malam'}
+              </span>
+            </button>
+
             {isAdminSession && (
               <>
                 {accessToken && workspaceConfig ? (
@@ -3336,10 +3494,10 @@ function PortalShell() {
                     type="button"
                     disabled={sheetSyncing}
                     onClick={() => requestPushAllToSheets()}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#111113] font-display uppercase tracking-wider text-xs font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap transition-colors ${
+                    className={`min-h-[40px] sm:min-h-[36px] inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 border border-[#111113] dark:border-[#3B4659] font-display uppercase tracking-wider text-xs font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap transition-colors ${
                       !driveAutoSyncConfirmed || hasPendingSync
                         ? 'bg-[#d35400] text-white hover:bg-[#111113]'
-                        : 'bg-white text-[#111113] hover:bg-[#111113] hover:text-[#F8F7F4]'
+                        : 'bg-white dark:bg-[#1E2530] text-[#111113] dark:text-[#F3F1EC] hover:bg-[#111113] hover:text-[#F8F7F4]'
                     }`}
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${sheetSyncing ? 'animate-spin' : ''}`} />
@@ -3357,7 +3515,7 @@ function PortalShell() {
                   <button
                     type="button"
                     onClick={() => setActiveSection('drive_db')}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#111113] bg-[#F8F7F4] text-[#111113] font-display uppercase tracking-wider text-xs font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+                    className="min-h-[40px] sm:min-h-[36px] inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 border border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#1E2530] text-[#111113] dark:text-[#F3F1EC] font-display uppercase tracking-wider text-xs font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
                   >
                     <FileSpreadsheet className="w-3.5 h-3.5" />
                     <span className="hidden sm:inline">Hubungkan Drive Admin</span>
@@ -3370,24 +3528,33 @@ function PortalShell() {
               type="button"
               onClick={handleLogoutAll}
               title="Logout dari akun saat ini"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#111113] bg-white text-[#b91c1c] font-display uppercase tracking-wider text-xs font-bold hover:bg-[#b91c1c] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+              className="hidden sm:inline-flex min-h-[36px] items-center gap-1.5 px-3 py-1.5 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#1E2530] text-[#b91c1c] dark:text-red-400 font-display uppercase tracking-wider text-xs font-bold hover:bg-[#b91c1c] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
             >
               <LogOut className="w-3.5 h-3.5" />
               <span>Logout</span>
             </button>
+
+            <button
+              type="button"
+              onClick={() => setMobileNavOpen(true)}
+              aria-label="Buka menu navigasi"
+              className="lg:hidden min-h-[40px] min-w-[40px] inline-flex items-center justify-center border border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#1E2530] text-[#111113] dark:text-[#F3F1EC] cursor-pointer"
+            >
+              <Menu className="w-4 h-4" />
+            </button>
           </div>
         </header>
 
-        <main className="flex-1 p-4 sm:p-6 max-w-7xl w-full mx-auto">
+        <main className="flex-1 p-3.5 sm:p-6 pb-20 lg:pb-6 max-w-7xl w-full mx-auto">
           {isAdminSession && !accessToken && activeSection !== 'drive_db' && (
-            <div className="mb-5 p-4 bg-[#111113] text-[#F8F7F4] border-2 border-[#111113] shadow-[4px_4px_0px_#d35400] text-xs flex flex-wrap items-center justify-between gap-3">
-              <span className="font-mono">
+            <div className="mb-5 p-4 bg-[#111113] dark:bg-[#161B22] text-[#F8F7F4] border-2 border-[#111113] dark:border-[#ea6c1f] shadow-[4px_4px_0px_#d35400] text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <span className="font-mono leading-relaxed">
                 Hubungkan akun Google Drive Admin agar Spreadsheet &amp; kredensial HR tersinkron otomatis ke Drive.
               </span>
               <button
                 type="button"
                 onClick={handleConnectGoogleDrive}
-                className="px-4 py-2 bg-[#d35400] text-white font-display uppercase tracking-wider text-xs font-bold hover:bg-white hover:text-[#111113] transition-colors cursor-pointer whitespace-nowrap"
+                className="min-h-[44px] sm:min-h-0 px-4 py-2 bg-[#d35400] text-white font-display uppercase tracking-wider text-xs font-bold hover:bg-white hover:text-[#111113] transition-colors cursor-pointer whitespace-nowrap"
               >
                 Hubungkan Google Drive
               </button>
@@ -3395,12 +3562,12 @@ function PortalShell() {
           )}
 
           {actionError && (
-            <div className="mb-5 p-3.5 bg-red-50 border-2 border-[#b91c1c] text-xs font-mono text-[#991b1b] flex items-center justify-between gap-3">
+            <div className="mb-5 p-3.5 bg-red-50 dark:bg-red-950/50 border-2 border-[#b91c1c] dark:border-red-700 text-xs font-mono text-[#991b1b] dark:text-red-300 flex items-center justify-between gap-3">
               <span>{actionError}</span>
               <button
                 type="button"
                 onClick={() => setActionError(null)}
-                className="font-display uppercase tracking-wider font-bold underline cursor-pointer shrink-0"
+                className="min-h-[36px] px-2 font-display uppercase tracking-wider font-bold underline cursor-pointer shrink-0"
               >
                 Tutup
               </button>
@@ -3409,19 +3576,21 @@ function PortalShell() {
 
           {dataLoading ? (
             <div className="space-y-4">
-              <div className="h-24 bg-white border-2 border-[#111113] shadow-[4px_4px_0px_#111113] animate-pulse" />
-              <div className="h-64 bg-white border-2 border-[#111113] shadow-[4px_4px_0px_#111113] animate-pulse" />
+              <div className="h-24 bg-white dark:bg-[#161B22] border-2 border-[#111113] dark:border-[#3B4659] shadow-[4px_4px_0px_#111113] dark:shadow-[4px_4px_0px_#000000] animate-pulse" />
+              <div className="h-64 bg-white dark:bg-[#161B22] border-2 border-[#111113] dark:border-[#3B4659] shadow-[4px_4px_0px_#111113] dark:shadow-[4px_4px_0px_#000000] animate-pulse" />
             </div>
           ) : (
             <>
               {activeSection === 'dashboard' && (
                 <DashboardView
                   employees={employees}
+                  attendanceLogs={attendanceLogs}
                   onStartNewAssessment={() => setActiveSection('assessment')}
                   onInspectCareer={(id) => {
                     setSelectedCareerEmployeeId(id);
                     setActiveSection('career');
                   }}
+                  onOpenAttendance={() => setActiveSection('attendance')}
                 />
               )}
 
@@ -3430,6 +3599,7 @@ function PortalShell() {
                   employees={employees}
                   attendanceLogs={attendanceLogs}
                   stationAuthenticated={true}
+                  showLiveOnDutySummary={true}
                   onClockIn={handleClockIn}
                   onClockOut={handleClockOut}
                 />
@@ -3502,6 +3672,58 @@ function PortalShell() {
           )}
         </main>
       </div>
+
+      {/* Mobile Bottom Navigation Bar */}
+      <nav
+        aria-label="Navigasi Cepat Seluler"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-14 bg-white dark:bg-[#161B22] border-t-2 border-[#111113] dark:border-[#3B4659] grid grid-cols-5 pb-[env(safe-area-inset-bottom)]"
+      >
+        {mobilePrimaryTabs.map((tabId) => {
+          const item = navItems.find((n) => n.id === tabId);
+          if (!item) return null;
+          const Icon = item.icon;
+          const active = activeSection === tabId;
+          const shortLabel =
+            tabId === 'dashboard'
+              ? 'Ringkas'
+              : tabId === 'attendance'
+              ? 'Absensi'
+              : tabId === 'assessment'
+              ? 'Asesmen'
+              : 'Pegawai';
+          return (
+            <button
+              key={tabId}
+              type="button"
+              onClick={() => setActiveSection(tabId)}
+              className={`flex flex-col items-center justify-center gap-0.5 min-h-[44px] cursor-pointer transition-colors ${
+                active
+                  ? 'bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white'
+                  : 'text-[#111113]/70 dark:text-[#F3F1EC]/70 hover:bg-[#F8F7F4] dark:hover:bg-[#1E2530]'
+              }`}
+            >
+              <Icon className="w-4 h-4 shrink-0" />
+              <span className="font-mono text-[9px] font-bold uppercase tracking-wider">
+                {shortLabel}
+              </span>
+            </button>
+          );
+        })}
+        <button
+          type="button"
+          onClick={() => setMobileNavOpen(true)}
+          className={`flex flex-col items-center justify-center gap-0.5 min-h-[44px] cursor-pointer transition-colors ${
+            !mobilePrimaryTabs.includes(activeSection)
+              ? 'bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white'
+              : 'text-[#111113]/70 dark:text-[#F3F1EC]/70 hover:bg-[#F8F7F4] dark:hover:bg-[#1E2530]'
+          }`}
+        >
+          <Menu className="w-4 h-4 shrink-0" />
+          <span className="font-mono text-[9px] font-bold uppercase tracking-wider">
+            Lainnya
+          </span>
+        </button>
+      </nav>
 
       <WorkspaceConfirmModal
         request={confirmRequest}

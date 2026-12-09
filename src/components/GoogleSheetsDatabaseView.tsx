@@ -27,6 +27,11 @@ import {
 import { SavedAssessmentSession } from './AssessmentView';
 import { GoogleSignInButton } from './GoogleSignInButton';
 import {
+  formatIndonesiaDateLabel,
+  formatIndonesiaTimeShort,
+  formatIndonesiaTimeWithSeconds,
+} from '../utils/indonesiaTime';
+import {
   AttendanceRecord,
   DepartmentId,
   EmployeeRecord,
@@ -218,21 +223,21 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
   return (
     <div className="space-y-6">
       {/* Drive & Sheets Connection Header */}
-      <div className="bg-white border-2 border-[#111113] shadow-[6px_6px_0px_#111113] p-5 space-y-4">
-        <div className="flex flex-wrap items-start justify-between gap-4 border-b-2 border-[#111113] pb-4">
+      <div className="bg-white dark:bg-[#161B22] border-2 border-[#111113] dark:border-[#3B4659] shadow-[6px_6px_0px_#111113] dark:shadow-[6px_6px_0px_#000000] p-4 sm:p-5 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-4 border-b-2 border-[#111113] dark:border-[#3B4659] pb-4">
           <div className="flex items-start gap-3">
-            <div className="w-10 h-10 bg-[#111113] text-[#F8F7F4] flex items-center justify-center shrink-0">
-              <FileSpreadsheet className="w-5 h-5 text-[#d35400]" />
+            <div className="w-10 h-10 bg-[#111113] dark:bg-[#1E2530] border border-transparent dark:border-[#3B4659] text-[#F8F7F4] flex items-center justify-center shrink-0">
+              <FileSpreadsheet className="w-5 h-5 text-[#d35400] dark:text-[#fb923c]" />
             </div>
             <div>
-              <div className="inline-flex items-center gap-1.5 font-mono text-[10px] font-bold uppercase tracking-wider text-[#d35400]">
-                <Shield className="w-3.5 h-3.5 text-[#111113]" />
+              <div className="inline-flex items-center gap-1.5 font-mono text-[10px] font-bold uppercase tracking-wider text-[#d35400] dark:text-[#fb923c]">
+                <Shield className="w-3.5 h-3.5 text-[#111113] dark:text-[#F3F1EC]" />
                 Akses Terbatas Khusus Admin
               </div>
-              <h2 className="text-lg font-bold text-[#111113]">
+              <h2 className="text-lg font-bold text-[#111113] dark:text-[#F3F1EC]">
                 Database Spreadsheet &amp; Kredensial — Google Drive Admin
               </h2>
-              <p className="text-xs text-[#111113]/65 mt-0.5">
+              <p className="text-xs text-[#111113]/65 dark:text-[#F3F1EC]/65 mt-0.5">
                 Seluruh data pegawai, asesmen, absensi, serta hash password akun HR/Admin tersimpan di Google Drive Admin dan terbuka otomatis ke web.
               </p>
             </div>
@@ -244,7 +249,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                 href={workspaceConfig.spreadsheetUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 border border-[#111113] bg-white font-mono text-[11px] font-bold uppercase tracking-wider text-[#111113] hover:bg-[#111113] hover:text-[#F8F7F4] transition-colors shrink-0"
+                className="w-full sm:w-auto min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#1E2530] font-mono text-[11px] font-bold uppercase tracking-wider text-[#111113] dark:text-[#F3F1EC] hover:bg-[#111113] dark:hover:bg-[#ea6c1f] hover:text-[#F8F7F4] dark:hover:text-white transition-colors shrink-0"
               >
                 <ExternalLink className="w-3.5 h-3.5" />
                 Buka di Google Sheets
@@ -254,17 +259,17 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
 
         {/* Access Token / Spreadsheet Linking States */}
         {!accessToken ? (
-          <div className="p-4 bg-[#fff7ed] border-2 border-[#d35400] flex flex-wrap items-center justify-between gap-4">
-            <div className="space-y-1 text-xs text-[#111113] max-w-xl">
-              <div className="font-bold flex items-center gap-1.5 text-[#d35400]">
+          <div className="p-4 bg-[#fff7ed] dark:bg-amber-950/40 border-2 border-[#d35400] dark:border-amber-700 flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-1 text-xs text-[#111113] dark:text-[#F3F1EC] max-w-xl">
+              <div className="font-bold flex items-center gap-1.5 text-[#d35400] dark:text-[#fb923c]">
                 <Unplug className="w-4 h-4" />
                 Hubungkan Akun Google Drive Admin
               </div>
-              <p className="text-[#111113]/80">
+              <p className="text-[#111113]/80 dark:text-[#F3F1EC]/80">
                 Masuk dengan akun Google Admin Anda agar file Spreadsheet database di Google Drive terbuka otomatis ke web dan setiap penambahan akun/password HR tersinkron ke Drive.
               </p>
             </div>
-            <div className="w-64 shrink-0">
+            <div className="w-full sm:w-64 shrink-0">
               <GoogleSignInButton
                 onClick={onConnectGoogleWorkspace}
                 label="Hubungkan Google Drive Admin"
@@ -272,14 +277,14 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
             </div>
           </div>
         ) : !workspaceConfig ? (
-          <div className="p-4 bg-[#F8F7F4] border border-[#111113] flex flex-wrap items-center justify-between gap-4">
-            <div className="space-y-1 text-xs text-[#111113]/80 max-w-xl">
-              <div className="font-bold text-[#111113]">
+          <div className="p-4 bg-[#F8F7F4] dark:bg-[#1E2530] border border-[#111113] dark:border-[#3B4659] flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-1 text-xs text-[#111113]/80 dark:text-[#F3F1EC]/80 max-w-xl">
+              <div className="font-bold text-[#111113] dark:text-[#F3F1EC]">
                 Siapkan File Spreadsheet di Google Drive Admin
               </div>
               <p>
                 Aplikasi akan mencari atau membuat file bernama{' '}
-                <strong className="text-[#111113]">{SPREADSHEET_TITLE}</strong> dengan tab{' '}
+                <strong className="text-[#111113] dark:text-[#F3F1EC]">{SPREADSHEET_TITLE}</strong> dengan tab{' '}
                 <code className="font-mono font-bold">{TAB_PEGAWAI}</code>,{' '}
                 <code className="font-mono font-bold">{TAB_ABSENSI}</code>,{' '}
                 <code className="font-mono font-bold">{TAB_ASESMEN}</code>, dan{' '}
@@ -290,7 +295,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
               type="button"
               disabled={syncing}
               onClick={onInitializeOrAttachSpreadsheet}
-              className="px-4 py-2.5 bg-[#111113] text-[#F8F7F4] font-display uppercase tracking-wider text-xs font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer disabled:opacity-50"
+              className="w-full sm:w-auto min-h-[44px] px-4 py-2.5 bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white font-display uppercase tracking-wider text-xs font-bold hover:bg-[#d35400] dark:hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer disabled:opacity-50"
             >
               {syncing ? 'Menyiapkan...' : 'Hubungkan / Buat File Spreadsheet Drive'}
             </button>
@@ -299,24 +304,24 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">
             <div className="lg:col-span-5 space-y-1 text-xs">
               <div className="v1-label">File Google Drive Terhubung</div>
-              <div className="font-bold text-[#111113] truncate">
+              <div className="font-bold text-[#111113] dark:text-[#F3F1EC] truncate">
                 {workspaceConfig.spreadsheetTitle}
               </div>
-              <div className="font-mono text-[11px] text-[#111113]/60 truncate">
+              <div className="font-mono text-[11px] text-[#111113]/60 dark:text-[#F3F1EC]/60 truncate">
                 ID: {workspaceConfig.spreadsheetId} · Sinkron terakhir:{' '}
                 {workspaceConfig.lastSyncedAt
-                  ? new Date(workspaceConfig.lastSyncedAt).toLocaleTimeString('id-ID')
+                  ? formatIndonesiaTimeWithSeconds(workspaceConfig.lastSyncedAt)
                   : 'Baru dimuat'}
               </div>
             </div>
 
-            <div className="lg:col-span-7 flex flex-wrap items-center justify-end gap-2">
-              <label className="inline-flex items-center gap-2 px-3 py-2 border border-[#111113] bg-[#F8F7F4] font-mono text-[11px] font-bold text-[#111113] cursor-pointer">
+            <div className="lg:col-span-7 flex flex-wrap items-center justify-start lg:justify-end gap-2">
+              <label className="min-h-[44px] inline-flex items-center gap-2 px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#1E2530] font-mono text-[11px] font-bold text-[#111113] dark:text-[#F3F1EC] cursor-pointer">
                 <input
                   type="checkbox"
                   checked={workspaceConfig.autoPullEnabled}
                   onChange={(e) => onToggleAutoPull(e.target.checked)}
-                  className="w-3.5 h-3.5 accent-[#d35400]"
+                  className="w-4 h-4 accent-[#d35400]"
                 />
                 Sinkron Otomatis Real-Time
               </label>
@@ -325,7 +330,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                 type="button"
                 disabled={syncing}
                 onClick={handleManualPull}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 border border-[#111113] bg-white font-mono text-[11px] font-bold uppercase tracking-wider text-[#111113] hover:bg-[#F8F7F4] cursor-pointer disabled:opacity-50"
+                className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#1E2530] font-mono text-[11px] font-bold uppercase tracking-wider text-[#111113] dark:text-[#F3F1EC] hover:bg-[#F8F7F4] dark:hover:bg-[#0D1117] cursor-pointer disabled:opacity-50"
               >
                 <ArrowDownToLine className="w-3.5 h-3.5" />
                 Tarik dari Drive
@@ -335,10 +340,10 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                 type="button"
                 disabled={syncing}
                 onClick={onPushAllToSheets}
-                className={`inline-flex items-center gap-1.5 px-3.5 py-2 font-display uppercase tracking-wider text-xs font-bold text-white cursor-pointer disabled:opacity-50 ${
+                className={`min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 font-display uppercase tracking-wider text-xs font-bold text-white cursor-pointer disabled:opacity-50 ${
                   hasPendingSync
                     ? 'bg-[#15803d] hover:bg-[#166534]'
-                    : 'bg-[#111113] hover:bg-[#d35400]'
+                    : 'bg-[#111113] dark:bg-[#ea6c1f] hover:bg-[#d35400]'
                 }`}
               >
                 <ArrowUpFromLine className="w-3.5 h-3.5" />
@@ -349,13 +354,13 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
         )}
 
         {pullError && (
-          <div className="p-3 bg-[#fef2f2] border border-[#b91c1c] text-xs text-[#b91c1c]">
+          <div className="p-3 bg-[#fef2f2] dark:bg-red-950/50 border border-[#b91c1c] dark:border-red-700 text-xs text-[#b91c1c] dark:text-red-300">
             {pullError}
           </div>
         )}
 
         {pullNotice && (
-          <div className="p-3 bg-[#f0fdf4] border border-[#15803d] text-xs text-[#15803d] flex flex-wrap items-center justify-between gap-3">
+          <div className="p-3 bg-[#f0fdf4] dark:bg-emerald-950/50 border border-[#15803d] dark:border-emerald-700 text-xs text-[#15803d] dark:text-emerald-300 flex flex-wrap items-center justify-between gap-3">
             <span className="flex items-center gap-2 font-semibold">
               <CheckCircle2 className="w-4 h-4 shrink-0" />
               {pullNotice}
@@ -364,7 +369,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
               <button
                 type="button"
                 onClick={handleApplySheetDiffs}
-                className="px-3 py-1.5 bg-[#15803d] text-white font-mono text-[11px] font-bold uppercase tracking-wider hover:bg-[#111113] cursor-pointer"
+                className="min-h-[40px] px-3 py-1.5 bg-[#15803d] text-white font-mono text-[11px] font-bold uppercase tracking-wider hover:bg-[#111113] cursor-pointer"
               >
                 Terapkan {detectedDiffs.length} Perubahan ke Web
               </button>
@@ -373,19 +378,19 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
         )}
 
         {detectedDiffs.length > 0 && (
-          <div className="border-2 border-[#d35400] bg-[#fff7ed] p-3 text-xs space-y-2">
-            <div className="font-bold text-[#111113] flex items-center justify-between gap-3">
+          <div className="border-2 border-[#d35400] dark:border-amber-700 bg-[#fff7ed] dark:bg-amber-950/40 p-3 text-xs space-y-2">
+            <div className="font-bold text-[#111113] dark:text-[#F3F1EC] flex flex-wrap items-center justify-between gap-3">
               <span>Perubahan Terdeteksi Langsung dari File Google Sheets:</span>
               <button
                 type="button"
                 onClick={handleApplySheetDiffs}
-                className="inline-flex items-center gap-1 px-3 py-1.5 bg-[#111113] text-[#F8F7F4] font-mono text-[11px] font-bold uppercase tracking-wider hover:bg-[#d35400] hover:text-white cursor-pointer"
+                className="min-h-[40px] inline-flex items-center gap-1 px-3 py-1.5 bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white font-mono text-[11px] font-bold uppercase tracking-wider hover:bg-[#d35400] hover:text-white cursor-pointer"
               >
                 <RefreshCw className="w-3 h-3" />
                 Impor ke Basis Data Web
               </button>
             </div>
-            <ul className="space-y-1 text-[#111113]/85 list-disc pl-4">
+            <ul className="space-y-1 text-[#111113]/85 dark:text-[#F3F1EC]/85 list-disc pl-4">
               {detectedDiffs.map((d) => (
                 <li key={d.employee.id}>
                   <strong>{d.employee.fullName}</strong> ({d.employee.nip}):{' '}
@@ -399,14 +404,14 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
 
       {/* Admin-Only HR Account & Password Management */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        <div className="lg:col-span-7 bg-white border-2 border-[#111113] shadow-[6px_6px_0px_#111113] p-5 space-y-4">
-          <div className="flex items-center gap-2 border-b-2 border-[#111113] pb-3">
-            <UserPlus className="w-4 h-4 text-[#d35400]" />
+        <div className="lg:col-span-7 bg-white dark:bg-[#161B22] border-2 border-[#111113] dark:border-[#3B4659] shadow-[6px_6px_0px_#111113] dark:shadow-[6px_6px_0px_#000000] p-4 sm:p-5 space-y-4">
+          <div className="flex items-center gap-2 border-b-2 border-[#111113] dark:border-[#3B4659] pb-3">
+            <UserPlus className="w-4 h-4 text-[#d35400] dark:text-[#fb923c] shrink-0" />
             <div>
-              <h3 className="text-base font-bold text-[#111113]">
+              <h3 className="text-base font-bold text-[#111113] dark:text-[#F3F1EC]">
                 Kelola Akun &amp; Password HR (Otomatis Masuk Tab {TAB_AKUN_HR} Drive)
               </h3>
-              <p className="text-[11px] text-[#111113]/65">
+              <p className="text-[11px] text-[#111113]/65 dark:text-[#F3F1EC]/65">
                 Password dienkripsi satu arah (scrypt) di server sebelum disimpan ke Firestore &amp; Google Drive.
               </p>
             </div>
@@ -421,7 +426,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
               value={newUsername}
               onChange={(e) => setNewUsername(e.target.value)}
               placeholder="Username (cth: hr.sarah)"
-              className="sm:col-span-3 px-2.5 py-2 border border-[#111113] bg-white font-mono text-[#111113]"
+              className="sm:col-span-3 min-h-[44px] sm:min-h-[38px] px-2.5 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-[#111113] dark:text-[#F3F1EC]"
               required
             />
             <input
@@ -429,7 +434,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
               value={newDisplayName}
               onChange={(e) => setNewDisplayName(e.target.value)}
               placeholder="Nama Lengkap"
-              className="sm:col-span-3 px-2.5 py-2 border border-[#111113] bg-white font-mono text-[#111113]"
+              className="sm:col-span-3 min-h-[44px] sm:min-h-[38px] px-2.5 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-[#111113] dark:text-[#F3F1EC]"
               required
             />
             <input
@@ -437,13 +442,13 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
               placeholder="Password (min. 6)"
-              className="sm:col-span-3 px-2.5 py-2 border border-[#111113] bg-white font-mono text-[#111113]"
+              className="sm:col-span-3 min-h-[44px] sm:min-h-[38px] px-2.5 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-[#111113] dark:text-[#F3F1EC]"
               required
             />
             <select
               value={newRole}
               onChange={(e) => setNewRole(e.target.value as 'hr' | 'admin')}
-              className="sm:col-span-1 px-2 py-2 border border-[#111113] bg-white font-mono text-[#111113]"
+              className="sm:col-span-1 min-h-[44px] sm:min-h-[38px] px-2 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-[#111113] dark:text-[#F3F1EC]"
             >
               <option value="hr">HR</option>
               <option value="admin">Admin</option>
@@ -451,27 +456,27 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
             <button
               type="submit"
               disabled={accountBusy}
-              className="sm:col-span-2 px-3 py-2 bg-[#111113] text-[#F8F7F4] font-display uppercase tracking-wider font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer disabled:opacity-50"
+              className="sm:col-span-2 min-h-[44px] sm:min-h-[38px] px-3 py-2 bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white font-display uppercase tracking-wider font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer disabled:opacity-50"
             >
               {accountBusy ? '...' : '+ Tambah'}
             </button>
           </form>
 
           {accountErr && (
-            <div className="p-2.5 bg-[#fef2f2] border border-[#b91c1c] text-xs text-[#b91c1c]">
+            <div className="p-2.5 bg-[#fef2f2] dark:bg-red-950/50 border border-[#b91c1c] dark:border-red-700 text-xs text-[#b91c1c] dark:text-red-300">
               {accountErr}
             </div>
           )}
           {accountMsg && (
-            <div className="p-2.5 bg-[#f0fdf4] border border-[#15803d] text-xs text-[#15803d]">
+            <div className="p-2.5 bg-[#f0fdf4] dark:bg-emerald-950/50 border border-[#15803d] dark:border-emerald-700 text-xs text-[#15803d] dark:text-emerald-300">
               {accountMsg}
             </div>
           )}
 
-          <div className="border border-[#111113] overflow-x-auto">
+          <div className="border border-[#111113] dark:border-[#3B4659] overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
-                <tr className="border-b-2 border-[#111113] bg-[#F8F7F4] font-mono text-[10px] font-bold uppercase tracking-[0.12em] text-[#111113]/75">
+                <tr className="border-b-2 border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#1E2530] font-mono text-[10px] font-bold uppercase tracking-[0.12em] text-[#111113]/75 dark:text-[#F3F1EC]/75">
                   <th className="py-2 px-3">Username</th>
                   <th className="py-2 px-3">Nama</th>
                   <th className="py-2 px-3">Peran</th>
@@ -479,31 +484,31 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                   <th className="py-2 px-3 text-right">Aksi</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#111113]/20">
+              <tbody className="divide-y divide-[#111113]/20 dark:divide-[#3B4659]">
                 {hrAccounts.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="py-5 text-center text-[#111113]/60">
+                    <td colSpan={5} className="py-5 text-center text-[#111113]/60 dark:text-[#F3F1EC]/60">
                       Belum ada akun HR tambahan. Tambahkan di atas untuk login staf HR.
                     </td>
                   </tr>
                 ) : (
                   hrAccounts.map((acc) => (
-                    <tr key={acc.id} className="hover:bg-[#F8F7F4]/60">
-                      <td className="py-2 px-3 font-mono font-bold text-[#111113]">
+                    <tr key={acc.id} className="hover:bg-[#F8F7F4]/60 dark:hover:bg-[#1E2530]/60">
+                      <td className="py-2 px-3 font-mono font-bold text-[#111113] dark:text-[#F3F1EC]">
                         {acc.username}
                       </td>
-                      <td className="py-2 px-3 text-[#111113]">{acc.displayName}</td>
-                      <td className="py-2 px-3 font-mono uppercase text-[11px] font-semibold">
+                      <td className="py-2 px-3 text-[#111113] dark:text-[#F3F1EC]">{acc.displayName}</td>
+                      <td className="py-2 px-3 font-mono uppercase text-[11px] font-semibold text-[#111113] dark:text-[#F3F1EC]">
                         {acc.role}
                       </td>
                       <td className="py-2 px-3">
                         <button
                           type="button"
                           onClick={() => onToggleHrAccountActive(acc)}
-                          className={`px-2 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider border cursor-pointer ${
+                          className={`px-2 py-1 font-mono text-[10px] font-bold uppercase tracking-wider border cursor-pointer ${
                             acc.active
-                              ? 'bg-[#f0fdf4] border-[#15803d] text-[#15803d]'
-                              : 'bg-[#F8F7F4] border-[#111113]/40 text-[#111113]/60'
+                              ? 'bg-[#f0fdf4] dark:bg-emerald-950/50 border-[#15803d] dark:border-emerald-700 text-[#15803d] dark:text-emerald-300'
+                              : 'bg-[#F8F7F4] dark:bg-[#1E2530] border-[#111113]/40 dark:border-[#3B4659] text-[#111113]/60 dark:text-[#F3F1EC]/60'
                           }`}
                         >
                           {acc.active ? 'Aktif' : 'Nonaktif'}
@@ -513,10 +518,10 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                         <button
                           type="button"
                           onClick={() => onDeleteHrAccount(acc.id)}
-                          className="p-1 text-[#111113]/50 hover:text-[#b91c1c] cursor-pointer"
+                          className="p-2 text-[#111113]/50 dark:text-[#F3F1EC]/50 hover:text-[#b91c1c] dark:hover:text-red-400 cursor-pointer"
                           title="Hapus akun"
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
+                          <Trash2 className="w-4 h-4" />
                         </button>
                       </td>
                     </tr>
@@ -528,23 +533,23 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
         </div>
 
         {/* Admin Password Settings */}
-        <div className="lg:col-span-5 bg-white border-2 border-[#111113] shadow-[6px_6px_0px_#111113] p-5 space-y-4">
-          <div className="flex items-center gap-2 border-b-2 border-[#111113] pb-3">
-            <KeyRound className="w-4 h-4 text-[#d35400]" />
+        <div className="lg:col-span-5 bg-white dark:bg-[#161B22] border-2 border-[#111113] dark:border-[#3B4659] shadow-[6px_6px_0px_#111113] dark:shadow-[6px_6px_0px_#000000] p-4 sm:p-5 space-y-4">
+          <div className="flex items-center gap-2 border-b-2 border-[#111113] dark:border-[#3B4659] pb-3">
+            <KeyRound className="w-4 h-4 text-[#d35400] dark:text-[#fb923c] shrink-0" />
             <div>
-              <h3 className="text-base font-bold text-[#111113]">
+              <h3 className="text-base font-bold text-[#111113] dark:text-[#F3F1EC]">
                 Keamanan Password Admin Utama
               </h3>
-              <p className="text-[11px] text-[#111113]/65">
+              <p className="text-[11px] text-[#111113]/65 dark:text-[#F3F1EC]/65">
                 Hanya Admin yang dapat membuka menu Database &amp; Google Drive Sheets.
               </p>
             </div>
           </div>
 
           {hasEnvAdminPasscode ? (
-            <div className="p-3 bg-[#F8F7F4] border border-[#111113] text-xs text-[#111113]/80">
+            <div className="p-3 bg-[#F8F7F4] dark:bg-[#1E2530] border border-[#111113] dark:border-[#3B4659] text-xs text-[#111113]/80 dark:text-[#F3F1EC]/80">
               Password Admin utama saat ini diatur melalui variabel lingkungan{' '}
-              <code className="font-mono font-bold text-[#111113]">ADMIN_PASSCODE</code> pada pengaturan Secrets server.
+              <code className="font-mono font-bold text-[#111113] dark:text-[#F3F1EC]">ADMIN_PASSCODE</code> pada pengaturan Secrets server.
             </div>
           ) : (
             <form onSubmit={handleAdminPwSubmit} className="space-y-3 text-xs">
@@ -554,7 +559,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                   type="password"
                   value={curAdminPw}
                   onChange={(e) => setCurAdminPw(e.target.value)}
-                  className="w-full px-3 py-2 border border-[#111113] bg-white font-mono text-[#111113]"
+                  className="w-full min-h-[44px] px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-[#111113] dark:text-[#F3F1EC]"
                   required
                 />
               </div>
@@ -566,25 +571,25 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                   type="password"
                   value={nextAdminPw}
                   onChange={(e) => setNextAdminPw(e.target.value)}
-                  className="w-full px-3 py-2 border border-[#111113] bg-white font-mono text-[#111113]"
+                  className="w-full min-h-[44px] px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-[#111113] dark:text-[#F3F1EC]"
                   required
                 />
               </div>
 
               {adminPwErr && (
-                <div className="p-2.5 bg-[#fef2f2] border border-[#b91c1c] text-[#b91c1c]">
+                <div className="p-2.5 bg-[#fef2f2] dark:bg-red-950/50 border border-[#b91c1c] dark:border-red-700 text-[#b91c1c] dark:text-red-300">
                   {adminPwErr}
                 </div>
               )}
               {adminPwMsg && (
-                <div className="p-2.5 bg-[#f0fdf4] border border-[#15803d] text-[#15803d]">
+                <div className="p-2.5 bg-[#f0fdf4] dark:bg-emerald-950/50 border border-[#15803d] dark:border-emerald-700 text-[#15803d] dark:text-emerald-300">
                   {adminPwMsg}
                 </div>
               )}
 
               <button
                 type="submit"
-                className="w-full py-2.5 bg-[#111113] text-[#F8F7F4] font-display uppercase tracking-wider font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer"
+                className="w-full min-h-[44px] py-2.5 bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white font-display uppercase tracking-wider font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer"
               >
                 Perbarui Password Admin
               </button>
@@ -594,16 +599,16 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
       </div>
 
       {/* Interactive Web Spreadsheet Editor */}
-      <div className="bg-white border-2 border-[#111113] shadow-[6px_6px_0px_#111113]">
-        <div className="px-4 py-3 border-b-2 border-[#111113] flex flex-wrap items-center justify-between gap-3">
+      <div className="bg-white dark:bg-[#161B22] border-2 border-[#111113] dark:border-[#3B4659] shadow-[6px_6px_0px_#111113] dark:shadow-[6px_6px_0px_#000000]">
+        <div className="px-4 py-3 border-b-2 border-[#111113] dark:border-[#3B4659] flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               onClick={() => setActiveSheetTab('pegawai')}
-              className={`px-3 py-1.5 font-mono text-[11px] font-bold uppercase tracking-wider border cursor-pointer ${
+              className={`min-h-[44px] sm:min-h-[38px] px-3 py-1.5 font-mono text-[11px] font-bold uppercase tracking-wider border cursor-pointer ${
                 activeSheetTab === 'pegawai'
-                  ? 'bg-[#111113] text-[#F8F7F4] border-[#111113]'
-                  : 'bg-white text-[#111113] border-[#111113] hover:bg-[#F8F7F4]'
+                  ? 'bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white border-[#111113] dark:border-[#ea6c1f]'
+                  : 'bg-white dark:bg-[#1E2530] text-[#111113] dark:text-[#F3F1EC] border-[#111113] dark:border-[#3B4659] hover:bg-[#F8F7F4] dark:hover:bg-[#0D1117]'
               }`}
             >
               Tab: {TAB_PEGAWAI} ({employees.length})
@@ -611,10 +616,10 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
             <button
               type="button"
               onClick={() => setActiveSheetTab('absensi')}
-              className={`px-3 py-1.5 font-mono text-[11px] font-bold uppercase tracking-wider border cursor-pointer ${
+              className={`min-h-[44px] sm:min-h-[38px] px-3 py-1.5 font-mono text-[11px] font-bold uppercase tracking-wider border cursor-pointer ${
                 activeSheetTab === 'absensi'
-                  ? 'bg-[#111113] text-[#F8F7F4] border-[#111113]'
-                  : 'bg-white text-[#111113] border-[#111113] hover:bg-[#F8F7F4]'
+                  ? 'bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white border-[#111113] dark:border-[#ea6c1f]'
+                  : 'bg-white dark:bg-[#1E2530] text-[#111113] dark:text-[#F3F1EC] border-[#111113] dark:border-[#3B4659] hover:bg-[#F8F7F4] dark:hover:bg-[#0D1117]'
               }`}
             >
               Tab: {TAB_ABSENSI} ({attendanceLogs.length})
@@ -622,10 +627,10 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
             <button
               type="button"
               onClick={() => setActiveSheetTab('asesmen')}
-              className={`px-3 py-1.5 font-mono text-[11px] font-bold uppercase tracking-wider border cursor-pointer ${
+              className={`min-h-[44px] sm:min-h-[38px] px-3 py-1.5 font-mono text-[11px] font-bold uppercase tracking-wider border cursor-pointer ${
                 activeSheetTab === 'asesmen'
-                  ? 'bg-[#111113] text-[#F8F7F4] border-[#111113]'
-                  : 'bg-white text-[#111113] border-[#111113] hover:bg-[#F8F7F4]'
+                  ? 'bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white border-[#111113] dark:border-[#ea6c1f]'
+                  : 'bg-white dark:bg-[#1E2530] text-[#111113] dark:text-[#F3F1EC] border-[#111113] dark:border-[#3B4659] hover:bg-[#F8F7F4] dark:hover:bg-[#0D1117]'
               }`}
             >
               Tab: {TAB_ASESMEN} ({assessments.length})
@@ -633,18 +638,18 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
             <button
               type="button"
               onClick={() => setActiveSheetTab('akun_hr')}
-              className={`px-3 py-1.5 font-mono text-[11px] font-bold uppercase tracking-wider border cursor-pointer ${
+              className={`min-h-[44px] sm:min-h-[38px] px-3 py-1.5 font-mono text-[11px] font-bold uppercase tracking-wider border cursor-pointer ${
                 activeSheetTab === 'akun_hr'
-                  ? 'bg-[#111113] text-[#F8F7F4] border-[#111113]'
-                  : 'bg-white text-[#111113] border-[#111113] hover:bg-[#F8F7F4]'
+                  ? 'bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white border-[#111113] dark:border-[#ea6c1f]'
+                  : 'bg-white dark:bg-[#1E2530] text-[#111113] dark:text-[#F3F1EC] border-[#111113] dark:border-[#3B4659] hover:bg-[#F8F7F4] dark:hover:bg-[#0D1117]'
               }`}
             >
               Tab: {TAB_AKUN_HR} ({hrAccounts.length})
             </button>
           </div>
 
-          <div className="font-mono text-[11px] text-[#111113]/65">
-            Klik <strong className="text-[#111113]">Edit Baris</strong> untuk menyunting sel langsung dari web lalu menyinkronkan ke Google Sheets.
+          <div className="font-mono text-[11px] text-[#111113]/65 dark:text-[#F3F1EC]/65">
+            Klik <strong className="text-[#111113] dark:text-[#F3F1EC]">Edit Baris</strong> untuk menyunting sel langsung dari web lalu menyinkronkan ke Google Sheets.
           </div>
         </div>
 
@@ -652,7 +657,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
-                <tr className="border-b-2 border-[#111113] bg-[#F8F7F4] font-mono text-[10px] font-bold uppercase tracking-[0.12em] text-[#111113]/75">
+                <tr className="border-b-2 border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#1E2530] font-mono text-[10px] font-bold uppercase tracking-[0.12em] text-[#111113]/75 dark:text-[#F3F1EC]/75">
                   <th className="py-2.5 px-3">{PEGAWAI_HEADERS[1]}</th>
                   <th className="py-2.5 px-3">{PEGAWAI_HEADERS[2]}</th>
                   <th className="py-2.5 px-3">Jabatan</th>
@@ -665,10 +670,10 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                   <th className="py-2.5 px-3 text-right">Aksi</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#111113]/20">
+              <tbody className="divide-y divide-[#111113]/20 dark:divide-[#3B4659]">
                 {employees.length === 0 ? (
                   <tr>
-                    <td colSpan={10} className="py-8 text-center text-[#111113]/60">
+                    <td colSpan={10} className="py-8 text-center text-[#111113]/60 dark:text-[#F3F1EC]/60">
                       Belum ada baris pegawai.
                     </td>
                   </tr>
@@ -676,8 +681,8 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                   employees.map((emp) => {
                     const isEditing = editingRowId === emp.id && draftEmployee;
                     return (
-                      <tr key={emp.id} className="hover:bg-[#F8F7F4]/70">
-                        <td className="py-2 px-3 font-mono text-[#111113]/75">{emp.nip}</td>
+                      <tr key={emp.id} className="hover:bg-[#F8F7F4]/70 dark:hover:bg-[#1E2530]/60">
+                        <td className="py-2 px-3 font-mono text-[#111113]/75 dark:text-[#F3F1EC]/75">{emp.nip}</td>
                         <td className="py-2 px-3">
                           {isEditing ? (
                             <input
@@ -689,10 +694,10 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                                   fullName: e.target.value,
                                 })
                               }
-                              className="w-full px-2 py-1 border border-[#111113] bg-white font-mono text-xs"
+                              className="w-full min-h-[36px] px-2 py-1 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-xs text-[#111113] dark:text-[#F3F1EC]"
                             />
                           ) : (
-                            <span className="font-semibold text-[#111113]">{emp.fullName}</span>
+                            <span className="font-semibold text-[#111113] dark:text-[#F3F1EC]">{emp.fullName}</span>
                           )}
                         </td>
                         <td className="py-2 px-3">
@@ -705,7 +710,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                                   rankId: e.target.value as EmployeeRecord['rankId'],
                                 })
                               }
-                              className="px-2 py-1 border border-[#111113] bg-white font-mono text-xs"
+                              className="min-h-[36px] px-2 py-1 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-xs text-[#111113] dark:text-[#F3F1EC]"
                             >
                               {RANKS.map((r) => (
                                 <option key={r.id} value={r.id}>
@@ -714,7 +719,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                               ))}
                             </select>
                           ) : (
-                            <span className="font-mono text-[#111113]/80">{emp.rankId}</span>
+                            <span className="font-mono text-[#111113]/80 dark:text-[#F3F1EC]/80">{emp.rankId}</span>
                           )}
                         </td>
                         <td className="py-2 px-3">
@@ -727,7 +732,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                                   departmentId: (e.target.value || null) as DepartmentId | null,
                                 })
                               }
-                              className="px-2 py-1 border border-[#111113] bg-white font-mono text-xs"
+                              className="min-h-[36px] px-2 py-1 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-xs text-[#111113] dark:text-[#F3F1EC]"
                             >
                               <option value="">— Kosong —</option>
                               {DEPARTMENTS.map((d) => (
@@ -737,12 +742,12 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                               ))}
                             </select>
                           ) : (
-                            <span className="font-mono text-[#111113]/80">
+                            <span className="font-mono text-[#111113]/80 dark:text-[#F3F1EC]/80">
                               {emp.departmentId || '—'}
                             </span>
                           )}
                         </td>
-                        <td className="py-2 px-3 text-right font-mono">
+                        <td className="py-2 px-3 text-right font-mono text-[#111113] dark:text-[#F3F1EC]">
                           {isEditing ? (
                             <input
                               type="number"
@@ -755,13 +760,13 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                                   activeDaysInRank: Number(e.target.value) || 0,
                                 })
                               }
-                              className="w-16 px-2 py-1 border border-[#111113] bg-white text-right font-mono text-xs"
+                              className="w-16 min-h-[36px] px-2 py-1 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] text-right font-mono text-xs text-[#111113] dark:text-[#F3F1EC]"
                             />
                           ) : (
                             emp.activeDaysInRank
                           )}
                         </td>
-                        <td className="py-2 px-3 text-right font-mono">
+                        <td className="py-2 px-3 text-right font-mono text-[#111113] dark:text-[#F3F1EC]">
                           {isEditing ? (
                             <input
                               type="number"
@@ -775,13 +780,13 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                                   weeklyDutyHours: Number(e.target.value) || 0,
                                 })
                               }
-                              className="w-16 px-2 py-1 border border-[#111113] bg-white text-right font-mono text-xs"
+                              className="w-16 min-h-[36px] px-2 py-1 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] text-right font-mono text-xs text-[#111113] dark:text-[#F3F1EC]"
                             />
                           ) : (
                             emp.weeklyDutyHours.toFixed(2)
                           )}
                         </td>
-                        <td className="py-2 px-3 text-right font-mono">
+                        <td className="py-2 px-3 text-right font-mono text-[#111113] dark:text-[#F3F1EC]">
                           {isEditing ? (
                             <input
                               type="number"
@@ -794,13 +799,13 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                                   ethicsDeductionPoints: Number(e.target.value) || 0,
                                 })
                               }
-                              className="w-16 px-2 py-1 border border-[#111113] bg-white text-right font-mono text-xs"
+                              className="w-16 min-h-[36px] px-2 py-1 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] text-right font-mono text-xs text-[#111113] dark:text-[#F3F1EC]"
                             />
                           ) : (
                             emp.ethicsDeductionPoints
                           )}
                         </td>
-                        <td className="py-2 px-3">
+                        <td className="py-2 px-3 text-[#111113] dark:text-[#F3F1EC]">
                           {isEditing ? (
                             <select
                               value={draftEmployee.activeSP}
@@ -810,7 +815,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                                   activeSP: e.target.value as EmployeeRecord['activeSP'],
                                 })
                               }
-                              className="px-2 py-1 border border-[#111113] bg-white font-mono text-xs"
+                              className="min-h-[36px] px-2 py-1 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-xs text-[#111113] dark:text-[#F3F1EC]"
                             >
                               <option value="None">None</option>
                               <option value="SP1">SP1</option>
@@ -832,10 +837,10 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                                   notes: e.target.value,
                                 })
                               }
-                              className="w-full px-2 py-1 border border-[#111113] bg-white font-mono text-xs"
+                              className="w-full min-h-[36px] px-2 py-1 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-xs text-[#111113] dark:text-[#F3F1EC]"
                             />
                           ) : (
-                            <span className="text-[#111113]/65">{emp.notes || '—'}</span>
+                            <span className="text-[#111113]/65 dark:text-[#F3F1EC]/65">{emp.notes || '—'}</span>
                           )}
                         </td>
                         <td className="py-2 px-3 text-right whitespace-nowrap">
@@ -848,7 +853,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                                   setEditingRowId(null);
                                   setDraftEmployee(null);
                                 }}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#15803d] text-white font-mono text-[10px] font-bold uppercase tracking-wider cursor-pointer"
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#15803d] text-white font-mono text-[10px] font-bold uppercase tracking-wider cursor-pointer"
                               >
                                 <Save className="w-3 h-3" />
                                 Simpan
@@ -859,7 +864,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                                   setEditingRowId(null);
                                   setDraftEmployee(null);
                                 }}
-                                className="px-2 py-1 border border-[#111113] bg-white font-mono text-[10px] font-bold uppercase text-[#111113] cursor-pointer"
+                                className="px-2 py-1.5 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#1E2530] font-mono text-[10px] font-bold uppercase text-[#111113] dark:text-[#F3F1EC] cursor-pointer"
                               >
                                 Batal
                               </button>
@@ -871,7 +876,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                                 setEditingRowId(emp.id);
                                 setDraftEmployee({ ...emp });
                               }}
-                              className="font-mono text-[11px] font-bold uppercase tracking-wider text-[#111113] hover:text-[#d35400] underline cursor-pointer"
+                              className="font-mono text-[11px] font-bold uppercase tracking-wider text-[#111113] dark:text-[#F3F1EC] hover:text-[#d35400] dark:hover:text-[#fb923c] underline cursor-pointer py-1"
                             >
                               Edit Baris
                             </button>
@@ -890,7 +895,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
-                <tr className="border-b-2 border-[#111113] bg-[#F8F7F4] font-mono text-[10px] font-bold uppercase tracking-[0.12em] text-[#111113]/75">
+                <tr className="border-b-2 border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#1E2530] font-mono text-[10px] font-bold uppercase tracking-[0.12em] text-[#111113]/75 dark:text-[#F3F1EC]/75">
                   <th className="py-2.5 px-3">NIP</th>
                   <th className="py-2.5 px-3">Nama Lengkap</th>
                   <th className="py-2.5 px-3">Tanggal</th>
@@ -901,34 +906,40 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                   <th className="py-2.5 px-3">Metode Absensi</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#111113]/20">
+              <tbody className="divide-y divide-[#111113]/20 dark:divide-[#3B4659]">
                 {attendanceLogs.length === 0 ? (
                   <tr>
-                    <td colSpan={8} className="py-8 text-center text-[#111113]/60">
+                    <td colSpan={8} className="py-8 text-center text-[#111113]/60 dark:text-[#F3F1EC]/60">
                       Belum ada catatan absensi.
                     </td>
                   </tr>
                 ) : (
                   attendanceLogs.map((log) => (
-                    <tr key={log.id} className="hover:bg-[#F8F7F4]/70">
-                      <td className="py-2 px-3 font-mono text-[#111113]/75">{log.nip}</td>
-                      <td className="py-2 px-3 font-semibold text-[#111113]">
+                    <tr key={log.id} className="hover:bg-[#F8F7F4]/70 dark:hover:bg-[#1E2530]/60">
+                      <td className="py-2 px-3 font-mono text-[#111113]/75 dark:text-[#F3F1EC]/75">{log.nip}</td>
+                      <td className="py-2 px-3 font-semibold text-[#111113] dark:text-[#F3F1EC]">
                         {log.employeeName}
                       </td>
-                      <td className="py-2 px-3 font-mono">{log.date}</td>
-                      <td className="py-2 px-3 font-mono">{log.clockInIso}</td>
-                      <td className="py-2 px-3 font-mono">{log.clockOutIso || '—'}</td>
-                      <td className="py-2 px-3 text-right font-mono font-semibold">
+                      <td className="py-2 px-3 font-mono text-[#111113] dark:text-[#F3F1EC]">
+                        {formatIndonesiaDateLabel(log.date)}
+                      </td>
+                      <td className="py-2 px-3 font-mono text-[#111113] dark:text-[#F3F1EC]">
+                        {formatIndonesiaTimeShort(log.clockInIso)}
+                      </td>
+                      <td className="py-2 px-3 font-mono text-[#111113] dark:text-[#F3F1EC]">
+                        {formatIndonesiaTimeShort(log.clockOutIso)}
+                      </td>
+                      <td className="py-2 px-3 text-right font-mono font-semibold text-[#111113] dark:text-[#F3F1EC]">
                         {log.durationHours.toFixed(2)}
                       </td>
                       <td className="py-2 px-3 font-mono font-bold text-[11px]">
                         {log.status === 'on_duty' ? (
-                          <span className="text-[#15803d]">SEDANG BERTUGAS</span>
+                          <span className="text-[#15803d] dark:text-emerald-400">SEDANG BERTUGAS</span>
                         ) : (
-                          <span className="text-[#111113]/70">SELESAI</span>
+                          <span className="text-[#111113]/70 dark:text-[#F3F1EC]/70">SELESAI</span>
                         )}
                       </td>
-                      <td className="py-2 px-3 font-mono">{log.tapMethod}</td>
+                      <td className="py-2 px-3 font-mono text-[#111113] dark:text-[#F3F1EC]">{log.tapMethod}</td>
                     </tr>
                   ))
                 )}
@@ -941,7 +952,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
-                <tr className="border-b-2 border-[#111113] bg-[#F8F7F4] font-mono text-[10px] font-bold uppercase tracking-[0.12em] text-[#111113]/75">
+                <tr className="border-b-2 border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#1E2530] font-mono text-[10px] font-bold uppercase tracking-[0.12em] text-[#111113]/75 dark:text-[#F3F1EC]/75">
                   <th className="py-2.5 px-3">NIP</th>
                   <th className="py-2.5 px-3">Nama Lengkap</th>
                   <th className="py-2.5 px-3">Profil DISC</th>
@@ -950,26 +961,26 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                   <th className="py-2.5 px-3">Divisi Rekomendasi</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#111113]/20">
+              <tbody className="divide-y divide-[#111113]/20 dark:divide-[#3B4659]">
                 {assessments.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="py-8 text-center text-[#111113]/60">
+                    <td colSpan={6} className="py-8 text-center text-[#111113]/60 dark:text-[#F3F1EC]/60">
                       Belum ada hasil asesmen.
                     </td>
                   </tr>
                 ) : (
                   assessments.map((a) => (
-                    <tr key={a.id} className="hover:bg-[#F8F7F4]/70">
-                      <td className="py-2 px-3 font-mono text-[#111113]/75">{a.nip}</td>
-                      <td className="py-2 px-3 font-semibold text-[#111113]">{a.employeeName}</td>
-                      <td className="py-2 px-3 font-mono font-bold text-[#d35400]">
+                    <tr key={a.id} className="hover:bg-[#F8F7F4]/70 dark:hover:bg-[#1E2530]/60">
+                      <td className="py-2 px-3 font-mono text-[#111113]/75 dark:text-[#F3F1EC]/75">{a.nip}</td>
+                      <td className="py-2 px-3 font-semibold text-[#111113] dark:text-[#F3F1EC]">{a.employeeName}</td>
+                      <td className="py-2 px-3 font-mono font-bold text-[#d35400] dark:text-[#fb923c]">
                         {a.discResult.profileCode}
                       </td>
-                      <td className="py-2 px-3">{a.discResult.archetypeTitle}</td>
-                      <td className="py-2 px-3 text-right font-mono font-bold">
+                      <td className="py-2 px-3 text-[#111113] dark:text-[#F3F1EC]">{a.discResult.archetypeTitle}</td>
+                      <td className="py-2 px-3 text-right font-mono font-bold text-[#111113] dark:text-[#F3F1EC]">
                         {a.competencyScores.overall}/100
                       </td>
-                      <td className="py-2 px-3 font-mono">
+                      <td className="py-2 px-3 font-mono text-[#111113] dark:text-[#F3F1EC]">
                         {a.recommendedDepartmentId ?? '—'}
                       </td>
                     </tr>
@@ -984,7 +995,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
-                <tr className="border-b-2 border-[#111113] bg-[#F8F7F4] font-mono text-[10px] font-bold uppercase tracking-[0.12em] text-[#111113]/75">
+                <tr className="border-b-2 border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#1E2530] font-mono text-[10px] font-bold uppercase tracking-[0.12em] text-[#111113]/75 dark:text-[#F3F1EC]/75">
                   <th className="py-2.5 px-3">ID Akun</th>
                   <th className="py-2.5 px-3">Username</th>
                   <th className="py-2.5 px-3">Nama Lengkap</th>
@@ -993,26 +1004,26 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                   <th className="py-2.5 px-3">Status</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#111113]/20">
+              <tbody className="divide-y divide-[#111113]/20 dark:divide-[#3B4659]">
                 {hrAccounts.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="py-8 text-center text-[#111113]/60">
+                    <td colSpan={6} className="py-8 text-center text-[#111113]/60 dark:text-[#F3F1EC]/60">
                       Belum ada akun HR pada tab {TAB_AKUN_HR}.
                     </td>
                   </tr>
                 ) : (
                   hrAccounts.map((acc) => (
-                    <tr key={acc.id} className="hover:bg-[#F8F7F4]/70">
-                      <td className="py-2 px-3 font-mono text-[#111113]/60">{acc.id}</td>
-                      <td className="py-2 px-3 font-mono font-bold text-[#111113]">
+                    <tr key={acc.id} className="hover:bg-[#F8F7F4]/70 dark:hover:bg-[#1E2530]/60">
+                      <td className="py-2 px-3 font-mono text-[#111113]/60 dark:text-[#F3F1EC]/60">{acc.id}</td>
+                      <td className="py-2 px-3 font-mono font-bold text-[#111113] dark:text-[#F3F1EC]">
                         {acc.username}
                       </td>
-                      <td className="py-2 px-3">{acc.displayName}</td>
-                      <td className="py-2 px-3 font-mono uppercase">{acc.role}</td>
-                      <td className="py-2 px-3 font-mono text-[11px] text-[#111113]/60 truncate max-w-[260px]">
+                      <td className="py-2 px-3 text-[#111113] dark:text-[#F3F1EC]">{acc.displayName}</td>
+                      <td className="py-2 px-3 font-mono uppercase text-[#111113] dark:text-[#F3F1EC]">{acc.role}</td>
+                      <td className="py-2 px-3 font-mono text-[11px] text-[#111113]/60 dark:text-[#F3F1EC]/60 truncate max-w-[260px]">
                         {acc.passwordHash}
                       </td>
-                      <td className="py-2 px-3 font-mono font-bold">
+                      <td className="py-2 px-3 font-mono font-bold text-[#111113] dark:text-[#F3F1EC]">
                         {acc.active ? 'YA' : 'TIDAK'}
                       </td>
                     </tr>

@@ -12,12 +12,12 @@ const DIM_META: {
   key: DISCDimension;
   label: string;
   subtitle: string;
-  barColor: string;
+  barClass: string;
 }[] = [
-  { key: 'D', label: 'Dominance (D)', subtitle: 'Ketegasan & Pengambilan Keputusan', barColor: '#d35400' },
-  { key: 'I', label: 'Influence (I)', subtitle: 'Komunikasi Persuasif & Relasi', barColor: '#111113' },
-  { key: 'S', label: 'Steadiness (S)', subtitle: 'Kesabaran & Stabilitas Layanan', barColor: '#404048' },
-  { key: 'C', label: 'Conscientiousness (C)', subtitle: 'Ketelitian & Kepatuhan SOP', barColor: '#71717a' },
+  { key: 'D', label: 'Dominance (D)', subtitle: 'Ketegasan & Pengambilan Keputusan', barClass: 'bg-[#d35400] dark:bg-[#ea6c1f]' },
+  { key: 'I', label: 'Influence (I)', subtitle: 'Komunikasi Persuasif & Relasi', barClass: 'bg-[#111113] dark:bg-[#F3F1EC]' },
+  { key: 'S', label: 'Steadiness (S)', subtitle: 'Kesabaran & Stabilitas Layanan', barClass: 'bg-[#404048] dark:bg-[#94A3B8]' },
+  { key: 'C', label: 'Conscientiousness (C)', subtitle: 'Ketelitian & Kepatuhan SOP', barClass: 'bg-[#71717a] dark:bg-[#64748B]' },
 ];
 
 export const DISCProfileBars: React.FC<DISCRadarChartProps> = ({
@@ -35,28 +35,28 @@ export const DISCProfileBars: React.FC<DISCRadarChartProps> = ({
 
         return (
           <div key={dim.key} className="space-y-1.5">
-            <div className="flex items-baseline justify-between gap-2">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
               <div>
-                <span className="font-mono text-xs font-bold uppercase tracking-wider text-[#111113]">
+                <span className="font-mono text-xs font-bold uppercase tracking-wider text-[#111113] dark:text-[#F3F1EC]">
                   {dim.label}
                 </span>
                 {!compact && (
-                  <span className="text-xs text-[#111113]/65 ml-2">· {dim.subtitle}</span>
+                  <span className="text-xs text-[#111113]/65 dark:text-[#F3F1EC]/65 ml-2">· {dim.subtitle}</span>
                 )}
               </div>
               <div className="flex items-center gap-3 text-xs font-mono tabular-nums">
                 {adapted !== undefined && natural !== undefined && !compact && (
-                  <span className="text-[#111113]/55">
+                  <span className="text-[#111113]/55 dark:text-[#F3F1EC]/55">
                     Adaptif {adapted} / Alami {natural}
                   </span>
                 )}
-                <span className="font-bold text-[#111113] w-9 text-right">{val}%</span>
+                <span className="font-bold text-[#111113] dark:text-[#F3F1EC] w-9 text-right">{val}%</span>
               </div>
             </div>
-            <div className="h-3 w-full bg-[#F8F7F4] border border-[#111113] overflow-hidden relative">
+            <div className="h-3 w-full bg-[#F8F7F4] dark:bg-[#0D1117] border border-[#111113] dark:border-[#3B4659] overflow-hidden relative">
               <div
-                className="h-full transition-all duration-300"
-                style={{ width: `${val}%`, backgroundColor: dim.barColor }}
+                className={`h-full transition-all duration-300 ${dim.barClass}`}
+                style={{ width: `${val}%` }}
               />
             </div>
           </div>
@@ -103,7 +103,7 @@ export const DISCSvgLineGraph: React.FC<{
                 y1={y}
                 x2={width - padX}
                 y2={y}
-                stroke={tick === 50 ? '#111113' : '#d4d4d8'}
+                className={tick === 50 ? 'stroke-[#111113] dark:stroke-[#F3F1EC]/70' : 'stroke-zinc-300 dark:stroke-[#30363D]'}
                 strokeDasharray={tick === 50 ? '3 3' : undefined}
                 strokeWidth="1"
               />
@@ -111,7 +111,7 @@ export const DISCSvgLineGraph: React.FC<{
                 x={padX - 8}
                 y={y + 3}
                 textAnchor="end"
-                className="fill-[#111113]/60 text-[9px] font-mono"
+                className="fill-[#111113]/60 dark:fill-[#F3F1EC]/60 text-[9px] font-mono"
               >
                 {tick}
               </text>
@@ -123,12 +123,19 @@ export const DISCSvgLineGraph: React.FC<{
           const x = padX + (idx / 3) * plotW;
           return (
             <g key={d}>
-              <line x1={x} y1={padY} x2={x} y2={padY + plotH} stroke="#e4e4e7" strokeWidth="1" />
+              <line
+                x1={x}
+                y1={padY}
+                x2={x}
+                y2={padY + plotH}
+                className="stroke-zinc-200 dark:stroke-[#30363D]"
+                strokeWidth="1"
+              />
               <text
                 x={x}
                 y={height - 4}
                 textAnchor="middle"
-                className="fill-[#111113] text-[11px] font-bold font-mono"
+                className="fill-[#111113] dark:fill-[#F3F1EC] text-[11px] font-bold font-mono"
               >
                 {d}
               </text>
@@ -138,14 +145,14 @@ export const DISCSvgLineGraph: React.FC<{
 
         <polyline
           fill="none"
-          stroke="#d35400"
+          className="stroke-[#d35400] dark:stroke-[#fb923c]"
           strokeWidth="1.75"
           strokeDasharray="4 3"
           points={toPolyline(naturalPts)}
         />
         <polyline
           fill="none"
-          stroke="#111113"
+          className="stroke-[#111113] dark:stroke-[#F3F1EC]"
           strokeWidth="2.5"
           points={toPolyline(adaptedPts)}
         />
@@ -157,8 +164,7 @@ export const DISCSvgLineGraph: React.FC<{
             y={p.y - 3}
             width="6"
             height="6"
-            fill="#FFFFFF"
-            stroke="#d35400"
+            className="fill-white dark:fill-[#161B22] stroke-[#d35400] dark:stroke-[#fb923c]"
             strokeWidth="1.75"
           />
         ))}
@@ -169,20 +175,19 @@ export const DISCSvgLineGraph: React.FC<{
             y={p.y - 4}
             width="8"
             height="8"
-            fill="#111113"
-            stroke="#FFFFFF"
+            className="fill-[#111113] dark:fill-[#F3F1EC] stroke-white dark:stroke-[#161B22]"
             strokeWidth="1.5"
           />
         ))}
       </svg>
 
-      <div className="flex items-center justify-center gap-6 mt-2 font-mono text-[11px] uppercase tracking-wider text-[#111113]/75">
+      <div className="flex flex-wrap items-center justify-center gap-x-6 gap-y-2 mt-2 font-mono text-[11px] uppercase tracking-wider text-[#111113]/75 dark:text-[#F3F1EC]/75">
         <span className="inline-flex items-center gap-2">
-          <span className="w-4 h-0.5 bg-[#111113] inline-block" />
+          <span className="w-4 h-0.5 bg-[#111113] dark:bg-[#F3F1EC] inline-block" />
           Perilaku Adaptif (Kerja)
         </span>
         <span className="inline-flex items-center gap-2">
-          <span className="w-4 h-0.5 border-t-2 border-dashed border-[#d35400] inline-block" />
+          <span className="w-4 h-0.5 border-t-2 border-dashed border-[#d35400] dark:border-[#fb923c] inline-block" />
           Kepribadian Alami
         </span>
       </div>
