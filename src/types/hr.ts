@@ -112,6 +112,9 @@ export interface EmployeeRecord {
   recommendedDepartmentId: DepartmentId | null;
   infractionHistory: InfractionItem[];
   notes: string;
+  assessmentCompletedCount?: number;
+  assessmentRetakeAllowed?: boolean;
+  lastAssessmentAt?: string | null;
   syncKey?: string;
   ownerUid: string;
   createdAt?: unknown;
@@ -166,6 +169,12 @@ export interface CompetencyQuestion {
   correctIndex: number;
   handbookRef: string;
   explanation: string;
+}
+
+export interface AssessmentQuestionBank {
+  competencyQuestions: CompetencyQuestion[];
+  discBlocks: DISCBlock[];
+  updatedAt?: string | null;
 }
 
 export interface DivisionFitScore {
@@ -226,6 +235,8 @@ export interface WorkspaceSheetConfig {
   spreadsheetId: string;
   spreadsheetTitle: string;
   spreadsheetUrl: string;
+  scriptUrl?: string;
+  source?: 'env' | 'server' | 'client' | 'none';
   autoPullEnabled: boolean;
   lastSyncedAt: string;
   ownerUid: string;

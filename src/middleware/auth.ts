@@ -1,17 +1,13 @@
 import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
-import type { DecodedIdToken } from 'firebase-admin/auth';
-import firebaseConfig from '../../firebase-applet-config.json';
-import { getSessionEpoch } from '../db/repository.ts';
-import { getOrCreateUser } from '../db/users.ts';
-import { adminAuth } from '../lib/firebase-admin.ts';
+import { getSessionEpoch } from '../services/googleSheetBackend.ts';
 
-const DETERMINISTIC_SEED = `${firebaseConfig.projectId || 'summer-grail-fw2pc'}|${firebaseConfig.appId || ''}|${firebaseConfig.apiKey || ''}`;
+const DETERMINISTIC_SEED = `sa-gov-hr-sheet-backend|${process.env.GOOGLE_SHEET_WEBAPP_URL || 'default-portal'}`;
 
 const SESSION_SECRET =
   process.env.SESSION_SECRET ||
   crypto
-    .createHmac('sha256', 'sa-hr-portal-session-secret-v1')
+    .createHmac('sha256', 'sa-hr-portal-session-secret-v2')
     .update(DETERMINISTIC_SEED)
     .digest('hex');
 
@@ -25,8 +21,19 @@ export interface SessionClaims {
 }
 
 export interface AuthRequest extends Request {
-  user?: DecodedIdToken;
   session?: SessionClaims;
+  sheetScriptUrlHeader?: string;
+}
+
+export function extractSheetScriptUrlHeader(
+  headers: Record<string, string | string[] | undefined>
+): string | undefined {
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === 'x-sheet-script-url') {
+      return Array.isArray(v) ? v[0] : v;
+    }
+  }
+  return undefined;
 }
 
 export function signSessionToken(claims: Omit<SessionClaims, 'exp'>): string {
@@ -79,25 +86,6 @@ export function extractBearerToken(req: Request): string | null {
   return token || null;
 }
 
-export async function verifyOptionalFirebaseUser(req: AuthRequest): Promise<DecodedIdToken | null> {
-  const rawFirebaseHeader = req.headers['x-firebase-token'];
-  const fbToken =
-    typeof rawFirebaseHeader === 'string' && rawFirebaseHeader.trim()
-      ? rawFirebaseHeader.trim()
-      : null;
-  if (!fbToken) return null;
-  try {
-    const decoded = await adminAuth.verifyIdToken(fbToken);
-    req.user = decoded;
-    await getOrCreateUser(decoded.uid, decoded.email || 'admin@sanandreas.gov', 'admin').catch(
-      () => {}
-    );
-    return decoded;
-  } catch {
-    return null;
-  }
-}
-
 export const requireAuth = async (
   req: AuthRequest,
   res: Response,
@@ -109,43 +97,25 @@ export const requireAuth = async (
     return;
   }
 
+  const headerUrl = extractSheetScriptUrlHeader(req.headers);
+  req.sheetScriptUrlHeader = headerUrl;
+
   let currentEpoch: string;
   try {
-    currentEpoch = await getSessionEpoch();
+    currentEpoch = await getSessionEpoch(headerUrl);
   } catch {
     res.status(500).json({ error: 'Gagal memvalidasi sesi server.' });
     return;
   }
 
   const portalSession = verifySessionToken(token, currentEpoch);
-  if (portalSession) {
-    req.session = portalSession;
-    await verifyOptionalFirebaseUser(req);
-    next();
+  if (!portalSession) {
+    res.status(401).json({ error: 'Sesi telah direset atau berakhir. Silakan login kembali.' });
     return;
   }
 
-  try {
-    const decodedToken = await adminAuth.verifyIdToken(token);
-    req.user = decodedToken;
-    await getOrCreateUser(
-      decodedToken.uid,
-      decodedToken.email || 'admin@sanandreas.gov',
-      'admin'
-    );
-    req.session = {
-      sub: decodedToken.uid,
-      username: decodedToken.email || 'admin',
-      displayName: decodedToken.name || decodedToken.email || 'Administrator',
-      role: 'admin',
-      ver: currentEpoch,
-      exp: Date.now() + 60 * 60 * 1000,
-    };
-    next();
-  } catch (error) {
-    console.error('Error verifying authentication token:', error);
-    res.status(401).json({ error: 'Sesi telah direset atau berakhir. Silakan login kembali.' });
-  }
+  req.session = portalSession;
+  next();
 };
 
 export const requireAdmin = async (

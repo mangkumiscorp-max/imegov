@@ -4,35 +4,40 @@ import { EventEmitter } from 'events';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type { SavedAssessmentSession } from './src/components/AssessmentView.tsx';
 import {
-  applySheetEmployeeFieldUpdates,
   batchImportEmployees,
+  clearSnapshotCache,
   clockInTransactional,
   clockOutTransactional,
+  connectSheetScriptUrl,
   createEmployeeRecord,
   deleteEmployeeRecord,
   deleteHrAccountRecord,
+  disconnectSheetScriptUrl,
   DomainError,
   findHrAccountByUsername,
+  getAssessmentQuestionBank,
+  getConnectorStatus,
   getPublicTerminalSnapshot,
   getSessionEpoch,
-  getWorkspaceConfigRecord,
   getWorkspaceSnapshot,
-  hydrateFromGoogleSheetTransactional,
   listHrAccounts,
+  replaceAllSheetData,
   rotateSessionEpoch,
+  saveAssessmentQuestionBank,
   saveAssessmentTransactional,
-  saveWorkspaceConfigRecord,
+  setEmployeeAssessmentRetakePermission,
   setHrAccountActiveStatus,
+  submitSelfAssessmentTransactional,
   updateEmployeeRecord,
   updateWorkspaceAutoPull,
   upsertHrAccountRecord,
-} from './src/db/repository.ts';
+} from './src/services/googleSheetBackend.ts';
 import {
   type AuthRequest,
+  extractSheetScriptUrlHeader,
   requireAdmin,
   requireAuth,
   signSessionToken,
@@ -64,14 +69,20 @@ function broadcastChange(
   });
 }
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  },
-});
+let cachedAi: GoogleGenAI | null = null;
+function getGeminiClient(): GoogleGenAI {
+  if (!cachedAi) {
+    cachedAi = new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
+  return cachedAi;
+}
 
 function hashPassword(rawPassword: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -115,10 +126,16 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '25mb' }));
 
-  app.get('/api/health', (_req, res) => {
+  app.get('/api/health', async (req, res) => {
+    const headerUrl = extractSheetScriptUrlHeader(req.headers);
+    const status = await getConnectorStatus(headerUrl).catch(() => ({
+      connected: false,
+      source: 'none' as const,
+    }));
     res.json({
       ok: true,
-      database: 'postgresql',
+      database: 'google_sheets_apps_script',
+      sheetConnected: status.connected,
       runtime: 'node',
       realtime: 'sse',
     });
@@ -146,11 +163,64 @@ async function startServer() {
     });
   });
 
-  // Auth status check backed by PostgreSQL hr_accounts
-  app.get('/api/auth/status', async (_req, res) => {
+  // Google Sheet Apps Script Connector Status & Link Management
+  app.get('/api/sheet-connector/status', async (req, res) => {
     try {
+      const headerUrl = extractSheetScriptUrlHeader(req.headers);
+      const status = await getConnectorStatus(headerUrl);
+      res.json(status);
+    } catch (error) {
+      handleRouteError(res, error, 'Gagal memeriksa koneksi Google Sheet.');
+    }
+  });
+
+  app.post('/api/sheet-connector/connect', requireAdmin, async (req, res) => {
+    try {
+      const body = req.body as { scriptUrl?: string };
+      const result = await connectSheetScriptUrl(body?.scriptUrl || '');
+      broadcastChange('all');
+      res.json({
+        ok: true,
+        connected: true,
+        scriptUrl: result.scriptUrl,
+        source: result.source,
+        workspaceConfig: {
+          id: 'primary_workspace',
+          spreadsheetId: result.snapshot.spreadsheetId,
+          spreadsheetTitle: result.snapshot.spreadsheetTitle,
+          spreadsheetUrl: result.snapshot.spreadsheetUrl,
+          scriptUrl: result.scriptUrl,
+          source: result.source,
+          autoPullEnabled: result.snapshot.settings?.auto_pull_enabled !== 'false',
+          lastSyncedAt: result.snapshot.fetchedAt,
+          ownerUid: 'admin_primary',
+        },
+      });
+    } catch (error) {
+      handleRouteError(res, error, 'Gagal menghubungkan link Web App Google Sheet.');
+    }
+  });
+
+  app.post('/api/sheet-connector/disconnect', requireAdmin, async (_req, res) => {
+    try {
+      await disconnectSheetScriptUrl();
+      broadcastChange('all');
+      res.json({ ok: true, connected: false });
+    } catch (error) {
+      handleRouteError(res, error, 'Gagal memutuskan koneksi Google Sheet.');
+    }
+  });
+
+  // Auth status backed by Google Sheet Akun_HR + ADMIN_PASSCODE
+  app.get('/api/auth/status', async (req, res) => {
+    try {
+      const headerUrl = extractSheetScriptUrlHeader(req.headers);
       const hasEnvAdminPasscode = Boolean((process.env.ADMIN_PASSCODE || '').trim());
-      const accounts = await listHrAccounts();
+      const connector = await getConnectorStatus(headerUrl);
+      let accounts: HrAccountCredential[] = [];
+      if (connector.connected) {
+        accounts = await listHrAccounts(headerUrl).catch(() => []);
+      }
       const adminClaimed = accounts.some(
         (a) => a.active && a.role === 'admin' && a.passwordHash.startsWith('scrypt$')
       );
@@ -159,6 +229,8 @@ async function startServer() {
         adminClaimed,
         hasEnvAdminPasscode,
         hrAccountCount,
+        sheetConnected: connector.connected,
+        sheetSource: connector.source,
       });
     } catch (error) {
       handleRouteError(res, error, 'Gagal memeriksa status autentikasi.');
@@ -168,8 +240,9 @@ async function startServer() {
   app.get('/api/auth/session', requireAuth, async (req: AuthRequest, res) => {
     try {
       const session = req.session!;
+      const headerUrl = req.sheetScriptUrlHeader;
       if (session.role === 'hr') {
-        const dbAcc = await findHrAccountByUsername(session.username);
+        const dbAcc = await findHrAccountByUsername(session.username, headerUrl);
         if (dbAcc && !dbAcc.active) {
           res.status(401).json({ error: 'Akun HR Anda telah dinonaktifkan oleh Administrator.' });
           return;
@@ -182,7 +255,6 @@ async function startServer() {
           displayName: session.displayName,
           role: session.role,
         },
-        workspaceOwnerUid: req.user?.uid || session.sub,
       });
     } catch (error) {
       handleRouteError(res, error, 'Gagal memverifikasi sesi.');
@@ -191,8 +263,20 @@ async function startServer() {
 
   app.post('/api/auth/claim-admin', async (req, res) => {
     try {
+      const headerUrl = extractSheetScriptUrlHeader(req.headers);
+      const body = req.body as {
+        password?: string;
+        displayName?: string;
+        scriptUrl?: string;
+      };
       const envPasscode = (process.env.ADMIN_PASSCODE || '').trim();
-      const accounts = await listHrAccounts();
+
+      if (body?.scriptUrl && body.scriptUrl.trim()) {
+        await connectSheetScriptUrl(body.scriptUrl.trim());
+      }
+
+      const effectiveHeaderUrl = body?.scriptUrl?.trim() || headerUrl;
+      const accounts = await listHrAccounts(effectiveHeaderUrl);
       const hasClaimed = accounts.some(
         (a) => a.active && a.role === 'admin' && a.passwordHash.startsWith('scrypt$')
       );
@@ -203,7 +287,6 @@ async function startServer() {
         return;
       }
 
-      const body = req.body as { password?: string; displayName?: string };
       const password = typeof body?.password === 'string' ? body.password : '';
       const displayName =
         typeof body?.displayName === 'string' && body.displayName.trim().length >= 2
@@ -218,17 +301,20 @@ async function startServer() {
       }
 
       const adminHash = hashPassword(password);
-      await upsertHrAccountRecord({
-        id: 'admin_primary',
-        username: 'admin',
-        displayName,
-        role: 'admin',
-        passwordHash: adminHash,
-        active: true,
-        ownerUid: 'admin_primary',
-      });
+      await upsertHrAccountRecord(
+        {
+          id: 'admin_primary',
+          username: 'admin',
+          displayName,
+          role: 'admin',
+          passwordHash: adminHash,
+          active: true,
+          ownerUid: 'admin_primary',
+        },
+        effectiveHeaderUrl
+      );
 
-      const ver = await getSessionEpoch();
+      const ver = await getSessionEpoch(effectiveHeaderUrl);
       const user = {
         id: 'admin_primary',
         username: 'admin',
@@ -251,6 +337,7 @@ async function startServer() {
 
   app.post('/api/auth/login', async (req, res) => {
     try {
+      const headerUrl = extractSheetScriptUrlHeader(req.headers);
       const body = req.body as {
         username?: string;
         password?: string;
@@ -265,7 +352,7 @@ async function startServer() {
         return;
       }
 
-      const ver = await getSessionEpoch();
+      const ver = await getSessionEpoch(headerUrl);
 
       if (loginType === 'admin') {
         const envPasscode = (process.env.ADMIN_PASSCODE || '').trim();
@@ -273,10 +360,12 @@ async function startServer() {
         let displayName = 'Administrator Utama';
         let accountId = 'admin_primary';
 
-        if (envPasscode) {
-          authenticated = verifyEnvPasscode(password, envPasscode);
-        } else {
-          const lookup = await findHrAccountByUsername(username || 'admin');
+        if (envPasscode && verifyEnvPasscode(password, envPasscode)) {
+          authenticated = true;
+        }
+
+        if (!authenticated) {
+          const lookup = await findHrAccountByUsername(username || 'admin', headerUrl);
           if (
             lookup &&
             lookup.active &&
@@ -315,7 +404,7 @@ async function startServer() {
         res.status(400).json({ error: 'Username HR wajib diisi.' });
         return;
       }
-      const matchedHr = await findHrAccountByUsername(username);
+      const matchedHr = await findHrAccountByUsername(username, headerUrl);
       if (
         !matchedHr ||
         matchedHr.role !== 'hr' ||
@@ -341,7 +430,7 @@ async function startServer() {
         role: 'hr',
         ver,
       });
-      res.json({ token, user, workspaceOwnerUid: matchedHr.ownerUid });
+      res.json({ token, user });
     } catch (error) {
       handleRouteError(res, error, 'Gagal login ke portal.');
     }
@@ -350,10 +439,12 @@ async function startServer() {
   // Verify Admin credentials before allowing logout on a locked HR terminal/session
   app.post('/api/auth/admin-logout-override', async (req, res) => {
     try {
+      const headerUrl = extractSheetScriptUrlHeader(req.headers);
       const body = req.body as { username?: string; password?: string };
-      const username = typeof body?.username === 'string' && body.username.trim()
-        ? body.username.trim()
-        : 'admin';
+      const username =
+        typeof body?.username === 'string' && body.username.trim()
+          ? body.username.trim()
+          : 'admin';
       const password = typeof body?.password === 'string' ? body.password : '';
       if (!password) {
         res.status(400).json({ error: 'Password Admin wajib diisi untuk logout.' });
@@ -362,10 +453,11 @@ async function startServer() {
 
       const envPasscode = (process.env.ADMIN_PASSCODE || '').trim();
       let authorized = false;
-      if (envPasscode) {
-        authorized = verifyEnvPasscode(password, envPasscode);
-      } else {
-        const lookup = await findHrAccountByUsername(username);
+      if (envPasscode && verifyEnvPasscode(password, envPasscode)) {
+        authorized = true;
+      }
+      if (!authorized) {
+        const lookup = await findHrAccountByUsername(username, headerUrl);
         if (
           lookup &&
           lookup.active &&
@@ -386,8 +478,9 @@ async function startServer() {
     }
   });
 
-  app.post('/api/admin/change-password', requireAdmin, async (req, res) => {
+  app.post('/api/admin/change-password', requireAdmin, async (req: AuthRequest, res) => {
     try {
+      const headerUrl = req.sheetScriptUrlHeader;
       const envPasscode = (process.env.ADMIN_PASSCODE || '').trim();
       if (envPasscode) {
         res.status(400).json({
@@ -403,22 +496,25 @@ async function startServer() {
         return;
       }
 
-      const currentAdmin = await findHrAccountByUsername('admin');
+      const currentAdmin = await findHrAccountByUsername('admin', headerUrl);
       if (currentAdmin && !verifyScryptHash(currentPassword, currentAdmin.passwordHash)) {
         res.status(401).json({ error: 'Password Admin saat ini tidak sesuai.' });
         return;
       }
 
       const adminHash = hashPassword(newPassword);
-      await upsertHrAccountRecord({
-        id: currentAdmin?.id || 'admin_primary',
-        username: 'admin',
-        displayName: currentAdmin?.displayName || 'Administrator Utama',
-        role: 'admin',
-        passwordHash: adminHash,
-        active: true,
-        ownerUid: currentAdmin?.ownerUid || 'admin_primary',
-      });
+      await upsertHrAccountRecord(
+        {
+          id: currentAdmin?.id || 'admin_primary',
+          username: 'admin',
+          displayName: currentAdmin?.displayName || 'Administrator Utama',
+          role: 'admin',
+          passwordHash: adminHash,
+          active: true,
+          ownerUid: 'admin_primary',
+        },
+        headerUrl
+      );
       broadcastChange('admin');
       res.json({ ok: true });
     } catch (error) {
@@ -426,14 +522,17 @@ async function startServer() {
     }
   });
 
-  // Admin-only: HR Accounts & Workspace Config (PostgreSQL)
-  app.get('/api/admin/bootstrap', requireAdmin, async (_req, res) => {
+  // Admin-only: HR Accounts & Google Sheet Connector Config
+  app.get('/api/admin/bootstrap', requireAdmin, async (req: AuthRequest, res) => {
     try {
-      const [accounts, workspaceConfig] = await Promise.all([
-        listHrAccounts(),
-        getWorkspaceConfigRecord(),
-      ]);
-      res.json({ hrAccounts: accounts, workspaceConfig });
+      const headerUrl = req.sheetScriptUrlHeader;
+      const connector = await getConnectorStatus(headerUrl);
+      const accounts = connector.connected ? await listHrAccounts(headerUrl) : [];
+      res.json({
+        hrAccounts: accounts,
+        workspaceConfig: connector.workspaceConfig,
+        connector,
+      });
     } catch (error) {
       handleRouteError(res, error, 'Gagal memuat konfigurasi Admin.');
     }
@@ -441,6 +540,7 @@ async function startServer() {
 
   app.post('/api/admin/hr-accounts', requireAdmin, async (req: AuthRequest, res) => {
     try {
+      const headerUrl = req.sheetScriptUrlHeader;
       const body = req.body as {
         id?: string;
         username?: string;
@@ -471,15 +571,18 @@ async function startServer() {
           ? body.id.trim()
           : `hr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
-      const created = await upsertHrAccountRecord({
-        id,
-        username: cleanUsername,
-        displayName,
-        role,
-        passwordHash: hashPassword(password),
-        active: true,
-        ownerUid: req.user?.uid || req.session?.sub || 'admin_primary',
-      });
+      const created = await upsertHrAccountRecord(
+        {
+          id,
+          username: cleanUsername,
+          displayName,
+          role,
+          passwordHash: hashPassword(password),
+          active: true,
+          ownerUid: req.session?.sub || 'admin_primary',
+        },
+        headerUrl
+      );
       broadcastChange('admin');
       res.json({ account: created });
     } catch (error) {
@@ -487,10 +590,14 @@ async function startServer() {
     }
   });
 
-  app.patch('/api/admin/hr-accounts/:id/toggle', requireAdmin, async (req, res) => {
+  app.patch('/api/admin/hr-accounts/:id/toggle', requireAdmin, async (req: AuthRequest, res) => {
     try {
       const body = req.body as { active?: boolean };
-      const updated = await setHrAccountActiveStatus(req.params.id, Boolean(body?.active));
+      const updated = await setHrAccountActiveStatus(
+        req.params.id,
+        Boolean(body?.active),
+        req.sheetScriptUrlHeader
+      );
       broadcastChange('admin');
       res.json({ account: updated });
     } catch (error) {
@@ -498,9 +605,9 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/admin/hr-accounts/:id', requireAdmin, async (req, res) => {
+  app.delete('/api/admin/hr-accounts/:id', requireAdmin, async (req: AuthRequest, res) => {
     try {
-      await deleteHrAccountRecord(req.params.id);
+      await deleteHrAccountRecord(req.params.id, req.sheetScriptUrlHeader);
       broadcastChange('admin');
       res.json({ ok: true });
     } catch (error) {
@@ -508,84 +615,26 @@ async function startServer() {
     }
   });
 
-  app.post('/api/admin/sync-accounts-from-sheet', requireAdmin, async (req: AuthRequest, res) => {
-    try {
-      const body = req.body as { accounts?: HrAccountCredential[] };
-      if (!Array.isArray(body?.accounts)) {
-        res.status(400).json({ error: 'Daftar akun tidak valid.' });
-        return;
+  app.patch(
+    '/api/admin/workspace-config/auto-pull',
+    requireAdmin,
+    async (req: AuthRequest, res) => {
+      try {
+        const body = req.body as { autoPullEnabled?: boolean };
+        const updated = await updateWorkspaceAutoPull(
+          Boolean(body?.autoPullEnabled),
+          req.sheetScriptUrlHeader
+        );
+        res.json({ workspaceConfig: updated });
+      } catch (error) {
+        handleRouteError(res, error, 'Gagal mengubah pengaturan sinkron otomatis.');
       }
-      for (const acc of body.accounts) {
-        if (
-          acc &&
-          acc.id &&
-          acc.username &&
-          acc.displayName &&
-          (acc.role === 'admin' || acc.role === 'hr') &&
-          typeof acc.passwordHash === 'string' &&
-          acc.passwordHash.startsWith('scrypt$')
-        ) {
-          await upsertHrAccountRecord({
-            ...acc,
-            ownerUid: req.user?.uid || acc.ownerUid || 'admin_primary',
-          });
-        }
-      }
-      const accounts = await listHrAccounts();
-      broadcastChange('admin');
-      res.json({ hrAccounts: accounts });
-    } catch (error) {
-      handleRouteError(res, error, 'Gagal menyinkronkan akun dari Google Sheets.');
     }
-  });
+  );
 
-  app.post('/api/admin/workspace-config', requireAdmin, async (req: AuthRequest, res) => {
+  app.post('/api/admin/reset-all-sessions', requireAdmin, async (req: AuthRequest, res) => {
     try {
-      const body = req.body as {
-        spreadsheetId?: string;
-        spreadsheetTitle?: string;
-        spreadsheetUrl?: string;
-        autoPullEnabled?: boolean;
-        lastSyncedAt?: string;
-      };
-      if (!body?.spreadsheetId || !body?.spreadsheetTitle || !body?.spreadsheetUrl) {
-        res.status(400).json({ error: 'Data konfigurasi Google Drive tidak lengkap.' });
-        return;
-      }
-      const ownerUid = req.user?.uid || req.session?.sub || 'admin_primary';
-      const saved = await saveWorkspaceConfigRecord({
-        id: 'primary_workspace',
-        spreadsheetId: body.spreadsheetId,
-        spreadsheetTitle: body.spreadsheetTitle,
-        spreadsheetUrl: body.spreadsheetUrl,
-        autoPullEnabled: body.autoPullEnabled ?? true,
-        lastSyncedAt: body.lastSyncedAt ?? '',
-        ownerUid,
-      });
-      res.json({ workspaceConfig: saved });
-    } catch (error) {
-      handleRouteError(res, error, 'Gagal menyimpan konfigurasi Google Drive.');
-    }
-  });
-
-  app.patch('/api/admin/workspace-config/auto-pull', requireAdmin, async (req, res) => {
-    try {
-      const body = req.body as { autoPullEnabled?: boolean };
-      const existing = await getWorkspaceConfigRecord();
-      if (!existing) {
-        res.status(404).json({ error: 'Konfigurasi Google Drive belum disiapkan.' });
-        return;
-      }
-      const updated = await updateWorkspaceAutoPull(existing.id, Boolean(body?.autoPullEnabled));
-      res.json({ workspaceConfig: updated });
-    } catch (error) {
-      handleRouteError(res, error, 'Gagal mengubah pengaturan sinkron otomatis.');
-    }
-  });
-
-  app.post('/api/admin/reset-all-sessions', requireAdmin, async (_req, res) => {
-    try {
-      const nextEpoch = await rotateSessionEpoch();
+      const nextEpoch = await rotateSessionEpoch(req.sheetScriptUrlHeader);
       broadcastChange('session_reset');
       res.json({ ok: true, sessionEpoch: nextEpoch });
     } catch (error) {
@@ -593,55 +642,44 @@ async function startServer() {
     }
   });
 
-  app.post('/api/admin/hydrate-from-sheet', requireAdmin, async (req: AuthRequest, res) => {
+  app.post('/api/admin/replace-all-sheet', requireAdmin, async (req: AuthRequest, res) => {
     try {
       const body = req.body as {
         employees?: EmployeeRecord[];
         attendanceLogs?: AttendanceRecord[];
         assessments?: SavedAssessmentSession[];
         hrAccounts?: HrAccountCredential[];
-        replaceMissing?: boolean;
       };
-      if (!Array.isArray(body?.employees)) {
-        res.status(400).json({ error: 'Data Pegawai dari Google Sheet tidak valid.' });
-        return;
-      }
-      const ownerUid = req.user?.uid || req.session?.sub || 'admin_primary';
-      await hydrateFromGoogleSheetTransactional({
-        employees: body.employees,
-        attendanceLogs: Array.isArray(body.attendanceLogs) ? body.attendanceLogs : undefined,
-        assessments: Array.isArray(body.assessments) ? body.assessments : undefined,
-        hrAccounts: Array.isArray(body.hrAccounts) ? body.hrAccounts : undefined,
-        replaceMissing: Boolean(body.replaceMissing),
-        ownerUid,
-      });
-      const [workspaceSnap, hrList] = await Promise.all([
-        getWorkspaceSnapshot(),
-        listHrAccounts(),
-      ]);
+      await replaceAllSheetData(
+        {
+          employees: Array.isArray(body?.employees) ? body.employees : [],
+          attendanceLogs: Array.isArray(body?.attendanceLogs) ? body.attendanceLogs : [],
+          assessments: Array.isArray(body?.assessments) ? body.assessments : [],
+          hrAccounts: Array.isArray(body?.hrAccounts) ? body.hrAccounts : [],
+        },
+        req.sheetScriptUrlHeader
+      );
       broadcastChange('all');
-      res.json({
-        ok: true,
-        ...workspaceSnap,
-        hrAccounts: hrList,
-      });
+      res.json({ ok: true });
     } catch (error) {
-      handleRouteError(res, error, 'Gagal menyinkronkan data Google Sheet Admin ke portal.');
+      handleRouteError(res, error, 'Gagal menyinkronkan ulang seluruh data ke Google Sheet.');
     }
   });
 
-  // Public non-sensitive Tap ID terminal endpoints (PostgreSQL)
-  app.get('/api/public/terminal-data', async (_req, res) => {
+  // Public non-sensitive Tap ID terminal endpoints (Google Sheet)
+  app.get('/api/public/terminal-data', async (req, res) => {
     try {
-      const snap = await getPublicTerminalSnapshot();
+      const headerUrl = extractSheetScriptUrlHeader(req.headers);
+      const snap = await getPublicTerminalSnapshot(headerUrl);
       res.json(snap);
     } catch (error) {
-      handleRouteError(res, error, 'Gagal memuat terminal absensi.');
+      handleRouteError(res, error, 'Gagal memuat terminal absensi dari Google Sheet.');
     }
   });
 
   app.post('/api/public/clock-in', async (req, res) => {
     try {
+      const headerUrl = extractSheetScriptUrlHeader(req.headers);
       const body = req.body as {
         employeeId?: string;
         tapMethod?: string;
@@ -672,14 +710,17 @@ async function startServer() {
       }).format(now);
       const logId = `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
-      const log = await clockInTransactional({
-        logId,
-        employeeId,
-        tapMethod,
-        rawTapSummary,
-        dateStr,
-        clockInIso: nowIso,
-      });
+      const log = await clockInTransactional(
+        {
+          logId,
+          employeeId,
+          tapMethod,
+          rawTapSummary,
+          dateStr,
+          clockInIso: nowIso,
+        },
+        headerUrl
+      );
       broadcastChange('attendance');
       res.json({ ok: true, log });
     } catch (error) {
@@ -689,17 +730,21 @@ async function startServer() {
 
   app.post('/api/public/clock-out', async (req, res) => {
     try {
+      const headerUrl = extractSheetScriptUrlHeader(req.headers);
       const body = req.body as { employeeId?: string; logId?: string };
       const employeeId = typeof body?.employeeId === 'string' ? body.employeeId.trim() : '';
       if (!employeeId) {
         res.status(400).json({ error: 'ID pegawai wajib disertakan.' });
         return;
       }
-      const result = await clockOutTransactional({
-        employeeId,
-        logId: typeof body?.logId === 'string' ? body.logId : undefined,
-        clockOutIso: new Date().toISOString(),
-      });
+      const result = await clockOutTransactional(
+        {
+          employeeId,
+          logId: typeof body?.logId === 'string' ? body.logId : undefined,
+          clockOutIso: new Date().toISOString(),
+        },
+        headerUrl
+      );
       broadcastChange('attendance');
       res.json({
         ok: true,
@@ -711,13 +756,70 @@ async function startServer() {
     }
   });
 
-  // Authenticated HR & Admin Operational Data Endpoints (PostgreSQL)
-  app.get('/api/hr/workspace-data', requireAuth, async (_req, res) => {
+  app.get('/api/public/assessment-bank', async (req, res) => {
     try {
-      const snap = await getWorkspaceSnapshot();
+      const headerUrl = extractSheetScriptUrlHeader(req.headers);
+      const questionBank = await getAssessmentQuestionBank(headerUrl);
+      res.json({ ok: true, questionBank });
+    } catch (error) {
+      handleRouteError(res, error, 'Gagal memuat bank soal asesmen.');
+    }
+  });
+
+  app.post('/api/public/self-assessment', async (req, res) => {
+    try {
+      const headerUrl = extractSheetScriptUrlHeader(req.headers);
+      const body = req.body as {
+        employeeId?: string;
+        nip?: string;
+        assessmentId?: string;
+        discResult?: DISCProfileResult;
+        competencyScores?: CompetencyScores;
+        recommendedDepartmentId?: DepartmentId | null;
+      };
+      if (
+        !body?.employeeId ||
+        !body?.nip ||
+        !body?.discResult ||
+        !body?.competencyScores
+      ) {
+        res.status(400).json({ error: 'Data asesmen mandiri tidak lengkap.' });
+        return;
+      }
+      const assessmentId =
+        typeof body.assessmentId === 'string' && body.assessmentId.trim()
+          ? body.assessmentId.trim()
+          : `asmt_self_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+      const result = await submitSelfAssessmentTransactional(
+        {
+          employeeId: body.employeeId.trim(),
+          nip: body.nip.trim(),
+          assessmentId,
+          discResult: body.discResult,
+          competencyScores: body.competencyScores,
+          recommendedDepartmentId: body.recommendedDepartmentId ?? null,
+        },
+        headerUrl
+      );
+      broadcastChange('all');
+      res.json({ ok: true, ...result });
+    } catch (error) {
+      handleRouteError(res, error, 'Gagal menyimpan hasil asesmen mandiri.');
+    }
+  });
+
+  // Authenticated HR & Admin Operational Data Endpoints (Google Sheet)
+  app.get('/api/hr/workspace-data', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+      if (forceRefresh) {
+        clearSnapshotCache();
+      }
+      const snap = await getWorkspaceSnapshot(req.sheetScriptUrlHeader, forceRefresh);
       res.json(snap);
     } catch (error) {
-      handleRouteError(res, error, 'Gagal memuat data workspace SDM.');
+      handleRouteError(res, error, 'Gagal memuat data workspace SDM dari Google Sheet.');
     }
   });
 
@@ -729,57 +831,40 @@ async function startServer() {
         res.status(400).json({ error: 'Data pegawai tidak valid.' });
         return;
       }
-      const ownerUid = req.user?.uid || emp.ownerUid || req.session?.sub || 'admin_primary';
+      const ownerUid = emp.ownerUid || req.session?.sub || 'admin_primary';
       const saved =
         body.mode === 'update'
-          ? await updateEmployeeRecord({ ...emp, ownerUid })
-          : await createEmployeeRecord({ ...emp, ownerUid });
+          ? await updateEmployeeRecord({ ...emp, ownerUid }, req.sheetScriptUrlHeader)
+          : await createEmployeeRecord({ ...emp, ownerUid }, req.sheetScriptUrlHeader);
       broadcastChange('employees');
       res.json({ ok: true, employee: saved });
     } catch (error) {
-      handleRouteError(res, error, 'Gagal menyimpan data pegawai.');
+      handleRouteError(res, error, 'Gagal menyimpan data pegawai ke Google Sheet.');
     }
   });
 
-  app.delete('/api/hr/employee/:id', requireAuth, async (req, res) => {
+  app.delete('/api/hr/employee/:id', requireAuth, async (req: AuthRequest, res) => {
     try {
-      await deleteEmployeeRecord(req.params.id);
+      await deleteEmployeeRecord(req.params.id, req.sheetScriptUrlHeader);
       broadcastChange('employees');
       res.json({ ok: true });
     } catch (error) {
-      handleRouteError(res, error, 'Gagal menghapus pegawai.');
+      handleRouteError(res, error, 'Gagal menghapus pegawai dari Google Sheet.');
     }
   });
 
-  app.post('/api/hr/employees/import', requireAdmin, async (req, res) => {
+  app.post('/api/hr/employees/import', requireAdmin, async (req: AuthRequest, res) => {
     try {
       const body = req.body as { employees?: EmployeeRecord[] };
       if (!Array.isArray(body?.employees)) {
         res.status(400).json({ error: 'Data impor pegawai tidak valid.' });
         return;
       }
-      const count = await batchImportEmployees(body.employees);
+      const count = await batchImportEmployees(body.employees, req.sheetScriptUrlHeader);
       broadcastChange('employees');
       res.json({ ok: true, importedCount: count });
     } catch (error) {
-      handleRouteError(res, error, 'Gagal mengimpor data pegawai.');
-    }
-  });
-
-  app.post('/api/hr/employees/sheet-updates', requireAdmin, async (req, res) => {
-    try {
-      const body = req.body as {
-        updates?: Array<{ id: string; fields: Partial<EmployeeRecord> }>;
-      };
-      if (!Array.isArray(body?.updates)) {
-        res.status(400).json({ error: 'Format pembaruan tidak valid.' });
-        return;
-      }
-      await applySheetEmployeeFieldUpdates(body.updates);
-      broadcastChange('employees');
-      res.json({ ok: true });
-    } catch (error) {
-      handleRouteError(res, error, 'Gagal menerapkan pembaruan Sheets.');
+      handleRouteError(res, error, 'Gagal mengimpor data pegawai ke Google Sheet.');
     }
   });
 
@@ -804,19 +889,59 @@ async function startServer() {
         res.status(400).json({ error: 'Data asesmen tidak lengkap.' });
         return;
       }
-      const ownerUid = req.user?.uid || req.session?.sub || 'admin_primary';
-      const assessment = await saveAssessmentTransactional({
-        ...body,
-        ownerUid,
-      });
+      const ownerUid = req.session?.sub || 'admin_primary';
+      const assessment = await saveAssessmentTransactional(
+        {
+          ...body,
+          ownerUid,
+        },
+        req.sheetScriptUrlHeader
+      );
       broadcastChange('assessments');
       res.json({ ok: true, assessment });
     } catch (error) {
-      handleRouteError(res, error, 'Gagal menyimpan hasil asesmen.');
+      handleRouteError(res, error, 'Gagal menyimpan hasil asesmen ke Google Sheet.');
     }
   });
 
-  app.post('/api/hr/clock-in', requireAuth, async (req, res) => {
+  app.post('/api/hr/assessment-bank', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const body = req.body as {
+        competencyQuestions?: unknown;
+        discBlocks?: unknown;
+        resetToDefault?: boolean;
+      };
+      const questionBank = await saveAssessmentQuestionBank(
+        {
+          competencyQuestions: body?.competencyQuestions,
+          discBlocks: body?.discBlocks,
+          resetToDefault: Boolean(body?.resetToDefault),
+        },
+        req.sheetScriptUrlHeader
+      );
+      broadcastChange('all');
+      res.json({ ok: true, questionBank });
+    } catch (error) {
+      handleRouteError(res, error, 'Gagal menyimpan perubahan bank soal asesmen.');
+    }
+  });
+
+  app.patch('/api/hr/employee/:id/assessment-retake', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const body = req.body as { allowed?: boolean };
+      const updated = await setEmployeeAssessmentRetakePermission(
+        req.params.id,
+        Boolean(body?.allowed),
+        req.sheetScriptUrlHeader
+      );
+      broadcastChange('all');
+      res.json({ ok: true, employee: updated });
+    } catch (error) {
+      handleRouteError(res, error, 'Gagal memperbarui izin asesmen ulang pegawai.');
+    }
+  });
+
+  app.post('/api/hr/clock-in', requireAuth, async (req: AuthRequest, res) => {
     try {
       const body = req.body as {
         logId?: string;
@@ -836,14 +961,17 @@ async function startServer() {
         month: '2-digit',
         day: '2-digit',
       }).format(now);
-      const log = await clockInTransactional({
-        logId: body.logId || `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-        employeeId: body.employeeId,
-        tapMethod: body.tapMethod || 'manual_hr',
-        rawTapSummary: body.rawTapSummary || 'Absen Masuk HR',
-        dateStr,
-        clockInIso: nowIso,
-      });
+      const log = await clockInTransactional(
+        {
+          logId: body.logId || `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+          employeeId: body.employeeId,
+          tapMethod: body.tapMethod || 'manual_hr',
+          rawTapSummary: body.rawTapSummary || 'Absen Masuk HR',
+          dateStr,
+          clockInIso: nowIso,
+        },
+        req.sheetScriptUrlHeader
+      );
       broadcastChange('attendance');
       res.json({ ok: true, log });
     } catch (error) {
@@ -851,18 +979,21 @@ async function startServer() {
     }
   });
 
-  app.post('/api/hr/clock-out', requireAuth, async (req, res) => {
+  app.post('/api/hr/clock-out', requireAuth, async (req: AuthRequest, res) => {
     try {
       const body = req.body as { employeeId?: string; logId?: string };
       if (!body?.employeeId) {
         res.status(400).json({ error: 'ID pegawai wajib disertakan.' });
         return;
       }
-      const result = await clockOutTransactional({
-        employeeId: body.employeeId,
-        logId: body.logId,
-        clockOutIso: new Date().toISOString(),
-      });
+      const result = await clockOutTransactional(
+        {
+          employeeId: body.employeeId,
+          logId: body.logId,
+          clockOutIso: new Date().toISOString(),
+        },
+        req.sheetScriptUrlHeader
+      );
       broadcastChange('attendance');
       res.json({ ok: true, ...result });
     } catch (error) {
@@ -958,6 +1089,7 @@ async function startServer() {
           ? candidateMime
           : 'image/jpeg';
 
+      const ai = getGeminiClient();
       const response = await ai.models.generateContent({
         model: 'gemini-4-hydrogen',
         contents: {
@@ -1045,6 +1177,7 @@ async function startServer() {
   });
 
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -1059,8 +1192,11 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Server running on http://localhost:${PORT}`);
+    console.log(`Server running on http://0.0.0.0:${PORT}`);
   });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

@@ -1,11 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import {
-  ArrowDownToLine,
-  ArrowUpFromLine,
+  Check,
   CheckCircle2,
+  Code2,
+  Copy,
   ExternalLink,
   FileSpreadsheet,
   KeyRound,
+  Link2,
   RefreshCw,
   Save,
   Shield,
@@ -13,20 +15,16 @@ import {
   Unplug,
   UserPlus,
 } from 'lucide-react';
+import { GOOGLE_APPS_SCRIPT_CODE } from '../data/appsScriptTemplate';
 import { DEPARTMENTS, RANKS } from '../data/handbookData';
 import {
-  diffPegawaiRowsWithEmployees,
-  LiveSheetSnapshot,
   PEGAWAI_HEADERS,
-  SPREADSHEET_TITLE,
   TAB_ABSENSI,
   TAB_AKUN_HR,
   TAB_ASESMEN,
   TAB_PEGAWAI,
-} from '../services/googleWorkspaceSync';
+} from '../services/sheetScriptClient';
 import { SavedAssessmentSession } from './AssessmentView';
-import { GoogleSignInButton } from './GoogleSignInButton';
-import { getActiveFirebaseProjectInfo } from '../firebase';
 import {
   formatIndonesiaDateLabel,
   formatIndonesiaTimeShort,
@@ -41,29 +39,22 @@ import {
 } from '../types/hr';
 
 interface GoogleSheetsDatabaseViewProps {
-  accessToken: string | null;
-  connectedGoogleEmail?: string | null;
-  driveAutoSyncConfirmed?: boolean;
+  sheetConnected: boolean;
+  activeScriptUrl: string;
+  connectorSource: 'env' | 'server' | 'client' | 'none';
   workspaceConfig: WorkspaceSheetConfig | null;
   employees: EmployeeRecord[];
   attendanceLogs: AttendanceRecord[];
   assessments: SavedAssessmentSession[];
   hrAccounts: HrAccountCredential[];
-  liveSnapshot: LiveSheetSnapshot | null;
   syncing: boolean;
-  hasPendingSync: boolean;
   hasEnvAdminPasscode: boolean;
-  onConnectGoogleWorkspace: () => Promise<void>;
-  onInitializeOrAttachSpreadsheet: () => void;
-  onAttachCustomSpreadsheet?: (urlOrId: string) => void;
-  onPushAllToSheets: () => void;
-  onPullFromSheets: () => Promise<LiveSheetSnapshot | null>;
-  onHydrateFromSheetReplace?: () => Promise<void>;
+  onConnectScriptUrl: (scriptUrl: string) => Promise<void>;
+  onDisconnectScriptUrl: () => Promise<void>;
+  onRefreshFromSheet: () => Promise<void>;
+  onPushReplaceAllToSheet: () => Promise<void>;
   onToggleAutoPull: (enabled: boolean) => Promise<void>;
-  onApplyEmployeeUpdatesFromSheet: (
-    updates: Array<{ employee: EmployeeRecord; fields: Partial<EmployeeRecord> }>
-  ) => Promise<void>;
-  onSaveInlineEmployeeAndPush: (updated: EmployeeRecord) => void;
+  onSaveInlineEmployee: (updated: EmployeeRecord) => Promise<void>;
   onCreateHrAccount: (payload: {
     username: string;
     displayName: string;
@@ -77,27 +68,22 @@ interface GoogleSheetsDatabaseViewProps {
 }
 
 export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> = ({
-  accessToken,
-  connectedGoogleEmail,
-  driveAutoSyncConfirmed = false,
+  sheetConnected,
+  activeScriptUrl,
+  connectorSource,
   workspaceConfig,
   employees,
   attendanceLogs,
   assessments,
   hrAccounts,
-  liveSnapshot,
   syncing,
-  hasPendingSync,
   hasEnvAdminPasscode,
-  onConnectGoogleWorkspace,
-  onInitializeOrAttachSpreadsheet,
-  onAttachCustomSpreadsheet,
-  onPushAllToSheets,
-  onPullFromSheets,
-  onHydrateFromSheetReplace,
+  onConnectScriptUrl,
+  onDisconnectScriptUrl,
+  onRefreshFromSheet,
+  onPushReplaceAllToSheet,
   onToggleAutoPull,
-  onApplyEmployeeUpdatesFromSheet,
-  onSaveInlineEmployeeAndPush,
+  onSaveInlineEmployee,
   onCreateHrAccount,
   onToggleHrAccountActive,
   onDeleteHrAccount,
@@ -109,10 +95,17 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
   >('pegawai');
   const [editingRowId, setEditingRowId] = useState<string | null>(null);
   const [draftEmployee, setDraftEmployee] = useState<EmployeeRecord | null>(null);
-  const [pullNotice, setPullNotice] = useState<string | null>(null);
-  const [pullError, setPullError] = useState<string | null>(null);
-  const [customSheetInput, setCustomSheetInput] = useState('');
-  const [showSwitchSheet, setShowSwitchSheet] = useState(false);
+  const [savingRow, setSavingRow] = useState(false);
+
+  // Apps Script Link Connector UI
+  const [scriptUrlInput, setScriptUrlInput] = useState(activeScriptUrl || '');
+  const [showScriptCode, setShowScriptCode] = useState(!sheetConnected);
+  const [copiedScript, setCopiedScript] = useState(false);
+  const [copiedEnvLine, setCopiedEnvLine] = useState(false);
+  const [connectBusy, setConnectBusy] = useState(false);
+  const [connectError, setConnectError] = useState<string | null>(null);
+  const [connectNotice, setConnectNotice] = useState<string | null>(null);
+  const [showSwitchLink, setShowSwitchLink] = useState(false);
 
   // HR Account & Password creation state (Admin-only)
   const [newUsername, setNewUsername] = useState('');
@@ -131,52 +124,66 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
   const [resetSessionsBusy, setResetSessionsBusy] = useState(false);
   const [confirmResetSessions, setConfirmResetSessions] = useState(false);
 
-  const detectedDiffs = liveSnapshot
-    ? diffPegawaiRowsWithEmployees(liveSnapshot.pegawaiRows, employees)
-    : [];
-
   useEffect(() => {
-    setPullNotice(null);
-  }, [workspaceConfig?.spreadsheetId]);
+    if (activeScriptUrl && !scriptUrlInput) {
+      setScriptUrlInput(activeScriptUrl);
+    }
+  }, [activeScriptUrl, scriptUrlInput]);
 
-  const handleManualPull = async () => {
-    setPullError(null);
-    setPullNotice(null);
+  const handleCopyScript = async () => {
     try {
-      const snap = await onPullFromSheets();
-      if (!snap) return;
-      const diffs = diffPegawaiRowsWithEmployees(snap.pegawaiRows, employees);
-      const akunCount = snap.akunRows.length > 1 ? snap.akunRows.length - 1 : 0;
-      if (diffs.length === 0) {
-        setPullNotice(
-          `Database otomatis terbuka dari Google Sheets (${
-            snap.pegawaiRows.length > 0 ? snap.pegawaiRows.length - 1 : 0
-          } pegawai, ${akunCount} akun HR). Sudah sinkron dengan web.`
-        );
-      } else {
-        setPullNotice(
-          `Ditemukan ${diffs.length} perubahan baris Pegawai dari Google Sheets yang siap diterapkan ke web.`
-        );
-      }
-    } catch (err) {
-      setPullError(
-        err instanceof Error ? err.message : 'Gagal membaca data dari Google Sheets.'
-      );
+      await navigator.clipboard.writeText(GOOGLE_APPS_SCRIPT_CODE);
+      setCopiedScript(true);
+      window.setTimeout(() => setCopiedScript(false), 2500);
+    } catch {
+      setConnectError('Gagal menyalin otomatis. Buka pratinjau script lalu salin secara manual.');
+      setShowScriptCode(true);
     }
   };
 
-  const handleApplySheetDiffs = async () => {
-    if (detectedDiffs.length === 0) return;
-    setPullError(null);
-    await onApplyEmployeeUpdatesFromSheet(
-      detectedDiffs.map((d) => ({
-        employee: d.employee,
-        fields: d.updatedFields,
-      }))
-    );
-    setPullNotice(
-      `${detectedDiffs.length} pembaruan dari Google Sheets berhasil disinkronkan ke web secara real-time.`
-    );
+  const handleCopyEnvLine = async () => {
+    if (!activeScriptUrl) return;
+    try {
+      await navigator.clipboard.writeText(`GOOGLE_SHEET_WEBAPP_URL=${activeScriptUrl}`);
+      setCopiedEnvLine(true);
+      window.setTimeout(() => setCopiedEnvLine(false), 2500);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleConnectSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setConnectError(null);
+    setConnectNotice(null);
+    setConnectBusy(true);
+    try {
+      await onConnectScriptUrl(scriptUrlInput.trim());
+      setConnectNotice(
+        'Google Sheet berhasil terhubung tanpa login! 5 tab database otomatis siap dipakai dan tersinkron langsung.'
+      );
+      setShowSwitchLink(false);
+      setShowScriptCode(false);
+    } catch (err) {
+      setConnectError(
+        err instanceof Error ? err.message : 'Gagal menghubungkan link Web App Google Sheet.'
+      );
+    } finally {
+      setConnectBusy(false);
+    }
+  };
+
+  const handleManualRefresh = async () => {
+    setConnectError(null);
+    setConnectNotice(null);
+    try {
+      await onRefreshFromSheet();
+      setConnectNotice('Data terbaru berhasil ditarik langsung dari Google Sheet Anda.');
+    } catch (err) {
+      setConnectError(
+        err instanceof Error ? err.message : 'Gagal membaca data dari Google Sheet.'
+      );
+    }
   };
 
   const handleAddAccountSubmit = async (e: React.FormEvent) => {
@@ -208,7 +215,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
       setNewDisplayName('');
       setNewPassword('');
       setAccountMsg(
-        `Akun ${newRole.toUpperCase()} "${uname}" berhasil dibuat dengan hash scrypt dan siap disinkronkan ke Google Drive.`
+        `Akun ${newRole.toUpperCase()} "${uname}" tersimpan langsung ke tab ${TAB_AKUN_HR} Google Sheet Anda.`
       );
     } catch (err) {
       setAccountErr(err instanceof Error ? err.message : 'Gagal membuat akun.');
@@ -229,7 +236,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
       await onChangeAdminPassword(curAdminPw, nextAdminPw);
       setCurAdminPw('');
       setNextAdminPw('');
-      setAdminPwMsg('Password Admin berhasil diperbarui dan dicadangkan ke Google Drive.');
+      setAdminPwMsg('Password Admin berhasil diperbarui di Google Sheet.');
     } catch (err) {
       setAdminPwErr(err instanceof Error ? err.message : 'Gagal mengubah password Admin.');
     }
@@ -237,8 +244,8 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
 
   return (
     <div className="space-y-6">
-      {/* Drive & Sheets Connection Header */}
-      <div className="bg-white dark:bg-[#161B22] border-2 border-[#111113] dark:border-[#3B4659] shadow-[6px_6px_0px_#111113] dark:shadow-[6px_6px_0px_#000000] p-4 sm:p-5 space-y-4">
+      {/* Main Google Sheet Zero-Login Connector Card */}
+      <div className="bg-white dark:bg-[#161B22] border-2 border-[#111113] dark:border-[#3B4659] shadow-[6px_6px_0px_#111113] dark:shadow-[6px_6px_0px_#000000] p-4 sm:p-5 space-y-5">
         <div className="flex flex-wrap items-start justify-between gap-4 border-b-2 border-[#111113] dark:border-[#3B4659] pb-4">
           <div className="flex items-start gap-3">
             <div className="w-10 h-10 bg-[#111113] dark:bg-[#1E2530] border border-transparent dark:border-[#3B4659] text-[#F8F7F4] flex items-center justify-center shrink-0">
@@ -247,13 +254,13 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
             <div>
               <div className="inline-flex items-center gap-1.5 font-mono text-[10px] font-bold uppercase tracking-wider text-[#d35400] dark:text-[#fb923c]">
                 <Shield className="w-3.5 h-3.5 text-[#111113] dark:text-[#F3F1EC]" />
-                Akses Terbatas Khusus Admin
+                Database Tunggal Google Sheet · Tanpa Login Google
               </div>
               <h2 className="text-lg font-bold text-[#111113] dark:text-[#F3F1EC]">
-                Database Utama Google Sheet Admin &amp; Kredensial
+                Hubungkan Google Sheet via Link Apps Script
               </h2>
               <p className="text-xs text-[#111113]/65 dark:text-[#F3F1EC]/65 mt-0.5">
-                Seluruh data pegawai, asesmen, absensi, serta akun HR menjadikan Google Sheet Admin sebagai sumber utama dan tersinkron otomatis ke seluruh kota.
+                Semua database lama (SQL/Firebase) sudah dihapus. Web ini membaca dan menulis langsung ke Google Sheet Anda hanya dengan 1 link Web App Apps Script.
               </p>
             </div>
           </div>
@@ -267,266 +274,246 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                 className="w-full sm:w-auto min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#1E2530] font-mono text-[11px] font-bold uppercase tracking-wider text-[#111113] dark:text-[#F3F1EC] hover:bg-[#111113] dark:hover:bg-[#ea6c1f] hover:text-[#F8F7F4] dark:hover:text-white transition-colors shrink-0"
               >
                 <ExternalLink className="w-3.5 h-3.5" />
-                Buka di Google Sheets
+                Buka Google Sheet
               </a>
             )}
         </div>
 
-        {/* Access Token / Spreadsheet Linking States */}
-        {!accessToken ? (
-          <div className="p-4 bg-[#fff7ed] dark:bg-amber-950/40 border-2 border-[#d35400] dark:border-amber-700 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-4">
-              <div className="space-y-1 text-xs text-[#111113] dark:text-[#F3F1EC] max-w-xl">
-                <div className="font-bold flex items-center gap-1.5 text-[#d35400] dark:text-[#fb923c]">
-                  <Unplug className="w-4 h-4" />
-                  Hubungkan Akun Google Drive Admin
-                </div>
-                <p className="text-[#111113]/80 dark:text-[#F3F1EC]/80">
-                  Masuk dengan akun Google Admin Anda agar file Spreadsheet database di Google Drive terbuka otomatis ke web dan setiap penambahan akun/password HR tersinkron ke Drive.
-                </p>
-              </div>
-              <div className="w-full sm:w-64 shrink-0">
-                <GoogleSignInButton
-                  onClick={onConnectGoogleWorkspace}
-                  label="Hubungkan Google Drive Admin"
-                />
-              </div>
-            </div>
-            {(() => {
-              const fbInfo = getActiveFirebaseProjectInfo();
-              if (!fbInfo.currentHostname || fbInfo.currentHostname === 'localhost') return null;
-              return (
-                <div className="pt-2.5 border-t border-[#d35400]/30 font-mono text-[11px] text-[#111113]/75 dark:text-[#F3F1EC]/75">
-                  Catatan Deploy Netlify: Pastikan domain{' '}
-                  <strong className="text-[#111113] dark:text-[#F3F1EC]">
-                    {fbInfo.currentHostname}
-                  </strong>{' '}
-                  terdaftar pada{' '}
-                  <strong>Firebase Console ({fbInfo.projectId}) → Authentication → Settings → Authorized domains</strong>{' '}
-                  agar login Google Drive tidak memunculkan <code>auth/unauthorized-domain</code>.
-                </div>
-              );
-            })()}
-          </div>
-        ) : !workspaceConfig ? (
-          <div className="p-4 bg-[#F8F7F4] dark:bg-[#1E2530] border border-[#111113] dark:border-[#3B4659] space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-4">
-              <div className="space-y-1 text-xs text-[#111113]/80 dark:text-[#F3F1EC]/80 max-w-xl">
-                {connectedGoogleEmail && (
-                  <div className="font-mono text-[11px] font-bold text-[#15803d] dark:text-emerald-300">
-                    Drive Terhubung: {connectedGoogleEmail}
-                  </div>
-                )}
-                <div className="font-bold text-[#111113] dark:text-[#F3F1EC]">
-                  Siapkan File Spreadsheet di Google Drive Anda
-                </div>
-                <p>
-                  Buat file baru bernama{' '}
-                  <strong className="text-[#111113] dark:text-[#F3F1EC]">{SPREADSHEET_TITLE}</strong> dengan tab{' '}
-                  <code className="font-mono font-bold">{TAB_PEGAWAI}</code>,{' '}
-                  <code className="font-mono font-bold">{TAB_ABSENSI}</code>,{' '}
-                  <code className="font-mono font-bold">{TAB_ASESMEN}</code>, dan{' '}
-                  <code className="font-mono font-bold">{TAB_AKUN_HR}</code>.
-                </p>
-              </div>
-              <button
-                type="button"
-                disabled={syncing}
-                onClick={onInitializeOrAttachSpreadsheet}
-                className="w-full sm:w-auto min-h-[44px] px-4 py-2.5 bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white font-display uppercase tracking-wider text-xs font-bold hover:bg-[#d35400] dark:hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer disabled:opacity-50"
-              >
-                {syncing ? 'Menyiapkan...' : 'Buat / Temukan Otomatis di Drive Saya'}
-              </button>
-            </div>
-
-            {onAttachCustomSpreadsheet && (
-              <div className="pt-3 border-t border-[#111113]/20 dark:border-[#3B4659] flex flex-col sm:flex-row gap-2">
-                <input
-                  type="text"
-                  value={customSheetInput}
-                  onChange={(e) => setCustomSheetInput(e.target.value)}
-                  placeholder="Atau tempel URL / ID Google Spreadsheet milik Anda di sini..."
-                  className="flex-1 min-h-[44px] px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-xs text-[#111113] dark:text-[#F3F1EC]"
-                />
-                <button
-                  type="button"
-                  disabled={syncing || !customSheetInput.trim()}
-                  onClick={() => {
-                    onAttachCustomSpreadsheet(customSheetInput);
-                  }}
-                  className="min-h-[44px] px-4 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#161B22] font-display uppercase tracking-wider text-xs font-bold text-[#111113] dark:text-[#F3F1EC] hover:bg-[#111113] hover:text-[#F8F7F4] dark:hover:bg-[#ea6c1f] dark:hover:text-white transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
-                >
-                  Tautkan Spreadsheet Ini
-                </button>
-              </div>
-            )}
-          </div>
-        ) : (
+        {/* Status Bar when connected */}
+        {sheetConnected && workspaceConfig ? (
           <div className="space-y-3">
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">
-              <div className="lg:col-span-5 space-y-1 text-xs">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-center p-4 bg-[#f0fdf4] dark:bg-emerald-950/30 border-2 border-[#15803d] dark:border-emerald-700">
+              <div className="lg:col-span-6 space-y-1 text-xs">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="v1-label">File Google Drive Terhubung</span>
-                  {driveAutoSyncConfirmed && workspaceConfig.autoPullEnabled && (
-                    <span className="px-1.5 py-0.5 bg-[#f0fdf4] dark:bg-emerald-950/60 border border-[#15803d] dark:border-emerald-700 font-mono text-[10px] font-bold uppercase text-[#15803d] dark:text-emerald-300">
-                      Auto-Sinkron Aktif
-                    </span>
-                  )}
+                  <span className="font-mono text-[10px] font-bold uppercase tracking-wider text-[#15803d] dark:text-emerald-300 flex items-center gap-1">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    Google Sheet Aktif Sebagai Database Utama
+                  </span>
+                  <span className="px-1.5 py-0.5 bg-white dark:bg-[#0D1117] border border-[#15803d] dark:border-emerald-700 font-mono text-[10px] font-bold uppercase text-[#15803d] dark:text-emerald-300">
+                    {connectorSource === 'env'
+                      ? 'Global Server / Netlify ENV'
+                      : connectorSource === 'server'
+                      ? 'Tersimpan di Server'
+                      : 'Tersimpan di Browser'}
+                  </span>
                 </div>
-                <div className="font-bold text-[#111113] dark:text-[#F3F1EC] truncate">
+                <div className="font-bold text-sm text-[#111113] dark:text-[#F3F1EC] truncate">
                   {workspaceConfig.spreadsheetTitle}
                 </div>
-                <div className="font-mono text-[11px] text-[#111113]/60 dark:text-[#F3F1EC]/60 truncate">
-                  {connectedGoogleEmail ? `${connectedGoogleEmail} · ` : ''}
-                  ID: {workspaceConfig.spreadsheetId} · Sinkron terakhir:{' '}
+                <div className="font-mono text-[11px] text-[#111113]/70 dark:text-[#F3F1EC]/70 truncate">
+                  ID: {workspaceConfig.spreadsheetId} · Tarik terakhir:{' '}
                   {workspaceConfig.lastSyncedAt
                     ? formatIndonesiaTimeWithSeconds(workspaceConfig.lastSyncedAt)
                     : 'Baru dimuat'}
                 </div>
               </div>
 
-              <div className="lg:col-span-7 flex flex-wrap items-center justify-start lg:justify-end gap-2">
-                <label className="min-h-[44px] inline-flex items-center gap-2 px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#1E2530] font-mono text-[11px] font-bold text-[#111113] dark:text-[#F3F1EC] cursor-pointer">
+              <div className="lg:col-span-6 flex flex-wrap items-center justify-start lg:justify-end gap-2">
+                <label className="min-h-[42px] inline-flex items-center gap-2 px-3 py-1.5 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#1E2530] font-mono text-[11px] font-bold text-[#111113] dark:text-[#F3F1EC] cursor-pointer">
                   <input
                     type="checkbox"
                     checked={workspaceConfig.autoPullEnabled}
                     onChange={(e) => onToggleAutoPull(e.target.checked)}
                     className="w-4 h-4 accent-[#d35400]"
                   />
-                  Sinkron Otomatis Real-Time
+                  Auto-Refresh Real-Time
                 </label>
 
                 <button
                   type="button"
                   disabled={syncing}
-                  onClick={handleManualPull}
-                  className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#1E2530] font-mono text-[11px] font-bold uppercase tracking-wider text-[#111113] dark:text-[#F3F1EC] hover:bg-[#F8F7F4] dark:hover:bg-[#0D1117] cursor-pointer disabled:opacity-50"
+                  onClick={handleManualRefresh}
+                  className="min-h-[42px] inline-flex items-center gap-1.5 px-3.5 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#1E2530] font-mono text-[11px] font-bold uppercase tracking-wider text-[#111113] dark:text-[#F3F1EC] hover:bg-[#111113] hover:text-white dark:hover:bg-[#ea6c1f] cursor-pointer disabled:opacity-50"
                 >
-                  <ArrowDownToLine className="w-3.5 h-3.5" />
-                  Tarik dari Sheet Admin
+                  <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+                  Tarik Terbaru
                 </button>
 
-                {onHydrateFromSheetReplace && (
+                <button
+                  type="button"
+                  onClick={() => setShowSwitchLink((prev) => !prev)}
+                  className="min-h-[42px] px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#1E2530] font-mono text-[11px] font-bold uppercase tracking-wider text-[#111113] dark:text-[#F3F1EC] hover:bg-[#F8F7F4] dark:hover:bg-[#0D1117] cursor-pointer"
+                >
+                  {showSwitchLink ? 'Tutup Ganti Link' : 'Ganti Link'}
+                </button>
+
+                {connectorSource !== 'env' && (
                   <button
                     type="button"
-                    disabled={syncing}
+                    disabled={connectBusy}
                     onClick={async () => {
-                      setPullError(null);
-                      setPullNotice(null);
+                      setConnectBusy(true);
                       try {
-                        await onHydrateFromSheetReplace();
-                        setPullNotice(
-                          'Seluruh data web (Pegawai, Absensi, Asesmen, Akun HR) telah disamakan persis dengan isi Google Sheet Admin.'
-                        );
-                      } catch (err) {
-                        setPullError(
-                          err instanceof Error ? err.message : 'Gagal memuat penuh dari Google Sheet.'
-                        );
+                        await onDisconnectScriptUrl();
+                        setScriptUrlInput('');
+                        setConnectNotice('Koneksi Google Sheet diputuskan.');
+                      } finally {
+                        setConnectBusy(false);
                       }
                     }}
-                    className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 border border-[#111113] dark:border-[#3B4659] bg-[#fff7ed] dark:bg-amber-950/50 font-mono text-[11px] font-bold uppercase tracking-wider text-[#d35400] dark:text-amber-300 hover:bg-[#d35400] hover:text-white cursor-pointer disabled:opacity-50"
+                    className="min-h-[42px] inline-flex items-center gap-1.5 px-3 py-2 border border-[#b91c1c] bg-white dark:bg-[#161B22] font-mono text-[11px] font-bold uppercase tracking-wider text-[#b91c1c] dark:text-red-400 hover:bg-[#b91c1c] hover:text-white cursor-pointer disabled:opacity-50"
                   >
-                    <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
-                    Muat Penuh dari Sheet
+                    <Unplug className="w-3.5 h-3.5" />
+                    Putuskan
                   </button>
                 )}
+              </div>
+            </div>
 
-                <button
-                  type="button"
-                  disabled={syncing}
-                  onClick={onPushAllToSheets}
-                  className={`min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 font-display uppercase tracking-wider text-xs font-bold text-white cursor-pointer disabled:opacity-50 ${
-                    hasPendingSync
-                      ? 'bg-[#15803d] hover:bg-[#166534]'
-                      : 'bg-[#111113] dark:bg-[#ea6c1f] hover:bg-[#d35400]'
-                  }`}
-                >
-                  <ArrowUpFromLine className="w-3.5 h-3.5" />
-                  {hasPendingSync ? 'Sinkronkan Perubahan' : 'Kirim ke Sheet Admin'}
-                </button>
-
-                {onAttachCustomSpreadsheet && (
+            {/* Netlify Multi-City Permanent Env Helper */}
+            {activeScriptUrl && connectorSource !== 'env' && (
+              <div className="p-3.5 bg-[#F8F7F4] dark:bg-[#1E2530] border border-[#111113] dark:border-[#3B4659] text-xs space-y-2">
+                <div className="font-bold text-[#111113] dark:text-[#F3F1EC]">
+                  Untuk Deploy ke Netlify (Agar Semua Pegawai Beda Kota Otomatis Terhubung Tanpa Tempel Link Ulang):
+                </div>
+                <p className="text-[#111113]/75 dark:text-[#F3F1EC]/75">
+                  Tambahkan 1 baris Environment Variable ini di <strong>Netlify → Site configuration → Environment variables</strong> lalu redeploy:
+                </p>
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                  <code className="flex-1 px-3 py-2 bg-white dark:bg-[#0D1117] border border-[#111113] dark:border-[#3B4659] font-mono text-[11px] text-[#111113] dark:text-[#F3F1EC] break-all">
+                    GOOGLE_SHEET_WEBAPP_URL={activeScriptUrl}
+                  </code>
                   <button
                     type="button"
-                    onClick={() => setShowSwitchSheet((prev) => !prev)}
-                    className="min-h-[44px] px-3 py-2 border border-[#111113]/40 dark:border-[#3B4659] bg-white dark:bg-[#1E2530] font-mono text-[10px] font-bold uppercase tracking-wider text-[#111113]/75 dark:text-[#F3F1EC]/75 hover:border-[#111113] hover:text-[#111113] dark:hover:text-[#F3F1EC] cursor-pointer"
+                    onClick={handleCopyEnvLine}
+                    className="min-h-[38px] inline-flex items-center justify-center gap-1.5 px-3 py-1.5 bg-[#111113] dark:bg-[#ea6c1f] text-white font-mono text-[11px] font-bold uppercase tracking-wider hover:bg-[#d35400] cursor-pointer shrink-0"
                   >
-                    {showSwitchSheet ? 'Tutup Ganti Sheet' : 'Ganti Sheet'}
+                    {copiedEnvLine ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    {copiedEnvLine ? 'Tersalin' : 'Salin ENV'}
                   </button>
-                )}
+                </div>
               </div>
+            )}
+          </div>
+        ) : (
+          <div className="p-4 bg-[#fff7ed] dark:bg-amber-950/35 border-2 border-[#d35400] dark:border-amber-700 text-xs space-y-1.5">
+            <div className="font-bold text-[#d35400] dark:text-[#fb923c] flex items-center gap-1.5">
+              <Unplug className="w-4 h-4" />
+              Google Sheet Belum Terhubung
             </div>
+            <p className="text-[#111113]/85 dark:text-[#F3F1EC]/85">
+              Ikuti 2 langkah singkat di bawah: salin script ke Google Sheet Anda, lalu tempel link Web App (<code className="font-mono font-bold">/exec</code>) untuk langsung menjadikan Google Sheet sebagai database web ini.
+            </p>
+          </div>
+        )}
 
-            {showSwitchSheet && onAttachCustomSpreadsheet && (
-              <div className="p-3 bg-[#F8F7F4] dark:bg-[#1E2530] border border-[#111113] dark:border-[#3B4659] flex flex-col sm:flex-row gap-2">
-                <input
-                  type="text"
-                  value={customSheetInput}
-                  onChange={(e) => setCustomSheetInput(e.target.value)}
-                  placeholder="Tempel URL atau ID Google Spreadsheet baru milik Anda..."
-                  className="flex-1 min-h-[40px] px-3 py-1.5 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-xs text-[#111113] dark:text-[#F3F1EC]"
-                />
+        {/* Step 1 & Step 2: Script Copy + Paste Link Form */}
+        {(!sheetConnected || showSwitchLink) && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            {/* Step 1: Copy Apps Script */}
+            <div className="lg:col-span-6 p-4 bg-[#F8F7F4] dark:bg-[#1E2530] border-2 border-[#111113] dark:border-[#3B4659] space-y-3 text-xs">
+              <div className="font-mono text-[10px] font-bold uppercase tracking-wider text-[#d35400] dark:text-[#fb923c]">
+                Langkah 1 · Pasang Script di Google Sheet Anda
+              </div>
+              <ol className="list-decimal pl-4 space-y-1.5 text-[#111113]/85 dark:text-[#F3F1EC]/85 leading-relaxed">
+                <li>
+                  Buka Google Sheet baru atau milik Anda, lalu klik menu <strong>Ekstensi (Extensions) → Apps Script</strong>.
+                </li>
+                <li>
+                  Hapus seluruh isi editor, lalu <strong>Tempel (Paste)</strong> script di bawah dan tekan <strong>Simpan (Ctrl+S)</strong>.
+                </li>
+                <li>
+                  Klik <strong>Terapkan (Deploy) → Deployment Baru</strong>, pilih jenis <strong>Aplikasi Web (Web App)</strong>:
+                  <br />• Jalankan sebagai (<em>Execute as</em>): <strong>Saya (Me)</strong>
+                  <br />• Yang memiliki akses (<em>Who has access</em>): <strong>Siapa saja (Anyone)</strong>
+                </li>
+                <li>
+                  Klik <strong>Terapkan (Deploy)</strong>, beri izin akses Google sekali saja, lalu <strong>Salin URL Web App</strong> yang berakhiran <code className="font-mono font-bold">/exec</code>.
+                </li>
+              </ol>
+
+              <div className="flex flex-wrap gap-2 pt-1">
                 <button
                   type="button"
-                  disabled={syncing || !customSheetInput.trim()}
-                  onClick={() => {
-                    onAttachCustomSpreadsheet(customSheetInput);
-                    setShowSwitchSheet(false);
-                  }}
-                  className="min-h-[40px] px-4 py-1.5 bg-[#111113] dark:bg-[#ea6c1f] text-white font-display uppercase tracking-wider text-xs font-bold hover:bg-[#d35400] cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                  onClick={handleCopyScript}
+                  className="min-h-[42px] inline-flex items-center gap-1.5 px-4 py-2 bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white font-display uppercase tracking-wider text-xs font-bold hover:bg-[#d35400] transition-colors cursor-pointer"
                 >
-                  Tautkan Spreadsheet Ini
+                  {copiedScript ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+                  {copiedScript ? 'Script Tersalin!' : 'Salin Script Google Sheet (Code.gs)'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowScriptCode((prev) => !prev)}
+                  className="min-h-[42px] inline-flex items-center gap-1.5 px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#161B22] font-mono text-[11px] font-bold uppercase tracking-wider text-[#111113] dark:text-[#F3F1EC] cursor-pointer"
+                >
+                  <Code2 className="w-3.5 h-3.5" />
+                  {showScriptCode ? 'Sembunyikan Kode' : 'Lihat Kode Script'}
                 </button>
               </div>
-            )}
-          </div>
-        )}
+            </div>
 
-        {pullError && (
-          <div className="p-3 bg-[#fef2f2] dark:bg-red-950/50 border border-[#b91c1c] dark:border-red-700 text-xs text-[#b91c1c] dark:text-red-300">
-            {pullError}
-          </div>
-        )}
+            {/* Step 2: Paste Web App URL */}
+            <form
+              onSubmit={handleConnectSubmit}
+              className="lg:col-span-6 p-4 bg-white dark:bg-[#0D1117] border-2 border-[#111113] dark:border-[#3B4659] space-y-3 text-xs flex flex-col justify-between"
+            >
+              <div className="space-y-3">
+                <div className="font-mono text-[10px] font-bold uppercase tracking-wider text-[#d35400] dark:text-[#fb923c]">
+                  Langkah 2 · Tempel Link Web App (/exec) di Sini
+                </div>
+                <p className="text-[#111113]/75 dark:text-[#F3F1EC]/75 leading-relaxed">
+                  Tidak perlu login akun Google di website ini. Cukup tempel link Web App dari Langkah 1, lalu sistem akan otomatis membuat 5 tab database (<code className="font-mono">{TAB_PEGAWAI}</code>, <code className="font-mono">{TAB_ABSENSI}</code>, <code className="font-mono">{TAB_ASESMEN}</code>, <code className="font-mono">{TAB_AKUN_HR}</code>, <code className="font-mono">Pengaturan</code>).
+                </p>
+                <div>
+                  <label className="block v1-label mb-1">
+                    URL Web App Google Apps Script
+                  </label>
+                  <input
+                    type="url"
+                    value={scriptUrlInput}
+                    onChange={(e) => setScriptUrlInput(e.target.value)}
+                    placeholder="https://script.google.com/macros/s/AKfycb.../exec"
+                    className="w-full min-h-[44px] px-3 py-2 border-2 border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#161B22] font-mono text-xs text-[#111113] dark:text-[#F3F1EC]"
+                    required
+                  />
+                </div>
+              </div>
 
-        {pullNotice && (
-          <div className="p-3 bg-[#f0fdf4] dark:bg-emerald-950/50 border border-[#15803d] dark:border-emerald-700 text-xs text-[#15803d] dark:text-emerald-300 flex flex-wrap items-center justify-between gap-3">
-            <span className="flex items-center gap-2 font-semibold">
-              <CheckCircle2 className="w-4 h-4 shrink-0" />
-              {pullNotice}
-            </span>
-            {detectedDiffs.length > 0 && (
               <button
-                type="button"
-                onClick={handleApplySheetDiffs}
-                className="min-h-[40px] px-3 py-1.5 bg-[#15803d] text-white font-mono text-[11px] font-bold uppercase tracking-wider hover:bg-[#111113] cursor-pointer"
+                type="submit"
+                disabled={connectBusy || !scriptUrlInput.trim()}
+                className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-[#15803d] text-white font-display uppercase tracking-wider text-xs font-bold hover:bg-[#111113] dark:hover:bg-[#ea6c1f] transition-colors cursor-pointer disabled:opacity-50"
               >
-                Terapkan {detectedDiffs.length} Perubahan ke Web
+                <Link2 className="w-4 h-4" />
+                {connectBusy ? 'Menghubungkan & Memverifikasi Sheet...' : 'Hubungkan & Jadikan Database'}
               </button>
-            )}
+            </form>
           </div>
         )}
 
-        {detectedDiffs.length > 0 && (
-          <div className="border-2 border-[#d35400] dark:border-amber-700 bg-[#fff7ed] dark:bg-amber-950/40 p-3 text-xs space-y-2">
-            <div className="font-bold text-[#111113] dark:text-[#F3F1EC] flex flex-wrap items-center justify-between gap-3">
-              <span>Perubahan Terdeteksi Langsung dari File Google Sheets:</span>
+        {/* Expandable Script Preview Box */}
+        {showScriptCode && (
+          <div className="border-2 border-[#111113] dark:border-[#3B4659] bg-[#111113] text-[#F8F7F4]">
+            <div className="px-3.5 py-2 border-b border-white/15 flex items-center justify-between gap-2">
+              <span className="font-mono text-[11px] font-bold uppercase tracking-wider text-[#fb923c]">
+                Code.gs — Google Apps Script Database Backend
+              </span>
               <button
                 type="button"
-                onClick={handleApplySheetDiffs}
-                className="min-h-[40px] inline-flex items-center gap-1 px-3 py-1.5 bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white font-mono text-[11px] font-bold uppercase tracking-wider hover:bg-[#d35400] hover:text-white cursor-pointer"
+                onClick={handleCopyScript}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-[#d35400] text-white font-mono text-[10px] font-bold uppercase tracking-wider hover:bg-white hover:text-[#111113] cursor-pointer"
               >
-                <RefreshCw className="w-3 h-3" />
-                Impor ke Basis Data Web
+                {copiedScript ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                {copiedScript ? 'Tersalin' : 'Salin Semua'}
               </button>
             </div>
-            <ul className="space-y-1 text-[#111113]/85 dark:text-[#F3F1EC]/85 list-disc pl-4">
-              {detectedDiffs.map((d) => (
-                <li key={d.employee.id}>
-                  <strong>{d.employee.fullName}</strong> ({d.employee.nip}):{' '}
-                  {d.changedLabels.join('; ')}
-                </li>
-              ))}
-            </ul>
+            <pre className="p-3.5 text-[11px] font-mono overflow-x-auto max-h-80 leading-relaxed select-all">
+              {GOOGLE_APPS_SCRIPT_CODE}
+            </pre>
+          </div>
+        )}
+
+        {connectError && (
+          <div className="p-3 bg-[#fef2f2] dark:bg-red-950/50 border border-[#b91c1c] dark:border-red-700 text-xs text-[#b91c1c] dark:text-red-300">
+            {connectError}
+          </div>
+        )}
+
+        {connectNotice && (
+          <div className="p-3 bg-[#f0fdf4] dark:bg-emerald-950/50 border border-[#15803d] dark:border-emerald-700 text-xs text-[#15803d] dark:text-emerald-300 flex items-center gap-2 font-semibold">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>{connectNotice}</span>
           </div>
         )}
       </div>
@@ -538,10 +525,10 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
             <UserPlus className="w-4 h-4 text-[#d35400] dark:text-[#fb923c] shrink-0" />
             <div>
               <h3 className="text-base font-bold text-[#111113] dark:text-[#F3F1EC]">
-                Kelola Akun &amp; Password HR (Otomatis Masuk Tab {TAB_AKUN_HR} Drive)
+                Kelola Akun &amp; Password HR (Tab {TAB_AKUN_HR} Google Sheet)
               </h3>
               <p className="text-[11px] text-[#111113]/65 dark:text-[#F3F1EC]/65">
-                Password dienkripsi satu arah (scrypt) di server dan otomatis tersimpan ke tab {TAB_AKUN_HR} Google Sheet Admin. Staf HR tidak dapat logout sendiri tanpa otorisasi Admin.
+                Password dienkripsi satu arah (scrypt) dan disimpan langsung ke tab {TAB_AKUN_HR} Google Sheet Anda.
               </p>
             </div>
           </div>
@@ -555,7 +542,8 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
               value={newUsername}
               onChange={(e) => setNewUsername(e.target.value)}
               placeholder="Username (cth: hr.sarah)"
-              className="sm:col-span-3 min-h-[44px] sm:min-h-[38px] px-2.5 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-[#111113] dark:text-[#F3F1EC]"
+              disabled={!sheetConnected}
+              className="sm:col-span-3 min-h-[44px] sm:min-h-[38px] px-2.5 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-[#111113] dark:text-[#F3F1EC] disabled:opacity-50"
               required
             />
             <input
@@ -563,7 +551,8 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
               value={newDisplayName}
               onChange={(e) => setNewDisplayName(e.target.value)}
               placeholder="Nama Lengkap"
-              className="sm:col-span-3 min-h-[44px] sm:min-h-[38px] px-2.5 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-[#111113] dark:text-[#F3F1EC]"
+              disabled={!sheetConnected}
+              className="sm:col-span-3 min-h-[44px] sm:min-h-[38px] px-2.5 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-[#111113] dark:text-[#F3F1EC] disabled:opacity-50"
               required
             />
             <input
@@ -571,20 +560,22 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
               placeholder="Password (min. 6)"
-              className="sm:col-span-3 min-h-[44px] sm:min-h-[38px] px-2.5 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-[#111113] dark:text-[#F3F1EC]"
+              disabled={!sheetConnected}
+              className="sm:col-span-3 min-h-[44px] sm:min-h-[38px] px-2.5 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-[#111113] dark:text-[#F3F1EC] disabled:opacity-50"
               required
             />
             <select
               value={newRole}
               onChange={(e) => setNewRole(e.target.value as 'hr' | 'admin')}
-              className="sm:col-span-1 min-h-[44px] sm:min-h-[38px] px-2 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-[#111113] dark:text-[#F3F1EC]"
+              disabled={!sheetConnected}
+              className="sm:col-span-1 min-h-[44px] sm:min-h-[38px] px-2 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-[#111113] dark:text-[#F3F1EC] disabled:opacity-50"
             >
               <option value="hr">HR</option>
               <option value="admin">Admin</option>
             </select>
             <button
               type="submit"
-              disabled={accountBusy}
+              disabled={accountBusy || !sheetConnected}
               className="sm:col-span-2 min-h-[44px] sm:min-h-[38px] px-3 py-2 bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white font-display uppercase tracking-wider font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer disabled:opacity-50"
             >
               {accountBusy ? '...' : '+ Tambah'}
@@ -617,7 +608,9 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                 {hrAccounts.length === 0 ? (
                   <tr>
                     <td colSpan={5} className="py-5 text-center text-[#111113]/60 dark:text-[#F3F1EC]/60">
-                      Belum ada akun HR tambahan. Tambahkan di atas untuk login staf HR.
+                      {sheetConnected
+                        ? 'Belum ada akun HR tambahan. Tambahkan di atas untuk login staf HR.'
+                        : 'Hubungkan link Google Sheet terlebih dahulu untuk mengelola akun HR.'}
                     </td>
                   </tr>
                 ) : (
@@ -661,16 +654,16 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
           </div>
         </div>
 
-        {/* Admin Password Settings */}
+        {/* Admin Password Settings & Global Session Reset */}
         <div className="lg:col-span-5 bg-white dark:bg-[#161B22] border-2 border-[#111113] dark:border-[#3B4659] shadow-[6px_6px_0px_#111113] dark:shadow-[6px_6px_0px_#000000] p-4 sm:p-5 space-y-4">
           <div className="flex items-center gap-2 border-b-2 border-[#111113] dark:border-[#3B4659] pb-3">
             <KeyRound className="w-4 h-4 text-[#d35400] dark:text-[#fb923c] shrink-0" />
             <div>
               <h3 className="text-base font-bold text-[#111113] dark:text-[#F3F1EC]">
-                Keamanan Password Admin Utama
+                Keamanan Password &amp; Reset Sesi
               </h3>
               <p className="text-[11px] text-[#111113]/65 dark:text-[#F3F1EC]/65">
-                Hanya Admin yang dapat membuka menu Database &amp; Google Drive Sheets.
+                Hanya Admin yang dapat mengubah link database dan mereset sesi perangkat lain.
               </p>
             </div>
           </div>
@@ -678,7 +671,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
           {hasEnvAdminPasscode ? (
             <div className="p-3 bg-[#F8F7F4] dark:bg-[#1E2530] border border-[#111113] dark:border-[#3B4659] text-xs text-[#111113]/80 dark:text-[#F3F1EC]/80">
               Password Admin utama saat ini diatur melalui variabel lingkungan{' '}
-              <code className="font-mono font-bold text-[#111113] dark:text-[#F3F1EC]">ADMIN_PASSCODE</code> pada pengaturan Secrets server.
+              <code className="font-mono font-bold text-[#111113] dark:text-[#F3F1EC]">ADMIN_PASSCODE</code> pada pengaturan Secrets server / Netlify.
             </div>
           ) : (
             <form onSubmit={handleAdminPwSubmit} className="space-y-3 text-xs">
@@ -688,7 +681,8 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                   type="password"
                   value={curAdminPw}
                   onChange={(e) => setCurAdminPw(e.target.value)}
-                  className="w-full min-h-[44px] px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-[#111113] dark:text-[#F3F1EC]"
+                  disabled={!sheetConnected}
+                  className="w-full min-h-[44px] px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-[#111113] dark:text-[#F3F1EC] disabled:opacity-50"
                   required
                 />
               </div>
@@ -700,7 +694,8 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                   type="password"
                   value={nextAdminPw}
                   onChange={(e) => setNextAdminPw(e.target.value)}
-                  className="w-full min-h-[44px] px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-[#111113] dark:text-[#F3F1EC]"
+                  disabled={!sheetConnected}
+                  className="w-full min-h-[44px] px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-[#111113] dark:text-[#F3F1EC] disabled:opacity-50"
                   required
                 />
               </div>
@@ -718,7 +713,8 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
 
               <button
                 type="submit"
-                className="w-full min-h-[44px] py-2.5 bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white font-display uppercase tracking-wider font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer"
+                disabled={!sheetConnected}
+                className="w-full min-h-[44px] py-2.5 bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white font-display uppercase tracking-wider font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer disabled:opacity-50"
               >
                 Perbarui Password Admin
               </button>
@@ -731,13 +727,14 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
               Kontrol Sesi &amp; Reset Paksa (Khusus Admin)
             </div>
             <p className="text-[11px] text-[#111113]/70 dark:text-[#F3F1EC]/70 leading-relaxed">
-              Staf HR tidak memiliki tombol logout. Gunakan tombol ini untuk memutus seluruh sesi Admin &amp; Staf HR yang sedang aktif di semua perangkat.
+              Gunakan tombol ini untuk memutus seluruh sesi Admin &amp; Staf HR yang sedang aktif di semua kota/perangkat sekaligus.
             </p>
             {!confirmResetSessions ? (
               <button
                 type="button"
+                disabled={!sheetConnected}
                 onClick={() => setConfirmResetSessions(true)}
-                className="w-full min-h-[44px] py-2.5 px-3 border-2 border-[#b91c1c] dark:border-red-600 bg-[#fef2f2] dark:bg-red-950/40 text-[#b91c1c] dark:text-red-300 font-display uppercase tracking-wider text-xs font-bold hover:bg-[#b91c1c] hover:text-white transition-colors cursor-pointer"
+                className="w-full min-h-[44px] py-2.5 px-3 border-2 border-[#b91c1c] dark:border-red-600 bg-[#fef2f2] dark:bg-red-950/40 text-[#b91c1c] dark:text-red-300 font-display uppercase tracking-wider text-xs font-bold hover:bg-[#b91c1c] hover:text-white transition-colors cursor-pointer disabled:opacity-50"
               >
                 Reset Semua Sesi Aktif Sekarang
               </button>
@@ -778,7 +775,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
         </div>
       </div>
 
-      {/* Interactive Web Spreadsheet Editor */}
+      {/* Interactive Live Spreadsheet Editor */}
       <div className="bg-white dark:bg-[#161B22] border-2 border-[#111113] dark:border-[#3B4659] shadow-[6px_6px_0px_#111113] dark:shadow-[6px_6px_0px_#000000]">
         <div className="px-4 py-3 border-b-2 border-[#111113] dark:border-[#3B4659] flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-1.5">
@@ -828,8 +825,27 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
             </button>
           </div>
 
-          <div className="font-mono text-[11px] text-[#111113]/65 dark:text-[#F3F1EC]/65">
-            Klik <strong className="text-[#111113] dark:text-[#F3F1EC]">Edit Baris</strong> untuk menyunting sel langsung dari web lalu menyinkronkan ke Google Sheets.
+          <div className="flex items-center gap-2">
+            {sheetConnected && (
+              <button
+                type="button"
+                disabled={syncing}
+                onClick={async () => {
+                  setConnectError(null);
+                  try {
+                    await onPushReplaceAllToSheet();
+                    setConnectNotice('Seluruh tabel berhasil disinkronkan ulang ke Google Sheet.');
+                  } catch (err) {
+                    setConnectError(
+                      err instanceof Error ? err.message : 'Gagal menulis ulang Google Sheet.'
+                    );
+                  }
+                }}
+                className="min-h-[36px] px-3 py-1 border border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#1E2530] font-mono text-[10px] font-bold uppercase tracking-wider text-[#111113] dark:text-[#F3F1EC] hover:bg-[#111113] hover:text-white cursor-pointer disabled:opacity-50"
+              >
+                Tulis Ulang Header &amp; Data Sheet
+              </button>
+            )}
           </div>
         </div>
 
@@ -854,7 +870,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                 {employees.length === 0 ? (
                   <tr>
                     <td colSpan={10} className="py-8 text-center text-[#111113]/60 dark:text-[#F3F1EC]/60">
-                      Belum ada baris pegawai.
+                      Belum ada baris pegawai di Google Sheet.
                     </td>
                   </tr>
                 ) : (
@@ -1028,18 +1044,30 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                             <div className="inline-flex items-center gap-1.5">
                               <button
                                 type="button"
-                                onClick={() => {
-                                  onSaveInlineEmployeeAndPush(draftEmployee);
-                                  setEditingRowId(null);
-                                  setDraftEmployee(null);
+                                disabled={savingRow}
+                                onClick={async () => {
+                                  setSavingRow(true);
+                                  setConnectError(null);
+                                  try {
+                                    await onSaveInlineEmployee(draftEmployee);
+                                    setEditingRowId(null);
+                                    setDraftEmployee(null);
+                                  } catch (err) {
+                                    setConnectError(
+                                      err instanceof Error ? err.message : 'Gagal menyimpan baris.'
+                                    );
+                                  } finally {
+                                    setSavingRow(false);
+                                  }
                                 }}
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#15803d] text-white font-mono text-[10px] font-bold uppercase tracking-wider cursor-pointer"
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#15803d] text-white font-mono text-[10px] font-bold uppercase tracking-wider cursor-pointer disabled:opacity-50"
                               >
                                 <Save className="w-3 h-3" />
-                                Simpan
+                                {savingRow ? '...' : 'Simpan'}
                               </button>
                               <button
                                 type="button"
+                                disabled={savingRow}
                                 onClick={() => {
                                   setEditingRowId(null);
                                   setDraftEmployee(null);
@@ -1090,7 +1118,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                 {attendanceLogs.length === 0 ? (
                   <tr>
                     <td colSpan={8} className="py-8 text-center text-[#111113]/60 dark:text-[#F3F1EC]/60">
-                      Belum ada catatan absensi.
+                      Belum ada catatan absensi di Google Sheet.
                     </td>
                   </tr>
                 ) : (
@@ -1145,7 +1173,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                 {assessments.length === 0 ? (
                   <tr>
                     <td colSpan={6} className="py-8 text-center text-[#111113]/60 dark:text-[#F3F1EC]/60">
-                      Belum ada hasil asesmen.
+                      Belum ada hasil asesmen di Google Sheet.
                     </td>
                   </tr>
                 ) : (

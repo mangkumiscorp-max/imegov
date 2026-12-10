@@ -2,31 +2,34 @@ import crypto from 'crypto';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type { SavedAssessmentSession } from '../../src/components/AssessmentView.tsx';
 import {
-  applySheetEmployeeFieldUpdates,
   batchImportEmployees,
+  clearSnapshotCache,
   clockInTransactional,
   clockOutTransactional,
+  connectSheetScriptUrl,
   createEmployeeRecord,
   deleteEmployeeRecord,
   deleteHrAccountRecord,
+  disconnectSheetScriptUrl,
   DomainError,
   findHrAccountByUsername,
+  getAssessmentQuestionBank,
+  getConnectorStatus,
   getPublicTerminalSnapshot,
   getSessionEpoch,
-  getWorkspaceConfigRecord,
   getWorkspaceSnapshot,
-  hydrateFromGoogleSheetTransactional,
   listHrAccounts,
+  replaceAllSheetData,
   rotateSessionEpoch,
+  saveAssessmentQuestionBank,
   saveAssessmentTransactional,
-  saveWorkspaceConfigRecord,
+  setEmployeeAssessmentRetakePermission,
   setHrAccountActiveStatus,
+  submitSelfAssessmentTransactional,
   updateEmployeeRecord,
   updateWorkspaceAutoPull,
   upsertHrAccountRecord,
-} from '../../src/db/repository.ts';
-import { getOrCreateUser } from '../../src/db/users.ts';
-import { adminAuth } from '../../src/lib/firebase-admin.ts';
+} from '../../src/services/googleSheetBackend.ts';
 import {
   type SessionClaims,
   signSessionToken,
@@ -34,6 +37,7 @@ import {
 } from '../../src/middleware/auth.ts';
 import type {
   AttendanceMethod,
+  AttendanceRecord,
   CompetencyScores,
   DepartmentId,
   DISCProfileResult,
@@ -45,15 +49,11 @@ import type {
 interface NetlifyEvent {
   path: string;
   rawUrl?: string;
+  queryStringParameters?: Record<string, string | undefined>;
   httpMethod: string;
   headers: Record<string, string | undefined>;
   body: string | null;
   isBase64Encoded?: boolean;
-}
-
-interface VerifiedIdentity {
-  session: SessionClaims;
-  firebaseUid?: string;
 }
 
 function jsonResponse(statusCode: number, data: unknown) {
@@ -121,7 +121,11 @@ function extractBearerToken(headers: Record<string, string | undefined>): string
 
 async function authenticateRequest(
   headers: Record<string, string | undefined>
-): Promise<{ identity?: VerifiedIdentity; errorResponse?: ReturnType<typeof jsonResponse> }> {
+): Promise<{
+  session?: SessionClaims;
+  headerScriptUrl?: string;
+  errorResponse?: ReturnType<typeof jsonResponse>;
+}> {
   const token = extractBearerToken(headers);
   if (!token) {
     return {
@@ -131,9 +135,10 @@ async function authenticateRequest(
     };
   }
 
+  const headerScriptUrl = getHeader(headers, 'x-sheet-script-url');
   let currentEpoch: string;
   try {
-    currentEpoch = await getSessionEpoch();
+    currentEpoch = await getSessionEpoch(headerScriptUrl);
   } catch {
     return {
       errorResponse: jsonResponse(500, { error: 'Gagal memvalidasi sesi server.' }),
@@ -141,56 +146,21 @@ async function authenticateRequest(
   }
 
   const portalSession = verifySessionToken(token, currentEpoch);
-  if (portalSession) {
-    let firebaseUid: string | undefined;
-    const fbToken = (getHeader(headers, 'x-firebase-token') || '').trim();
-    if (fbToken) {
-      try {
-        const decoded = await adminAuth.verifyIdToken(fbToken);
-        firebaseUid = decoded.uid;
-        await getOrCreateUser(decoded.uid, decoded.email || 'admin@sanandreas.gov', 'admin').catch(
-          () => {}
-        );
-      } catch {
-        // Optional Firebase token failed; portal session remains valid
-      }
-    }
-    return { identity: { session: portalSession, firebaseUid } };
-  }
-
-  try {
-    const decodedToken = await adminAuth.verifyIdToken(token);
-    await getOrCreateUser(
-      decodedToken.uid,
-      decodedToken.email || 'admin@sanandreas.gov',
-      'admin'
-    );
-    return {
-      identity: {
-        firebaseUid: decodedToken.uid,
-        session: {
-          sub: decodedToken.uid,
-          username: decodedToken.email || 'admin',
-          displayName: decodedToken.name || decodedToken.email || 'Administrator',
-          role: 'admin',
-          ver: currentEpoch,
-          exp: Date.now() + 60 * 60 * 1000,
-        },
-      },
-    };
-  } catch {
+  if (!portalSession) {
     return {
       errorResponse: jsonResponse(401, {
         error: 'Sesi telah direset atau berakhir. Silakan login kembali.',
       }),
     };
   }
+
+  return { session: portalSession, headerScriptUrl };
 }
 
 async function authenticateAdmin(headers: Record<string, string | undefined>) {
   const res = await authenticateRequest(headers);
   if (res.errorResponse) return res;
-  if (!res.identity || res.identity.session.role !== 'admin') {
+  if (!res.session || res.session.role !== 'admin') {
     return {
       errorResponse: jsonResponse(403, {
         error: 'Akses ditolak. Hanya Admin yang dapat mengakses database dan kredensial.',
@@ -274,11 +244,17 @@ export const handler = async (event: NetlifyEvent) => {
   const normalizedPath = event.path
     .replace(/^\/\.netlify\/functions\/api/, '')
     .replace(/^\/api/, '');
+  const headerScriptUrl = getHeader(event.headers, 'x-sheet-script-url');
 
   if (method === 'GET' && normalizedPath === '/health') {
+    const status = await getConnectorStatus(headerScriptUrl).catch(() => ({
+      connected: false,
+      source: 'none' as const,
+    }));
     return jsonResponse(200, {
       ok: true,
-      database: 'postgresql',
+      database: 'google_sheets_apps_script',
+      sheetConnected: status.connected,
       runtime: 'netlify',
       realtime: 'polling',
     });
@@ -288,11 +264,63 @@ export const handler = async (event: NetlifyEvent) => {
     return jsonResponse(200, { ok: true, realtime: 'polling' });
   }
 
+  // Sheet Connector endpoints
+  if (method === 'GET' && normalizedPath === '/sheet-connector/status') {
+    try {
+      const status = await getConnectorStatus(headerScriptUrl);
+      return jsonResponse(200, status);
+    } catch (error) {
+      return handleNetlifyError(error, 'Gagal memeriksa koneksi Google Sheet.');
+    }
+  }
+
+  if (method === 'POST' && normalizedPath === '/sheet-connector/connect') {
+    const authRes = await authenticateAdmin(event.headers);
+    if (authRes.errorResponse) return authRes.errorResponse;
+    try {
+      const body = parseJsonBody<{ scriptUrl?: string }>(event);
+      const result = await connectSheetScriptUrl(body?.scriptUrl || '');
+      return jsonResponse(200, {
+        ok: true,
+        connected: true,
+        scriptUrl: result.scriptUrl,
+        source: result.source,
+        workspaceConfig: {
+          id: 'primary_workspace',
+          spreadsheetId: result.snapshot.spreadsheetId,
+          spreadsheetTitle: result.snapshot.spreadsheetTitle,
+          spreadsheetUrl: result.snapshot.spreadsheetUrl,
+          scriptUrl: result.scriptUrl,
+          source: result.source,
+          autoPullEnabled: result.snapshot.settings?.auto_pull_enabled !== 'false',
+          lastSyncedAt: result.snapshot.fetchedAt,
+          ownerUid: 'admin_primary',
+        },
+      });
+    } catch (error) {
+      return handleNetlifyError(error, 'Gagal menghubungkan link Web App Google Sheet.');
+    }
+  }
+
+  if (method === 'POST' && normalizedPath === '/sheet-connector/disconnect') {
+    const authRes = await authenticateAdmin(event.headers);
+    if (authRes.errorResponse) return authRes.errorResponse;
+    try {
+      await disconnectSheetScriptUrl();
+      return jsonResponse(200, { ok: true, connected: false });
+    } catch (error) {
+      return handleNetlifyError(error, 'Gagal memutuskan koneksi Google Sheet.');
+    }
+  }
+
   // Auth endpoints
   if (method === 'GET' && normalizedPath === '/auth/status') {
     try {
       const hasEnvAdminPasscode = Boolean((process.env.ADMIN_PASSCODE || '').trim());
-      const accounts = await listHrAccounts();
+      const connector = await getConnectorStatus(headerScriptUrl);
+      const accounts = connector.connected
+        ? await listHrAccounts(headerScriptUrl).catch(() => [])
+        : [];
       const adminClaimed = accounts.some(
         (a) => a.active && a.role === 'admin' && a.passwordHash.startsWith('scrypt$')
       );
@@ -301,6 +329,8 @@ export const handler = async (event: NetlifyEvent) => {
         adminClaimed,
         hasEnvAdminPasscode,
         hrAccountCount,
+        sheetConnected: connector.connected,
+        sheetSource: connector.source,
       });
     } catch (error) {
       return handleNetlifyError(error, 'Gagal memeriksa status autentikasi.');
@@ -310,10 +340,10 @@ export const handler = async (event: NetlifyEvent) => {
   if (method === 'GET' && normalizedPath === '/auth/session') {
     const authRes = await authenticateRequest(event.headers);
     if (authRes.errorResponse) return authRes.errorResponse;
-    const { session, firebaseUid } = authRes.identity!;
+    const session = authRes.session!;
     try {
       if (session.role === 'hr') {
-        const dbAcc = await findHrAccountByUsername(session.username);
+        const dbAcc = await findHrAccountByUsername(session.username, authRes.headerScriptUrl);
         if (dbAcc && !dbAcc.active) {
           return jsonResponse(401, {
             error: 'Akun HR Anda telah dinonaktifkan oleh Administrator.',
@@ -327,7 +357,6 @@ export const handler = async (event: NetlifyEvent) => {
           displayName: session.displayName,
           role: session.role,
         },
-        workspaceOwnerUid: firebaseUid || session.sub,
       });
     } catch (error) {
       return handleNetlifyError(error, 'Gagal memverifikasi sesi.');
@@ -336,8 +365,17 @@ export const handler = async (event: NetlifyEvent) => {
 
   if (method === 'POST' && normalizedPath === '/auth/claim-admin') {
     try {
+      const body = parseJsonBody<{
+        password?: string;
+        displayName?: string;
+        scriptUrl?: string;
+      }>(event);
       const envPasscode = (process.env.ADMIN_PASSCODE || '').trim();
-      const accounts = await listHrAccounts();
+      if (body?.scriptUrl && body.scriptUrl.trim()) {
+        await connectSheetScriptUrl(body.scriptUrl.trim());
+      }
+      const effectiveUrl = body?.scriptUrl?.trim() || headerScriptUrl;
+      const accounts = await listHrAccounts(effectiveUrl);
       const hasClaimed = accounts.some(
         (a) => a.active && a.role === 'admin' && a.passwordHash.startsWith('scrypt$')
       );
@@ -346,7 +384,6 @@ export const handler = async (event: NetlifyEvent) => {
           error: 'Password Admin sudah dikonfigurasi. Silakan masuk menggunakan password Admin.',
         });
       }
-      const body = parseJsonBody<{ password?: string; displayName?: string }>(event);
       const password = typeof body?.password === 'string' ? body.password : '';
       const displayName =
         typeof body?.displayName === 'string' && body.displayName.trim().length >= 2
@@ -359,18 +396,20 @@ export const handler = async (event: NetlifyEvent) => {
         });
       }
 
-      const adminHash = hashPassword(password);
-      await upsertHrAccountRecord({
-        id: 'admin_primary',
-        username: 'admin',
-        displayName,
-        role: 'admin',
-        passwordHash: adminHash,
-        active: true,
-        ownerUid: 'admin_primary',
-      });
+      await upsertHrAccountRecord(
+        {
+          id: 'admin_primary',
+          username: 'admin',
+          displayName,
+          role: 'admin',
+          passwordHash: hashPassword(password),
+          active: true,
+          ownerUid: 'admin_primary',
+        },
+        effectiveUrl
+      );
 
-      const ver = await getSessionEpoch();
+      const ver = await getSessionEpoch(effectiveUrl);
       const user = {
         id: 'admin_primary',
         username: 'admin',
@@ -405,7 +444,7 @@ export const handler = async (event: NetlifyEvent) => {
         return jsonResponse(400, { error: 'Password wajib diisi.' });
       }
 
-      const ver = await getSessionEpoch();
+      const ver = await getSessionEpoch(headerScriptUrl);
 
       if (loginType === 'admin') {
         const envPasscode = (process.env.ADMIN_PASSCODE || '').trim();
@@ -413,10 +452,11 @@ export const handler = async (event: NetlifyEvent) => {
         let displayName = 'Administrator Utama';
         let accountId = 'admin_primary';
 
-        if (envPasscode) {
-          authenticated = verifyEnvPasscode(password, envPasscode);
-        } else {
-          const lookup = await findHrAccountByUsername(username || 'admin');
+        if (envPasscode && verifyEnvPasscode(password, envPasscode)) {
+          authenticated = true;
+        }
+        if (!authenticated) {
+          const lookup = await findHrAccountByUsername(username || 'admin', headerScriptUrl);
           if (
             lookup &&
             lookup.active &&
@@ -452,7 +492,7 @@ export const handler = async (event: NetlifyEvent) => {
       if (!username) {
         return jsonResponse(400, { error: 'Username HR wajib diisi.' });
       }
-      const matchedHr = await findHrAccountByUsername(username);
+      const matchedHr = await findHrAccountByUsername(username, headerScriptUrl);
       if (
         !matchedHr ||
         matchedHr.role !== 'hr' ||
@@ -477,7 +517,7 @@ export const handler = async (event: NetlifyEvent) => {
         role: 'hr',
         ver,
       });
-      return jsonResponse(200, { token, user, workspaceOwnerUid: matchedHr.ownerUid });
+      return jsonResponse(200, { token, user });
     } catch (error) {
       return handleNetlifyError(error, 'Gagal login ke portal.');
     }
@@ -496,10 +536,11 @@ export const handler = async (event: NetlifyEvent) => {
       }
       const envPasscode = (process.env.ADMIN_PASSCODE || '').trim();
       let authorized = false;
-      if (envPasscode) {
-        authorized = verifyEnvPasscode(password, envPasscode);
-      } else {
-        const lookup = await findHrAccountByUsername(username);
+      if (envPasscode && verifyEnvPasscode(password, envPasscode)) {
+        authorized = true;
+      }
+      if (!authorized) {
+        const lookup = await findHrAccountByUsername(username, headerScriptUrl);
         if (
           lookup &&
           lookup.active &&
@@ -537,19 +578,22 @@ export const handler = async (event: NetlifyEvent) => {
       if (newPassword.length < 8 || newPassword.length > 128) {
         return jsonResponse(400, { error: 'Password Admin baru minimal 8 karakter.' });
       }
-      const currentAdmin = await findHrAccountByUsername('admin');
+      const currentAdmin = await findHrAccountByUsername('admin', authRes.headerScriptUrl);
       if (currentAdmin && !verifyScryptHash(currentPassword, currentAdmin.passwordHash)) {
         return jsonResponse(401, { error: 'Password Admin saat ini tidak sesuai.' });
       }
-      await upsertHrAccountRecord({
-        id: currentAdmin?.id || 'admin_primary',
-        username: 'admin',
-        displayName: currentAdmin?.displayName || 'Administrator Utama',
-        role: 'admin',
-        passwordHash: hashPassword(newPassword),
-        active: true,
-        ownerUid: currentAdmin?.ownerUid || 'admin_primary',
-      });
+      await upsertHrAccountRecord(
+        {
+          id: currentAdmin?.id || 'admin_primary',
+          username: 'admin',
+          displayName: currentAdmin?.displayName || 'Administrator Utama',
+          role: 'admin',
+          passwordHash: hashPassword(newPassword),
+          active: true,
+          ownerUid: 'admin_primary',
+        },
+        authRes.headerScriptUrl
+      );
       return jsonResponse(200, { ok: true });
     } catch (error) {
       return handleNetlifyError(error, 'Gagal memperbarui password Admin.');
@@ -560,11 +604,13 @@ export const handler = async (event: NetlifyEvent) => {
     const authRes = await authenticateAdmin(event.headers);
     if (authRes.errorResponse) return authRes.errorResponse;
     try {
-      const [accounts, workspaceConfig] = await Promise.all([
-        listHrAccounts(),
-        getWorkspaceConfigRecord(),
-      ]);
-      return jsonResponse(200, { hrAccounts: accounts, workspaceConfig });
+      const connector = await getConnectorStatus(authRes.headerScriptUrl);
+      const accounts = connector.connected ? await listHrAccounts(authRes.headerScriptUrl) : [];
+      return jsonResponse(200, {
+        hrAccounts: accounts,
+        workspaceConfig: connector.workspaceConfig,
+        connector,
+      });
     } catch (error) {
       return handleNetlifyError(error, 'Gagal memuat konfigurasi Admin.');
     }
@@ -573,7 +619,6 @@ export const handler = async (event: NetlifyEvent) => {
   if (method === 'POST' && normalizedPath === '/admin/hr-accounts') {
     const authRes = await authenticateAdmin(event.headers);
     if (authRes.errorResponse) return authRes.errorResponse;
-    const { session, firebaseUid } = authRes.identity!;
     try {
       const body = parseJsonBody<{
         id?: string;
@@ -602,15 +647,18 @@ export const handler = async (event: NetlifyEvent) => {
           ? body.id.trim()
           : `hr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
-      const created = await upsertHrAccountRecord({
-        id,
-        username: cleanUsername,
-        displayName,
-        role,
-        passwordHash: hashPassword(password),
-        active: true,
-        ownerUid: firebaseUid || session.sub || 'admin_primary',
-      });
+      const created = await upsertHrAccountRecord(
+        {
+          id,
+          username: cleanUsername,
+          displayName,
+          role,
+          passwordHash: hashPassword(password),
+          active: true,
+          ownerUid: authRes.session?.sub || 'admin_primary',
+        },
+        authRes.headerScriptUrl
+      );
       return jsonResponse(200, { account: created });
     } catch (error) {
       return handleNetlifyError(error, 'Gagal membuat akun HR.');
@@ -624,7 +672,11 @@ export const handler = async (event: NetlifyEvent) => {
     try {
       const accountId = decodeURIComponent(toggleHrMatch[1]);
       const body = parseJsonBody<{ active?: boolean }>(event);
-      const updated = await setHrAccountActiveStatus(accountId, Boolean(body?.active));
+      const updated = await setHrAccountActiveStatus(
+        accountId,
+        Boolean(body?.active),
+        authRes.headerScriptUrl
+      );
       return jsonResponse(200, { account: updated });
     } catch (error) {
       return handleNetlifyError(error, 'Gagal mengubah status akun HR.');
@@ -637,73 +689,10 @@ export const handler = async (event: NetlifyEvent) => {
     if (authRes.errorResponse) return authRes.errorResponse;
     try {
       const accountId = decodeURIComponent(deleteHrMatch[1]);
-      await deleteHrAccountRecord(accountId);
+      await deleteHrAccountRecord(accountId, authRes.headerScriptUrl);
       return jsonResponse(200, { ok: true });
     } catch (error) {
       return handleNetlifyError(error, 'Gagal menghapus akun HR.');
-    }
-  }
-
-  if (method === 'POST' && normalizedPath === '/admin/sync-accounts-from-sheet') {
-    const authRes = await authenticateAdmin(event.headers);
-    if (authRes.errorResponse) return authRes.errorResponse;
-    const { firebaseUid } = authRes.identity!;
-    try {
-      const body = parseJsonBody<{ accounts?: HrAccountCredential[] }>(event);
-      if (!Array.isArray(body?.accounts)) {
-        return jsonResponse(400, { error: 'Daftar akun tidak valid.' });
-      }
-      for (const acc of body.accounts) {
-        if (
-          acc &&
-          acc.id &&
-          acc.username &&
-          acc.displayName &&
-          (acc.role === 'admin' || acc.role === 'hr') &&
-          typeof acc.passwordHash === 'string' &&
-          acc.passwordHash.startsWith('scrypt$')
-        ) {
-          await upsertHrAccountRecord({
-            ...acc,
-            ownerUid: firebaseUid || acc.ownerUid || 'admin_primary',
-          });
-        }
-      }
-      const accounts = await listHrAccounts();
-      return jsonResponse(200, { hrAccounts: accounts });
-    } catch (error) {
-      return handleNetlifyError(error, 'Gagal menyinkronkan akun dari Google Sheets.');
-    }
-  }
-
-  if (method === 'POST' && normalizedPath === '/admin/workspace-config') {
-    const authRes = await authenticateAdmin(event.headers);
-    if (authRes.errorResponse) return authRes.errorResponse;
-    const { session, firebaseUid } = authRes.identity!;
-    try {
-      const body = parseJsonBody<{
-        spreadsheetId?: string;
-        spreadsheetTitle?: string;
-        spreadsheetUrl?: string;
-        autoPullEnabled?: boolean;
-        lastSyncedAt?: string;
-      }>(event);
-      if (!body?.spreadsheetId || !body?.spreadsheetTitle || !body?.spreadsheetUrl) {
-        return jsonResponse(400, { error: 'Data konfigurasi Google Drive tidak lengkap.' });
-      }
-      const ownerUid = firebaseUid || session.sub || 'admin_primary';
-      const saved = await saveWorkspaceConfigRecord({
-        id: 'primary_workspace',
-        spreadsheetId: body.spreadsheetId,
-        spreadsheetTitle: body.spreadsheetTitle,
-        spreadsheetUrl: body.spreadsheetUrl,
-        autoPullEnabled: body.autoPullEnabled ?? true,
-        lastSyncedAt: body.lastSyncedAt ?? '',
-        ownerUid,
-      });
-      return jsonResponse(200, { workspaceConfig: saved });
-    } catch (error) {
-      return handleNetlifyError(error, 'Gagal menyimpan konfigurasi Google Drive.');
     }
   }
 
@@ -712,11 +701,10 @@ export const handler = async (event: NetlifyEvent) => {
     if (authRes.errorResponse) return authRes.errorResponse;
     try {
       const body = parseJsonBody<{ autoPullEnabled?: boolean }>(event);
-      const existing = await getWorkspaceConfigRecord();
-      if (!existing) {
-        return jsonResponse(404, { error: 'Konfigurasi Google Drive belum disiapkan.' });
-      }
-      const updated = await updateWorkspaceAutoPull(existing.id, Boolean(body?.autoPullEnabled));
+      const updated = await updateWorkspaceAutoPull(
+        Boolean(body?.autoPullEnabled),
+        authRes.headerScriptUrl
+      );
       return jsonResponse(200, { workspaceConfig: updated });
     } catch (error) {
       return handleNetlifyError(error, 'Gagal mengubah pengaturan sinkron otomatis.');
@@ -727,55 +715,42 @@ export const handler = async (event: NetlifyEvent) => {
     const authRes = await authenticateAdmin(event.headers);
     if (authRes.errorResponse) return authRes.errorResponse;
     try {
-      const nextEpoch = await rotateSessionEpoch();
+      const nextEpoch = await rotateSessionEpoch(authRes.headerScriptUrl);
       return jsonResponse(200, { ok: true, sessionEpoch: nextEpoch });
     } catch (error) {
       return handleNetlifyError(error, 'Gagal mereset seluruh sesi aktif.');
     }
   }
 
-  if (method === 'POST' && normalizedPath === '/admin/hydrate-from-sheet') {
+  if (method === 'POST' && normalizedPath === '/admin/replace-all-sheet') {
     const authRes = await authenticateAdmin(event.headers);
     if (authRes.errorResponse) return authRes.errorResponse;
-    const { session, firebaseUid } = authRes.identity!;
     try {
       const body = parseJsonBody<{
         employees?: EmployeeRecord[];
-        attendanceLogs?: import('../../src/types/hr.ts').AttendanceRecord[];
+        attendanceLogs?: AttendanceRecord[];
         assessments?: SavedAssessmentSession[];
         hrAccounts?: HrAccountCredential[];
-        replaceMissing?: boolean;
       }>(event);
-      if (!Array.isArray(body?.employees)) {
-        return jsonResponse(400, { error: 'Data Pegawai dari Google Sheet tidak valid.' });
-      }
-      const ownerUid = firebaseUid || session.sub || 'admin_primary';
-      await hydrateFromGoogleSheetTransactional({
-        employees: body.employees,
-        attendanceLogs: Array.isArray(body.attendanceLogs) ? body.attendanceLogs : undefined,
-        assessments: Array.isArray(body.assessments) ? body.assessments : undefined,
-        hrAccounts: Array.isArray(body.hrAccounts) ? body.hrAccounts : undefined,
-        replaceMissing: Boolean(body.replaceMissing),
-        ownerUid,
-      });
-      const [workspaceSnap, hrList] = await Promise.all([
-        getWorkspaceSnapshot(),
-        listHrAccounts(),
-      ]);
-      return jsonResponse(200, {
-        ok: true,
-        ...workspaceSnap,
-        hrAccounts: hrList,
-      });
+      await replaceAllSheetData(
+        {
+          employees: Array.isArray(body?.employees) ? body.employees : [],
+          attendanceLogs: Array.isArray(body?.attendanceLogs) ? body.attendanceLogs : [],
+          assessments: Array.isArray(body?.assessments) ? body.assessments : [],
+          hrAccounts: Array.isArray(body?.hrAccounts) ? body.hrAccounts : [],
+        },
+        authRes.headerScriptUrl
+      );
+      return jsonResponse(200, { ok: true });
     } catch (error) {
-      return handleNetlifyError(error, 'Gagal menyinkronkan data Google Sheet Admin ke portal.');
+      return handleNetlifyError(error, 'Gagal menyinkronkan ulang seluruh data ke Google Sheet.');
     }
   }
 
   // Public Tap ID Terminal endpoints
   if (method === 'GET' && normalizedPath === '/public/terminal-data') {
     try {
-      const snap = await getPublicTerminalSnapshot();
+      const snap = await getPublicTerminalSnapshot(headerScriptUrl);
       return jsonResponse(200, snap);
     } catch (error) {
       return handleNetlifyError(error, 'Gagal memuat terminal absensi.');
@@ -813,14 +788,17 @@ export const handler = async (event: NetlifyEvent) => {
       }).format(now);
       const logId = `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
-      const log = await clockInTransactional({
-        logId,
-        employeeId,
-        tapMethod,
-        rawTapSummary,
-        dateStr,
-        clockInIso: nowIso,
-      });
+      const log = await clockInTransactional(
+        {
+          logId,
+          employeeId,
+          tapMethod,
+          rawTapSummary,
+          dateStr,
+          clockInIso: nowIso,
+        },
+        headerScriptUrl
+      );
       return jsonResponse(200, { ok: true, log });
     } catch (error) {
       return handleNetlifyError(error, 'Gagal mencatat Absen Masuk.');
@@ -834,11 +812,14 @@ export const handler = async (event: NetlifyEvent) => {
       if (!employeeId) {
         return jsonResponse(400, { error: 'ID pegawai wajib disertakan.' });
       }
-      const result = await clockOutTransactional({
-        employeeId,
-        logId: typeof body?.logId === 'string' ? body.logId : undefined,
-        clockOutIso: new Date().toISOString(),
-      });
+      const result = await clockOutTransactional(
+        {
+          employeeId,
+          logId: typeof body?.logId === 'string' ? body.logId : undefined,
+          clockOutIso: new Date().toISOString(),
+        },
+        headerScriptUrl
+      );
       return jsonResponse(200, {
         ok: true,
         log: result.log,
@@ -849,12 +830,64 @@ export const handler = async (event: NetlifyEvent) => {
     }
   }
 
+  if (method === 'GET' && normalizedPath === '/public/assessment-bank') {
+    try {
+      const questionBank = await getAssessmentQuestionBank(headerScriptUrl);
+      return jsonResponse(200, { ok: true, questionBank });
+    } catch (error) {
+      return handleNetlifyError(error, 'Gagal memuat bank soal asesmen.');
+    }
+  }
+
+  if (method === 'POST' && normalizedPath === '/public/self-assessment') {
+    try {
+      const body = parseJsonBody<{
+        employeeId?: string;
+        nip?: string;
+        assessmentId?: string;
+        discResult?: DISCProfileResult;
+        competencyScores?: CompetencyScores;
+        recommendedDepartmentId?: DepartmentId | null;
+      }>(event);
+      if (
+        !body?.employeeId ||
+        !body?.nip ||
+        !body?.discResult ||
+        !body?.competencyScores
+      ) {
+        return jsonResponse(400, { error: 'Data asesmen mandiri tidak lengkap.' });
+      }
+      const assessmentId =
+        typeof body.assessmentId === 'string' && body.assessmentId.trim()
+          ? body.assessmentId.trim()
+          : `asmt_self_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+      const result = await submitSelfAssessmentTransactional(
+        {
+          employeeId: body.employeeId.trim(),
+          nip: body.nip.trim(),
+          assessmentId,
+          discResult: body.discResult,
+          competencyScores: body.competencyScores,
+          recommendedDepartmentId: body.recommendedDepartmentId ?? null,
+        },
+        headerScriptUrl
+      );
+      return jsonResponse(200, { ok: true, ...result });
+    } catch (error) {
+      return handleNetlifyError(error, 'Gagal menyimpan hasil asesmen mandiri.');
+    }
+  }
+
   // Authenticated HR & Admin Operational Data Endpoints
   if (method === 'GET' && normalizedPath === '/hr/workspace-data') {
     const authRes = await authenticateRequest(event.headers);
     if (authRes.errorResponse) return authRes.errorResponse;
     try {
-      const snap = await getWorkspaceSnapshot();
+      const refreshParam = event.queryStringParameters?.refresh;
+      const forceRefresh = refreshParam === '1' || refreshParam === 'true';
+      if (forceRefresh) clearSnapshotCache();
+      const snap = await getWorkspaceSnapshot(authRes.headerScriptUrl, forceRefresh);
       return jsonResponse(200, snap);
     } catch (error) {
       return handleNetlifyError(error, 'Gagal memuat data workspace SDM.');
@@ -864,18 +897,17 @@ export const handler = async (event: NetlifyEvent) => {
   if (method === 'POST' && normalizedPath === '/hr/employee') {
     const authRes = await authenticateRequest(event.headers);
     if (authRes.errorResponse) return authRes.errorResponse;
-    const { session, firebaseUid } = authRes.identity!;
     try {
       const body = parseJsonBody<{ mode?: 'create' | 'update'; employee?: EmployeeRecord }>(event);
       const emp = body?.employee;
       if (!emp || typeof emp.id !== 'string' || typeof emp.nip !== 'string') {
         return jsonResponse(400, { error: 'Data pegawai tidak valid.' });
       }
-      const ownerUid = firebaseUid || emp.ownerUid || session.sub || 'admin_primary';
+      const ownerUid = emp.ownerUid || authRes.session?.sub || 'admin_primary';
       const saved =
         body?.mode === 'update'
-          ? await updateEmployeeRecord({ ...emp, ownerUid })
-          : await createEmployeeRecord({ ...emp, ownerUid });
+          ? await updateEmployeeRecord({ ...emp, ownerUid }, authRes.headerScriptUrl)
+          : await createEmployeeRecord({ ...emp, ownerUid }, authRes.headerScriptUrl);
       return jsonResponse(200, { ok: true, employee: saved });
     } catch (error) {
       return handleNetlifyError(error, 'Gagal menyimpan data pegawai.');
@@ -888,7 +920,7 @@ export const handler = async (event: NetlifyEvent) => {
     if (authRes.errorResponse) return authRes.errorResponse;
     try {
       const empId = decodeURIComponent(deleteEmpMatch[1]);
-      await deleteEmployeeRecord(empId);
+      await deleteEmployeeRecord(empId, authRes.headerScriptUrl);
       return jsonResponse(200, { ok: true });
     } catch (error) {
       return handleNetlifyError(error, 'Gagal menghapus pegawai.');
@@ -903,34 +935,16 @@ export const handler = async (event: NetlifyEvent) => {
       if (!Array.isArray(body?.employees)) {
         return jsonResponse(400, { error: 'Data impor pegawai tidak valid.' });
       }
-      const count = await batchImportEmployees(body.employees);
+      const count = await batchImportEmployees(body.employees, authRes.headerScriptUrl);
       return jsonResponse(200, { ok: true, importedCount: count });
     } catch (error) {
       return handleNetlifyError(error, 'Gagal mengimpor data pegawai.');
     }
   }
 
-  if (method === 'POST' && normalizedPath === '/hr/employees/sheet-updates') {
-    const authRes = await authenticateAdmin(event.headers);
-    if (authRes.errorResponse) return authRes.errorResponse;
-    try {
-      const body = parseJsonBody<{
-        updates?: Array<{ id: string; fields: Partial<EmployeeRecord> }>;
-      }>(event);
-      if (!Array.isArray(body?.updates)) {
-        return jsonResponse(400, { error: 'Format pembaruan tidak valid.' });
-      }
-      await applySheetEmployeeFieldUpdates(body.updates);
-      return jsonResponse(200, { ok: true });
-    } catch (error) {
-      return handleNetlifyError(error, 'Gagal menerapkan pembaruan Sheets.');
-    }
-  }
-
   if (method === 'POST' && normalizedPath === '/hr/assessment') {
     const authRes = await authenticateRequest(event.headers);
     if (authRes.errorResponse) return authRes.errorResponse;
-    const { session, firebaseUid } = authRes.identity!;
     try {
       const body = parseJsonBody<{
         mode: 'existing' | 'new';
@@ -950,14 +964,58 @@ export const handler = async (event: NetlifyEvent) => {
       if (!body?.employeeId || !body?.assessmentId || !body?.discResult || !body?.competencyScores) {
         return jsonResponse(400, { error: 'Data asesmen tidak lengkap.' });
       }
-      const ownerUid = firebaseUid || session.sub || 'admin_primary';
-      const assessment = await saveAssessmentTransactional({
-        ...body,
-        ownerUid,
-      });
+      const ownerUid = authRes.session?.sub || 'admin_primary';
+      const assessment = await saveAssessmentTransactional(
+        {
+          ...body,
+          ownerUid,
+        },
+        authRes.headerScriptUrl
+      );
       return jsonResponse(200, { ok: true, assessment });
     } catch (error) {
       return handleNetlifyError(error, 'Gagal menyimpan hasil asesmen.');
+    }
+  }
+
+  if (method === 'POST' && normalizedPath === '/hr/assessment-bank') {
+    const authRes = await authenticateRequest(event.headers);
+    if (authRes.errorResponse) return authRes.errorResponse;
+    try {
+      const body = parseJsonBody<{
+        competencyQuestions?: unknown;
+        discBlocks?: unknown;
+        resetToDefault?: boolean;
+      }>(event);
+      const questionBank = await saveAssessmentQuestionBank(
+        {
+          competencyQuestions: body?.competencyQuestions,
+          discBlocks: body?.discBlocks,
+          resetToDefault: Boolean(body?.resetToDefault),
+        },
+        authRes.headerScriptUrl
+      );
+      return jsonResponse(200, { ok: true, questionBank });
+    } catch (error) {
+      return handleNetlifyError(error, 'Gagal menyimpan perubahan bank soal asesmen.');
+    }
+  }
+
+  const retakeEmpMatch = normalizedPath.match(/^\/hr\/employee\/([^/]+)\/assessment-retake$/);
+  if (method === 'PATCH' && retakeEmpMatch) {
+    const authRes = await authenticateRequest(event.headers);
+    if (authRes.errorResponse) return authRes.errorResponse;
+    try {
+      const empId = decodeURIComponent(retakeEmpMatch[1]);
+      const body = parseJsonBody<{ allowed?: boolean }>(event);
+      const updated = await setEmployeeAssessmentRetakePermission(
+        empId,
+        Boolean(body?.allowed),
+        authRes.headerScriptUrl
+      );
+      return jsonResponse(200, { ok: true, employee: updated });
+    } catch (error) {
+      return handleNetlifyError(error, 'Gagal memperbarui izin asesmen ulang pegawai.');
     }
   }
 
@@ -982,14 +1040,17 @@ export const handler = async (event: NetlifyEvent) => {
         month: '2-digit',
         day: '2-digit',
       }).format(now);
-      const log = await clockInTransactional({
-        logId: body.logId || `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-        employeeId: body.employeeId,
-        tapMethod: body.tapMethod || 'manual_hr',
-        rawTapSummary: body.rawTapSummary || 'Absen Masuk HR',
-        dateStr,
-        clockInIso: nowIso,
-      });
+      const log = await clockInTransactional(
+        {
+          logId: body.logId || `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+          employeeId: body.employeeId,
+          tapMethod: body.tapMethod || 'manual_hr',
+          rawTapSummary: body.rawTapSummary || 'Absen Masuk HR',
+          dateStr,
+          clockInIso: nowIso,
+        },
+        authRes.headerScriptUrl
+      );
       return jsonResponse(200, { ok: true, log });
     } catch (error) {
       return handleNetlifyError(error, 'Gagal mencatat Absen Masuk.');
@@ -1004,11 +1065,14 @@ export const handler = async (event: NetlifyEvent) => {
       if (!body?.employeeId) {
         return jsonResponse(400, { error: 'ID pegawai wajib disertakan.' });
       }
-      const result = await clockOutTransactional({
-        employeeId: body.employeeId,
-        logId: body.logId,
-        clockOutIso: new Date().toISOString(),
-      });
+      const result = await clockOutTransactional(
+        {
+          employeeId: body.employeeId,
+          logId: body.logId,
+          clockOutIso: new Date().toISOString(),
+        },
+        authRes.headerScriptUrl
+      );
       return jsonResponse(200, { ok: true, ...result });
     } catch (error) {
       return handleNetlifyError(error, 'Gagal mencatat Absen Pulang.');

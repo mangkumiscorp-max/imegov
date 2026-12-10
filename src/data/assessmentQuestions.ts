@@ -1,4 +1,4 @@
-import { CompetencyQuestion, DISCBlock } from '../types/hr';
+import type { CompetencyQuestion, DISCBlock } from '../types/hr.ts';
 
 export const DISC_BLOCKS: DISCBlock[] = [
   {

@@ -6,17 +6,27 @@ import {
   Check,
   CheckCircle2,
   ClipboardList,
+  Edit3,
   History,
+  Lock,
+  Plus,
   RotateCcw,
   Save,
+  Search,
+  Trash2,
+  Unlock,
   UserPlus,
+  X,
 } from 'lucide-react';
 import { CATEGORY_LABELS, COMPETENCY_QUESTIONS, DISC_BLOCKS } from '../data/assessmentQuestions';
 import { DEPARTMENTS, DEPARTMENT_MAP, RANK_MAP } from '../data/handbookData';
 import {
+  AssessmentQuestionBank,
   CompetencyCategory,
+  CompetencyQuestion,
   CompetencyScores,
   DepartmentId,
+  DISCBlock,
   DISCBlockAnswer,
   DISCDimension,
   DISCProfileResult,
@@ -26,6 +36,7 @@ import { computeCareerRecommendations } from '../utils/careerMapping';
 import { calculateDISCProfile } from '../utils/discScoring';
 import { DISCProfileBars, DISCSvgLineGraph } from './DISCRadarChart';
 import { GovIdOcrPayload, GovIdUploadScanner } from './GovIdUploadScanner';
+import { makeUniqueId } from '../utils/portalAuth';
 
 export interface SavedAssessmentSession {
   id: string;
@@ -41,6 +52,8 @@ export interface SavedAssessmentSession {
 interface AssessmentViewProps {
   employees: EmployeeRecord[];
   assessments: SavedAssessmentSession[];
+  competencyQuestions?: CompetencyQuestion[];
+  discBlocks?: DISCBlock[];
   onSaveAssessment: (payload: {
     mode: 'existing' | 'new';
     existingEmployeeId?: string;
@@ -53,16 +66,26 @@ interface AssessmentViewProps {
     competencyScores: CompetencyScores;
     recommendedDepartmentId: DepartmentId | null;
   }) => Promise<void>;
+  onSaveQuestionBank?: (payload: {
+    competencyQuestions?: CompetencyQuestion[];
+    discBlocks?: DISCBlock[];
+    resetToDefault?: boolean;
+  }) => Promise<AssessmentQuestionBank>;
+  onToggleEmployeeRetake?: (employeeId: string, allowed: boolean) => Promise<void>;
   onNavigateToCareer: (employeeId: string) => void;
 }
 
-type SubTab = 'runner' | 'bank' | 'history';
+type SubTab = 'runner' | 'permissions' | 'bank' | 'history';
 type RunnerStep = 'setup' | 'disc' | 'competency' | 'report';
 
 export const AssessmentView: React.FC<AssessmentViewProps> = ({
   employees,
   assessments,
+  competencyQuestions = COMPETENCY_QUESTIONS,
+  discBlocks = DISC_BLOCKS,
   onSaveAssessment,
+  onSaveQuestionBank,
+  onToggleEmployeeRetake,
   onNavigateToCareer,
 }) => {
   const [subTab, setSubTab] = useState<SubTab>('runner');
@@ -97,19 +120,63 @@ export const AssessmentView: React.FC<AssessmentViewProps> = ({
     ? selectedEmployeeId
     : employees[0]?.id ?? '';
 
-  // Question bank filter state
+  // Question bank filter & editor state (Admin & HR)
   const [bankCategoryFilter, setBankCategoryFilter] = useState<'all' | CompetencyCategory>('all');
   const [bankStageFilter, setBankStageFilter] = useState<string>('all');
   const [showDiscBank, setShowDiscBank] = useState(false);
+  const [bankBusy, setBankBusy] = useState(false);
+  const [bankStatusMsg, setBankStatusMsg] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [confirmResetBank, setConfirmResetBank] = useState(false);
+
+  // Competency Question Editor Modal state
+  const [editingQuestion, setEditingQuestion] = useState<CompetencyQuestion | null>(null);
+  const [isAddingQuestion, setIsAddingQuestion] = useState(false);
+  const [qFormCategory, setQFormCategory] = useState<CompetencyCategory>('pemahaman_dasar');
+  const [qFormStage, setQFormStage] =
+    useState<CompetencyQuestion['targetStage']>('Semua Jenjang');
+  const [qFormQuestion, setQFormQuestion] = useState('');
+  const [qFormOptions, setQFormOptions] = useState<[string, string, string, string]>([
+    '',
+    '',
+    '',
+    '',
+  ]);
+  const [qFormCorrectIndex, setQFormCorrectIndex] = useState<number>(0);
+  const [qFormHandbookRef, setQFormHandbookRef] = useState('Buku Pedoman Pemerintah');
+  const [qFormExplanation, setQFormExplanation] = useState('');
+
+  // DISC Block Editor Modal state
+  const [editingDiscBlock, setEditingDiscBlock] = useState<DISCBlock | null>(null);
+  const [isAddingDiscBlock, setIsAddingDiscBlock] = useState(false);
+  const [dFormContext, setDFormContext] = useState('');
+  const [dFormStatements, setDFormStatements] = useState<Record<DISCDimension, string>>({
+    D: '',
+    I: '',
+    S: '',
+    C: '',
+  });
+
+  // Employee retake permissions tab state
+  const [permSearch, setPermSearch] = useState('');
+  const [permFilter, setPermFilter] = useState<'all' | 'pending' | 'locked' | 'retake'>('all');
+  const [busyRetakeEmpId, setBusyRetakeEmpId] = useState<string | null>(null);
+  const [permStatusMsg, setPermStatusMsg] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
 
   const activeQuestions = useMemo(() => {
-    if (quizScope === 'full') return COMPETENCY_QUESTIONS;
-    return COMPETENCY_QUESTIONS.filter(
+    if (quizScope === 'full') return competencyQuestions;
+    const filtered = competencyQuestions.filter(
       (q) => q.targetStage === 'Onboarding / Intern' || q.targetStage === 'Semua Jenjang'
-    ).slice(0, 12);
-  }, [quizScope]);
+    );
+    return (filtered.length > 0 ? filtered : competencyQuestions).slice(0, 12);
+  }, [quizScope, competencyQuestions]);
 
-  const completedDiscCount = DISC_BLOCKS.filter(
+  const completedDiscCount = discBlocks.filter(
     (b) => discAnswers[b.id]?.most && discAnswers[b.id]?.least
   ).length;
 
@@ -118,14 +185,14 @@ export const AssessmentView: React.FC<AssessmentViewProps> = ({
   ).length;
 
   const computedDISC = useMemo<DISCProfileResult | null>(() => {
-    if (completedDiscCount < DISC_BLOCKS.length) return null;
-    const list: DISCBlockAnswer[] = DISC_BLOCKS.map((b) => ({
+    if (discBlocks.length === 0 || completedDiscCount < discBlocks.length) return null;
+    const list: DISCBlockAnswer[] = discBlocks.map((b) => ({
       blockId: b.id,
       most: discAnswers[b.id].most!,
       least: discAnswers[b.id].least!,
     }));
     return calculateDISCProfile(list);
-  }, [completedDiscCount, discAnswers]);
+  }, [completedDiscCount, discAnswers, discBlocks]);
 
   const computedCompetency = useMemo<CompetencyScores>(() => {
     const categories: CompetencyCategory[] = [
@@ -243,11 +310,307 @@ export const AssessmentView: React.FC<AssessmentViewProps> = ({
     }
   };
 
-  const filteredBankQuestions = COMPETENCY_QUESTIONS.filter((q) => {
+  const filteredBankQuestions = competencyQuestions.filter((q) => {
     if (bankCategoryFilter !== 'all' && q.category !== bankCategoryFilter) return false;
     if (bankStageFilter !== 'all' && q.targetStage !== bankStageFilter) return false;
     return true;
   });
+
+  const employeeAssessmentStats = useMemo(() => {
+    let pending = 0;
+    let locked = 0;
+    let retake = 0;
+    for (const emp of employees) {
+      const done =
+        (emp.assessmentCompletedCount ??
+          (emp.discResult || emp.fitAndProperStatus !== 'Belum Tes' ? 1 : 0)) >= 1;
+      if (!done) {
+        pending += 1;
+      } else if (emp.assessmentRetakeAllowed) {
+        retake += 1;
+      } else {
+        locked += 1;
+      }
+    }
+    return { pending, locked, retake };
+  }, [employees]);
+
+  const filteredPermissionEmployees = useMemo(() => {
+    const q = permSearch.trim().toLowerCase();
+    return employees.filter((emp) => {
+      const done =
+        (emp.assessmentCompletedCount ??
+          (emp.discResult || emp.fitAndProperStatus !== 'Belum Tes' ? 1 : 0)) >= 1;
+      const isRetake = done && Boolean(emp.assessmentRetakeAllowed);
+      const isLocked = done && !emp.assessmentRetakeAllowed;
+      if (permFilter === 'pending' && done) return false;
+      if (permFilter === 'locked' && !isLocked) return false;
+      if (permFilter === 'retake' && !isRetake) return false;
+      if (q && !emp.fullName.toLowerCase().includes(q) && !emp.nip.toLowerCase().includes(q)) {
+        return false;
+      }
+      return true;
+    });
+  }, [employees, permSearch, permFilter]);
+
+  const openAddQuestionModal = () => {
+    setEditingQuestion(null);
+    setIsAddingQuestion(true);
+    setQFormCategory('pemahaman_dasar');
+    setQFormStage('Semua Jenjang');
+    setQFormQuestion('');
+    setQFormOptions(['', '', '', '']);
+    setQFormCorrectIndex(0);
+    setQFormHandbookRef('Buku Pedoman Pemerintah');
+    setQFormExplanation('');
+    setBankStatusMsg(null);
+  };
+
+  const openEditQuestionModal = (q: CompetencyQuestion) => {
+    setEditingQuestion(q);
+    setIsAddingQuestion(false);
+    setQFormCategory(q.category);
+    setQFormStage(q.targetStage);
+    setQFormQuestion(q.question);
+    setQFormOptions([
+      q.options[0] || '',
+      q.options[1] || '',
+      q.options[2] || '',
+      q.options[3] || '',
+    ]);
+    setQFormCorrectIndex(q.correctIndex);
+    setQFormHandbookRef(q.handbookRef);
+    setQFormExplanation(q.explanation);
+    setBankStatusMsg(null);
+  };
+
+  const handleSubmitQuestionEditor = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onSaveQuestionBank) return;
+    const cleanQ = qFormQuestion.trim();
+    const cleanOpts = qFormOptions.map((o) => o.trim());
+    if (cleanQ.length < 5 || cleanOpts.some((o) => !o)) {
+      setBankStatusMsg({
+        type: 'error',
+        text: 'Pertanyaan (min. 5 karakter) dan seluruh 4 pilihan jawaban A–D wajib diisi.',
+      });
+      return;
+    }
+
+    const nextItem: CompetencyQuestion = {
+      id: editingQuestion ? editingQuestion.id : makeUniqueId('q'),
+      category: qFormCategory,
+      targetStage: qFormStage,
+      question: cleanQ,
+      options: cleanOpts,
+      correctIndex: qFormCorrectIndex,
+      handbookRef: qFormHandbookRef.trim() || 'Buku Pedoman Pemerintah',
+      explanation:
+        qFormExplanation.trim() || 'Sesuai standar evaluasi HR Pemerintah San Andreas.',
+    };
+
+    const nextList = editingQuestion
+      ? competencyQuestions.map((item) => (item.id === editingQuestion.id ? nextItem : item))
+      : [...competencyQuestions, nextItem];
+
+    setBankBusy(true);
+    setBankStatusMsg(null);
+    try {
+      await onSaveQuestionBank({
+        competencyQuestions: nextList,
+        discBlocks,
+      });
+      setEditingQuestion(null);
+      setIsAddingQuestion(false);
+      setBankStatusMsg({
+        type: 'success',
+        text: editingQuestion
+          ? 'Soal kompetensi berhasil diperbarui di Google Sheet dan langsung aktif untuk seluruh karyawan.'
+          : 'Soal kompetensi baru berhasil ditambahkan ke Google Sheet dan langsung aktif untuk seluruh karyawan.',
+      });
+    } catch (err) {
+      setBankStatusMsg({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Gagal menyimpan perubahan soal kompetensi.',
+      });
+    } finally {
+      setBankBusy(false);
+    }
+  };
+
+  const handleDeleteCompetencyQuestion = async (questionId: string) => {
+    if (!onSaveQuestionBank) return;
+    if (competencyQuestions.length <= 1) {
+      setBankStatusMsg({
+        type: 'error',
+        text: 'Minimal harus tersisa 1 soal kompetensi di bank soal.',
+      });
+      return;
+    }
+    setBankBusy(true);
+    setBankStatusMsg(null);
+    try {
+      await onSaveQuestionBank({
+        competencyQuestions: competencyQuestions.filter((q) => q.id !== questionId),
+        discBlocks,
+      });
+      setBankStatusMsg({
+        type: 'success',
+        text: 'Soal kompetensi berhasil dihapus dari Google Sheet.',
+      });
+    } catch (err) {
+      setBankStatusMsg({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Gagal menghapus soal kompetensi.',
+      });
+    } finally {
+      setBankBusy(false);
+    }
+  };
+
+  const openAddDiscModal = () => {
+    setEditingDiscBlock(null);
+    setIsAddingDiscBlock(true);
+    setDFormContext('');
+    setDFormStatements({ D: '', I: '', S: '', C: '' });
+    setBankStatusMsg(null);
+  };
+
+  const openEditDiscModal = (block: DISCBlock) => {
+    setEditingDiscBlock(block);
+    setIsAddingDiscBlock(false);
+    setDFormContext(block.context);
+    const map: Record<DISCDimension, string> = { D: '', I: '', S: '', C: '' };
+    block.items.forEach((it) => {
+      map[it.dimension] = it.statement;
+    });
+    setDFormStatements(map);
+    setBankStatusMsg(null);
+  };
+
+  const handleSubmitDiscEditor = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onSaveQuestionBank) return;
+    const cleanCtx = dFormContext.trim();
+    const dims: DISCDimension[] = ['D', 'I', 'S', 'C'];
+    if (cleanCtx.length < 3 || dims.some((d) => dFormStatements[d].trim().length < 3)) {
+      setBankStatusMsg({
+        type: 'error',
+        text: 'Konteks situasi dan ke-4 pernyataan (D, I, S, C) wajib diisi.',
+      });
+      return;
+    }
+
+    const nextBlock: DISCBlock = {
+      id: editingDiscBlock ? editingDiscBlock.id : makeUniqueId('disc'),
+      context: cleanCtx,
+      items: dims.map((d) => ({
+        dimension: d,
+        statement: dFormStatements[d].trim(),
+      })),
+    };
+
+    const nextList = editingDiscBlock
+      ? discBlocks.map((b) => (b.id === editingDiscBlock.id ? nextBlock : b))
+      : [...discBlocks, nextBlock];
+
+    setBankBusy(true);
+    setBankStatusMsg(null);
+    try {
+      await onSaveQuestionBank({
+        competencyQuestions,
+        discBlocks: nextList,
+      });
+      setEditingDiscBlock(null);
+      setIsAddingDiscBlock(false);
+      setBankStatusMsg({
+        type: 'success',
+        text: editingDiscBlock
+          ? 'Blok DISC berhasil diperbarui di Google Sheet.'
+          : 'Blok DISC baru berhasil ditambahkan ke Google Sheet.',
+      });
+    } catch (err) {
+      setBankStatusMsg({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Gagal menyimpan blok DISC.',
+      });
+    } finally {
+      setBankBusy(false);
+    }
+  };
+
+  const handleDeleteDiscBlock = async (blockId: string) => {
+    if (!onSaveQuestionBank) return;
+    if (discBlocks.length <= 1) {
+      setBankStatusMsg({
+        type: 'error',
+        text: 'Minimal harus tersisa 1 blok DISC di instrumen asesmen.',
+      });
+      return;
+    }
+    setBankBusy(true);
+    setBankStatusMsg(null);
+    try {
+      await onSaveQuestionBank({
+        competencyQuestions,
+        discBlocks: discBlocks.filter((b) => b.id !== blockId),
+      });
+      setBankStatusMsg({
+        type: 'success',
+        text: 'Blok DISC berhasil dihapus dari Google Sheet.',
+      });
+    } catch (err) {
+      setBankStatusMsg({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Gagal menghapus blok DISC.',
+      });
+    } finally {
+      setBankBusy(false);
+    }
+  };
+
+  const handleResetBankToDefaults = async () => {
+    if (!onSaveQuestionBank) return;
+    setBankBusy(true);
+    setBankStatusMsg(null);
+    try {
+      await onSaveQuestionBank({ resetToDefault: true });
+      setConfirmResetBank(false);
+      setBankStatusMsg({
+        type: 'success',
+        text: 'Bank soal kompetensi dan blok DISC berhasil dikembalikan ke pertanyaan bawaan.',
+      });
+    } catch (err) {
+      setBankStatusMsg({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Gagal mereset bank soal.',
+      });
+    } finally {
+      setBankBusy(false);
+    }
+  };
+
+  const handleToggleRetakeClick = async (emp: EmployeeRecord, allowed: boolean) => {
+    if (!onToggleEmployeeRetake) return;
+    setBusyRetakeEmpId(emp.id);
+    setPermStatusMsg(null);
+    try {
+      await onToggleEmployeeRetake(emp.id, allowed);
+      setPermStatusMsg({
+        type: 'success',
+        text: allowed
+          ? `Izin asesmen ulang dibuka untuk ${emp.fullName} (${emp.nip}). Pegawai kini dapat mengisi asesmen ulang 1 kali.`
+          : `Izin asesmen ulang untuk ${emp.fullName} (${emp.nip}) telah dikunci kembali.`,
+      });
+    } catch (err) {
+      setPermStatusMsg({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Gagal memperbarui izin asesmen ulang.',
+      });
+    } finally {
+      setBusyRetakeEmpId(null);
+    }
+  };
 
   const trimmedNip = newNip.trim();
   const trimmedName = newName.trim();
@@ -281,7 +644,23 @@ export const AssessmentView: React.FC<AssessmentViewProps> = ({
                 : 'bg-white dark:bg-[#1E2530] text-[#111113] dark:text-[#F3F1EC] border-[#111113] dark:border-[#3B4659] hover:bg-[#F8F7F4] dark:hover:bg-[#0D1117]'
             }`}
           >
-            Pelaksanaan Asesmen DISC &amp; Kompetensi
+            Pelaksanaan Asesmen
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('permissions')}
+            className={`min-h-[44px] inline-flex items-center gap-2 px-3.5 py-2 font-mono text-[11px] font-bold uppercase tracking-wider border transition-colors cursor-pointer ${
+              subTab === 'permissions'
+                ? 'bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white border-[#111113] dark:border-[#ea6c1f]'
+                : 'bg-white dark:bg-[#1E2530] text-[#111113] dark:text-[#F3F1EC] border-[#111113] dark:border-[#3B4659] hover:bg-[#F8F7F4] dark:hover:bg-[#0D1117]'
+            }`}
+          >
+            <span>Status &amp; Izin Ulang</span>
+            {employeeAssessmentStats.pending > 0 && (
+              <span className="px-1.5 py-0.5 bg-[#d35400] text-white text-[10px] font-bold tabular-nums">
+                {employeeAssessmentStats.pending} BELUM
+              </span>
+            )}
           </button>
           <button
             type="button"
@@ -292,7 +671,7 @@ export const AssessmentView: React.FC<AssessmentViewProps> = ({
                 : 'bg-white dark:bg-[#1E2530] text-[#111113] dark:text-[#F3F1EC] border-[#111113] dark:border-[#3B4659] hover:bg-[#F8F7F4] dark:hover:bg-[#0D1117]'
             }`}
           >
-            Bank Soal Karyawan Baru ({COMPETENCY_QUESTIONS.length + DISC_BLOCKS.length})
+            Kelola &amp; Edit Soal ({competencyQuestions.length + discBlocks.length})
           </button>
           <button
             type="button"
@@ -303,7 +682,7 @@ export const AssessmentView: React.FC<AssessmentViewProps> = ({
                 : 'bg-white dark:bg-[#1E2530] text-[#111113] dark:text-[#F3F1EC] border-[#111113] dark:border-[#3B4659] hover:bg-[#F8F7F4] dark:hover:bg-[#0D1117]'
             }`}
           >
-            Riwayat Asesmen ({assessments.length})
+            Riwayat ({assessments.length})
           </button>
         </div>
 
@@ -520,7 +899,7 @@ export const AssessmentView: React.FC<AssessmentViewProps> = ({
                       }`}
                     >
                       <div className="font-mono text-[11px] font-bold uppercase tracking-wider text-[#111113] dark:text-[#F3F1EC]">
-                        Paket Lengkap Fit &amp; Proper Test (20 Soal)
+                        Paket Lengkap Fit &amp; Proper Test ({competencyQuestions.length} Soal)
                       </div>
                       <div className="text-xs text-[#111113]/65 dark:text-[#F3F1EC]/65 mt-1">
                         Mencakup seluruh soal jenjang lanjutan, syarat Proker, pemutihan Pasal 4, &amp; Brankas.
@@ -561,13 +940,13 @@ export const AssessmentView: React.FC<AssessmentViewProps> = ({
                 </div>
                 <div className="border border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#1E2530] px-3.5 py-2">
                   <span className="font-mono text-xs font-bold text-[#111113] dark:text-[#F3F1EC] tabular-nums">
-                    {completedDiscCount}/{DISC_BLOCKS.length} BLOK
+                    {completedDiscCount}/{discBlocks.length} BLOK
                   </span>
                 </div>
               </div>
 
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                {DISC_BLOCKS.map((block, bIdx) => {
+                {discBlocks.map((block, bIdx) => {
                   const ans = discAnswers[block.id] ?? {};
                   const isComplete = Boolean(ans.most && ans.least);
                   return (
@@ -651,7 +1030,7 @@ export const AssessmentView: React.FC<AssessmentViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  disabled={completedDiscCount < DISC_BLOCKS.length}
+                  disabled={completedDiscCount < discBlocks.length}
                   onClick={() => setStep('competency')}
                   className="w-full sm:w-auto min-h-[44px] inline-flex items-center justify-center gap-2 px-5 py-2.5 bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white font-display uppercase tracking-wider text-xs font-bold hover:bg-[#d35400] dark:hover:bg-[#d35400] hover:text-white transition-colors disabled:opacity-40 cursor-pointer"
                 >
@@ -1044,16 +1423,193 @@ export const AssessmentView: React.FC<AssessmentViewProps> = ({
         </div>
       )}
 
-      {/* SUBTAB 2: QUESTION BANK FOR HR */}
+      {/* SUBTAB: STATUS & RETAKE PERMISSIONS FOR ALL EMPLOYEES */}
+      {subTab === 'permissions' && (
+        <div className="space-y-5">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className="bg-white dark:bg-[#161B22] border-2 border-[#d35400] dark:border-amber-600 shadow-[4px_4px_0px_#111113] dark:shadow-[4px_4px_0px_#000000] p-4">
+              <div className="v1-label text-[#d35400] dark:text-[#fb923c]">
+                Belum Mengisi (Wajib)
+              </div>
+              <div className="font-display text-3xl font-bold text-[#111113] dark:text-[#F3F1EC] mt-1 tabular-nums">
+                {employeeAssessmentStats.pending}
+              </div>
+              <p className="text-[11px] text-[#111113]/65 dark:text-[#F3F1EC]/65 mt-1">
+                Akan menerima notifikasi wajib saat login / verifikasi ID.
+              </p>
+            </div>
+            <div className="bg-white dark:bg-[#161B22] border-2 border-[#111113] dark:border-[#3B4659] shadow-[4px_4px_0px_#111113] dark:shadow-[4px_4px_0px_#000000] p-4">
+              <div className="v1-label text-[#15803d] dark:text-emerald-400">
+                Selesai 1x (Terkunci)
+              </div>
+              <div className="font-display text-3xl font-bold text-[#111113] dark:text-[#F3F1EC] mt-1 tabular-nums">
+                {employeeAssessmentStats.locked}
+              </div>
+              <p className="text-[11px] text-[#111113]/65 dark:text-[#F3F1EC]/65 mt-1">
+                Tidak bisa mengisi ulang sebelum HR membuka izin.
+              </p>
+            </div>
+            <div className="bg-white dark:bg-[#161B22] border-2 border-[#111113] dark:border-[#3B4659] shadow-[4px_4px_0px_#111113] dark:shadow-[4px_4px_0px_#000000] p-4">
+              <div className="v1-label">Izin Asesmen Ulang Aktif</div>
+              <div className="font-display text-3xl font-bold text-[#111113] dark:text-[#F3F1EC] mt-1 tabular-nums">
+                {employeeAssessmentStats.retake}
+              </div>
+              <p className="text-[11px] text-[#111113]/65 dark:text-[#F3F1EC]/65 mt-1">
+                Dapat mengisi ulang 1 kali lalu terkunci otomatis kembali.
+              </p>
+            </div>
+          </div>
+
+          {permStatusMsg && (
+            <div
+              className={`p-3.5 border-2 text-xs font-mono flex items-center justify-between gap-2 ${
+                permStatusMsg.type === 'success'
+                  ? 'bg-emerald-50 dark:bg-emerald-950/50 border-[#15803d] dark:border-emerald-700 text-emerald-900 dark:text-emerald-300'
+                  : 'bg-red-50 dark:bg-red-950/50 border-[#b91c1c] dark:border-red-700 text-[#991b1b] dark:text-red-300'
+              }`}
+            >
+              <span>{permStatusMsg.text}</span>
+              <button
+                type="button"
+                onClick={() => setPermStatusMsg(null)}
+                className="font-bold underline cursor-pointer shrink-0"
+              >
+                Tutup
+              </button>
+            </div>
+          )}
+
+          <div className="bg-white dark:bg-[#161B22] border-2 border-[#111113] dark:border-[#3B4659] shadow-[6px_6px_0px_#111113] dark:shadow-[6px_6px_0px_#000000]">
+            <div className="px-4 sm:px-5 py-4 border-b-2 border-[#111113] dark:border-[#3B4659] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-bold text-[#111113] dark:text-[#F3F1EC]">
+                  Kontrol Kewajiban &amp; Izin Asesmen Ulang Pegawai
+                </h2>
+                <p className="text-xs text-[#111113]/65 dark:text-[#F3F1EC]/65 mt-0.5">
+                  Pantau karyawan yang belum mengisi asesmen wajib dan berikan izin asesmen ulang secara terkontrol.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-[#111113]/50 dark:text-[#F3F1EC]/50" />
+                  <input
+                    type="text"
+                    value={permSearch}
+                    onChange={(e) => setPermSearch(e.target.value)}
+                    placeholder="Cari nama / NIP..."
+                    className="min-h-[40px] pl-8 pr-3 py-1.5 border border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#0D1117] font-mono text-xs text-[#111113] dark:text-[#F3F1EC]"
+                  />
+                </div>
+                <select
+                  value={permFilter}
+                  onChange={(e) =>
+                    setPermFilter(e.target.value as 'all' | 'pending' | 'locked' | 'retake')
+                  }
+                  className="min-h-[40px] px-3 py-1.5 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-xs text-[#111113] dark:text-[#F3F1EC]"
+                >
+                  <option value="all">Semua Pegawai ({employees.length})</option>
+                  <option value="pending">Belum Mengisi ({employeeAssessmentStats.pending})</option>
+                  <option value="locked">Terkunci 1x ({employeeAssessmentStats.locked})</option>
+                  <option value="retake">Izin Ulang Aktif ({employeeAssessmentStats.retake})</option>
+                </select>
+              </div>
+            </div>
+
+            {filteredPermissionEmployees.length === 0 ? (
+              <div className="p-8 text-center text-xs font-mono text-[#111113]/65 dark:text-[#F3F1EC]/65">
+                Tidak ada pegawai yang sesuai filter saat ini.
+              </div>
+            ) : (
+              <div className="divide-y divide-[#111113]/20 dark:divide-[#3B4659]">
+                {filteredPermissionEmployees.map((emp) => {
+                  const completedCount =
+                    emp.assessmentCompletedCount ??
+                    (emp.discResult || emp.fitAndProperStatus !== 'Belum Tes' ? 1 : 0);
+                  const retakeAllowed = Boolean(emp.assessmentRetakeAllowed);
+                  const isBusy = busyRetakeEmpId === emp.id;
+                  const rank = RANK_MAP[emp.rankId];
+                  const dept = emp.departmentId ? DEPARTMENT_MAP[emp.departmentId] : null;
+                  return (
+                    <div
+                      key={emp.id}
+                      className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs hover:bg-[#F8F7F4]/60 dark:hover:bg-[#1E2530]/60"
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-bold text-sm text-[#111113] dark:text-[#F3F1EC]">
+                            {emp.fullName}
+                          </span>
+                          <span className="font-mono text-[11px] text-[#111113]/65 dark:text-[#F3F1EC]/65">
+                            ({emp.nip})
+                          </span>
+                          {completedCount === 0 ? (
+                            <span className="px-2 py-0.5 bg-[#fff7ed] dark:bg-amber-950/60 border border-[#d35400] text-[#d35400] dark:text-[#fb923c] font-mono text-[10px] font-bold uppercase">
+                              WAJIB ISI · BELUM
+                            </span>
+                          ) : retakeAllowed ? (
+                            <span className="px-2 py-0.5 bg-emerald-50 dark:bg-emerald-950/60 border border-[#15803d] text-[#15803d] dark:text-emerald-300 font-mono text-[10px] font-bold uppercase">
+                              IZIN ULANG AKTIF ({completedCount}x)
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 bg-[#F8F7F4] dark:bg-[#1E2530] border border-[#111113]/40 dark:border-[#3B4659] text-[#111113]/80 dark:text-[#F3F1EC]/80 font-mono text-[10px] font-bold uppercase">
+                              TERKUNCI · SELESAI {completedCount}x
+                            </span>
+                          )}
+                        </div>
+                        <div className="font-mono text-[11px] text-[#111113]/65 dark:text-[#F3F1EC]/65">
+                          {rank?.title ?? emp.rankId} · {dept ? dept.shortName : 'Tanpa Divisi'}
+                          {emp.discResult
+                            ? ` · DISC ${emp.discResult.profileCode} · Skor ${emp.competencyScores?.overall ?? 0}/100`
+                            : ' · Belum ada hasil asesmen'}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        {completedCount === 0 ? (
+                          <span className="px-3 py-2 border border-[#d35400]/40 bg-[#fff7ed] dark:bg-amber-950/30 font-mono text-[11px] font-bold text-[#d35400] dark:text-[#fb923c]">
+                            Menunggu Pengisian Mandiri
+                          </span>
+                        ) : retakeAllowed ? (
+                          <button
+                            type="button"
+                            disabled={isBusy || !onToggleEmployeeRetake}
+                            onClick={() => handleToggleRetakeClick(emp, false)}
+                            className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#1E2530] text-[#b91c1c] dark:text-red-400 font-mono text-[11px] font-bold uppercase hover:bg-[#b91c1c] hover:text-white transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            <Lock className="w-3.5 h-3.5" />
+                            {isBusy ? 'Menyimpan...' : 'Kunci Kembali'}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={isBusy || !onToggleEmployeeRetake}
+                            onClick={() => handleToggleRetakeClick(emp, true)}
+                            className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#111113] dark:bg-[#ea6c1f] text-white font-mono text-[11px] font-bold uppercase hover:bg-[#15803d] transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            <Unlock className="w-3.5 h-3.5" />
+                            {isBusy ? 'Membuka Izin...' : 'Izinkan Asesmen Ulang'}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* SUBTAB 2: QUESTION BANK (EDITABLE BY ADMIN & HR) */}
       {subTab === 'bank' && (
         <div className="space-y-5">
           <div className="bg-white dark:bg-[#161B22] border-2 border-[#111113] dark:border-[#3B4659] shadow-[6px_6px_0px_#111113] dark:shadow-[6px_6px_0px_#000000] p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4">
             <div>
               <h2 className="text-lg font-bold text-[#111113] dark:text-[#F3F1EC]">
-                Bank Soal Karyawan Baru, Fit &amp; Proper Test, dan Blok DISC
+                Kelola &amp; Edit Bank Soal Asesmen (Admin &amp; HR)
               </h2>
               <p className="text-xs text-[#111113]/65 dark:text-[#F3F1EC]/65 mt-1">
-                Digunakan HR untuk seleksi tertulis maupun wawancara langsung berdasarkan Buku Pedoman Pemerintah San Andreas.
+                Tambah, ubah, atau hapus pertanyaan kompetensi dan blok DISC. Semua perubahan tersimpan ke Google Sheet dan langsung tampil pada asesmen mandiri seluruh karyawan.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -1066,7 +1622,7 @@ export const AssessmentView: React.FC<AssessmentViewProps> = ({
                     : 'bg-white dark:bg-[#1E2530] text-[#111113] dark:text-[#F3F1EC] border-[#111113] dark:border-[#3B4659] hover:bg-[#F8F7F4] dark:hover:bg-[#0D1117]'
                 }`}
               >
-                Soal Kompetensi ({COMPETENCY_QUESTIONS.length})
+                Soal Kompetensi ({competencyQuestions.length})
               </button>
               <button
                 type="button"
@@ -1077,10 +1633,72 @@ export const AssessmentView: React.FC<AssessmentViewProps> = ({
                     : 'bg-white dark:bg-[#1E2530] text-[#111113] dark:text-[#F3F1EC] border-[#111113] dark:border-[#3B4659] hover:bg-[#F8F7F4] dark:hover:bg-[#0D1117]'
                 }`}
               >
-                Instrumen Kepribadian DISC ({DISC_BLOCKS.length} Blok)
+                Blok DISC ({discBlocks.length})
               </button>
+              {onSaveQuestionBank && (
+                <>
+                  <button
+                    type="button"
+                    disabled={bankBusy}
+                    onClick={() => (showDiscBank ? openAddDiscModal() : openAddQuestionModal())}
+                    className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#15803d] text-white font-display uppercase tracking-wider text-xs font-bold hover:bg-[#111113] transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    <Plus className="w-4 h-4" />
+                    {showDiscBank ? 'Tambah Blok DISC' : 'Tambah Soal Baru'}
+                  </button>
+                  {!confirmResetBank ? (
+                    <button
+                      type="button"
+                      disabled={bankBusy}
+                      onClick={() => setConfirmResetBank(true)}
+                      className="min-h-[44px] inline-flex items-center gap-1.5 px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#1E2530] font-mono text-[11px] font-bold uppercase text-[#111113] dark:text-[#F3F1EC] hover:border-[#b91c1c] hover:text-[#b91c1c] cursor-pointer disabled:opacity-50"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      Reset Bawaan
+                    </button>
+                  ) : (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={bankBusy}
+                        onClick={handleResetBankToDefaults}
+                        className="min-h-[44px] px-3 py-2 bg-[#b91c1c] text-white font-mono text-[11px] font-bold uppercase cursor-pointer disabled:opacity-50"
+                      >
+                        Ya, Reset Semua
+                      </button>
+                      <button
+                        type="button"
+                        disabled={bankBusy}
+                        onClick={() => setConfirmResetBank(false)}
+                        className="min-h-[44px] px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#1E2530] font-mono text-[11px] font-bold uppercase text-[#111113] dark:text-[#F3F1EC] cursor-pointer"
+                      >
+                        Batal
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
             </div>
           </div>
+
+          {bankStatusMsg && (
+            <div
+              className={`p-3.5 border-2 text-xs font-mono flex items-center justify-between gap-2 ${
+                bankStatusMsg.type === 'success'
+                  ? 'bg-emerald-50 dark:bg-emerald-950/50 border-[#15803d] dark:border-emerald-700 text-emerald-900 dark:text-emerald-300'
+                  : 'bg-red-50 dark:bg-red-950/50 border-[#b91c1c] dark:border-red-700 text-[#991b1b] dark:text-red-300'
+              }`}
+            >
+              <span>{bankStatusMsg.text}</span>
+              <button
+                type="button"
+                onClick={() => setBankStatusMsg(null)}
+                className="font-bold underline cursor-pointer shrink-0"
+              >
+                Tutup
+              </button>
+            </div>
+          )}
 
           {!showDiscBank ? (
             <>
@@ -1121,17 +1739,41 @@ export const AssessmentView: React.FC<AssessmentViewProps> = ({
               <div className="divide-y-2 divide-[#111113] dark:divide-[#3B4659] bg-white dark:bg-[#161B22] border-2 border-[#111113] dark:border-[#3B4659]">
                 {filteredBankQuestions.map((q, idx) => (
                   <div key={q.id} className="p-4 sm:p-5 space-y-3">
-                    <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                       <span className="font-mono text-[11px] font-bold uppercase tracking-wider text-[#111113]/65 dark:text-[#F3F1EC]/65">
                         <span className="text-[#d35400] dark:text-[#fb923c] mr-2">
                           #{String(idx + 1).padStart(2, '0')}
                         </span>
                         {CATEGORY_LABELS[q.category]} · {q.targetStage}
                       </span>
-                      <span className="font-mono text-[11px] text-[#111113]/65 dark:text-[#F3F1EC]/65 inline-flex items-center gap-1">
-                        <BookOpen className="w-3.5 h-3.5" />
-                        {q.handbookRef}
-                      </span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-[11px] text-[#111113]/65 dark:text-[#F3F1EC]/65 inline-flex items-center gap-1">
+                          <BookOpen className="w-3.5 h-3.5" />
+                          {q.handbookRef}
+                        </span>
+                        {onSaveQuestionBank && (
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={bankBusy}
+                              onClick={() => openEditQuestionModal(q)}
+                              className="min-h-[36px] inline-flex items-center gap-1 px-2.5 py-1 border border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#1E2530] font-mono text-[10px] font-bold uppercase text-[#111113] dark:text-[#F3F1EC] hover:bg-[#111113] hover:text-white dark:hover:bg-[#ea6c1f] cursor-pointer disabled:opacity-50"
+                            >
+                              <Edit3 className="w-3 h-3" />
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              disabled={bankBusy || competencyQuestions.length <= 1}
+                              onClick={() => handleDeleteCompetencyQuestion(q.id)}
+                              className="min-h-[36px] inline-flex items-center gap-1 px-2.5 py-1 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#1E2530] font-mono text-[10px] font-bold uppercase text-[#b91c1c] dark:text-red-400 hover:bg-[#b91c1c] hover:text-white cursor-pointer disabled:opacity-40"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              Hapus
+                            </button>
+                          </div>
+                        )}
+                      </div>
                     </div>
 
                     <p className="text-sm font-semibold text-[#111113] dark:text-[#F3F1EC]">{q.question}</p>
@@ -1169,16 +1811,39 @@ export const AssessmentView: React.FC<AssessmentViewProps> = ({
             </>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {DISC_BLOCKS.map((block, idx) => (
+              {discBlocks.map((block, idx) => (
                 <div
                   key={block.id}
                   className="bg-white dark:bg-[#161B22] border-2 border-[#111113] dark:border-[#3B4659] p-4 space-y-2.5"
                 >
-                  <div className="text-xs font-semibold text-[#111113] dark:text-[#F3F1EC]">
-                    <span className="font-mono font-bold text-[#d35400] dark:text-[#fb923c] mr-2">
-                      BLOK {String(idx + 1).padStart(2, '0')}
-                    </span>
-                    {block.context}
+                  <div className="flex items-start justify-between gap-2 text-xs">
+                    <div className="font-semibold text-[#111113] dark:text-[#F3F1EC]">
+                      <span className="font-mono font-bold text-[#d35400] dark:text-[#fb923c] mr-2">
+                        BLOK {String(idx + 1).padStart(2, '0')}
+                      </span>
+                      {block.context}
+                    </div>
+                    {onSaveQuestionBank && (
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          disabled={bankBusy}
+                          onClick={() => openEditDiscModal(block)}
+                          className="min-h-[32px] inline-flex items-center gap-1 px-2 py-1 border border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#1E2530] font-mono text-[10px] font-bold uppercase text-[#111113] dark:text-[#F3F1EC] hover:bg-[#111113] hover:text-white cursor-pointer"
+                        >
+                          <Edit3 className="w-3 h-3" />
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          disabled={bankBusy || discBlocks.length <= 1}
+                          onClick={() => handleDeleteDiscBlock(block.id)}
+                          className="min-h-[32px] inline-flex items-center gap-1 px-2 py-1 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#1E2530] font-mono text-[10px] font-bold uppercase text-[#b91c1c] dark:text-red-400 hover:bg-[#b91c1c] hover:text-white cursor-pointer disabled:opacity-40"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    )}
                   </div>
                   <div className="divide-y divide-[#111113]/20 dark:divide-[#3B4659] border border-[#111113] dark:border-[#3B4659] text-xs">
                     {block.items.map((it) => (
@@ -1192,6 +1857,248 @@ export const AssessmentView: React.FC<AssessmentViewProps> = ({
                   </div>
                 </div>
               ))}
+            </div>
+          )}
+
+          {/* MODAL: ADD / EDIT COMPETENCY QUESTION */}
+          {(isAddingQuestion || editingQuestion) && (
+            <div className="fixed inset-0 z-50 bg-[#111113]/75 dark:bg-black/80 backdrop-blur-xs overflow-y-auto flex items-start sm:items-center justify-center p-3.5 sm:p-6">
+              <form
+                onSubmit={handleSubmitQuestionEditor}
+                className="w-full max-w-2xl my-auto bg-white dark:bg-[#161B22] border-2 border-[#111113] dark:border-[#3B4659] shadow-[8px_8px_0px_#111113] dark:shadow-[8px_8px_0px_#000000] p-5 sm:p-6 space-y-4"
+              >
+                <div className="flex items-center justify-between gap-2 border-b-2 border-[#111113] dark:border-[#3B4659] pb-3">
+                  <div>
+                    <div className="v1-label">Editor Bank Soal Kompetensi</div>
+                    <h3 className="text-lg font-bold text-[#111113] dark:text-[#F3F1EC]">
+                      {editingQuestion ? 'Edit Pertanyaan Asesmen' : 'Tambah Pertanyaan Asesmen Baru'}
+                    </h3>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={bankBusy}
+                    onClick={() => {
+                      setIsAddingQuestion(false);
+                      setEditingQuestion(null);
+                    }}
+                    className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center border border-[#111113] dark:border-[#3B4659] cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="v1-label block mb-1">Kategori Kompetensi</label>
+                    <select
+                      value={qFormCategory}
+                      onChange={(e) => setQFormCategory(e.target.value as CompetencyCategory)}
+                      className="w-full min-h-[42px] px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-xs text-[#111113] dark:text-[#F3F1EC]"
+                    >
+                      {Object.entries(CATEGORY_LABELS).map(([k, label]) => (
+                        <option key={k} value={k}>
+                          {label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="v1-label block mb-1">Jenjang Target</label>
+                    <select
+                      value={qFormStage}
+                      onChange={(e) =>
+                        setQFormStage(e.target.value as CompetencyQuestion['targetStage'])
+                      }
+                      className="w-full min-h-[42px] px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-xs text-[#111113] dark:text-[#F3F1EC]"
+                    >
+                      <option value="Semua Jenjang">Semua Jenjang</option>
+                      <option value="Onboarding / Intern">Onboarding / Intern</option>
+                      <option value="Staff Office → Senior Staff">Staff Office → Senior Staff</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="v1-label block mb-1">Teks Pertanyaan</label>
+                  <textarea
+                    rows={3}
+                    value={qFormQuestion}
+                    onChange={(e) => setQFormQuestion(e.target.value)}
+                    placeholder="Tuliskan pertanyaan asesmen untuk karyawan..."
+                    required
+                    className="w-full p-3 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] text-xs text-[#111113] dark:text-[#F3F1EC]"
+                  />
+                </div>
+
+                <div className="space-y-2.5">
+                  <div className="v1-label">Pilihan Jawaban (A–D) &amp; Kunci Benar</div>
+                  {[0, 1, 2, 3].map((optIdx) => (
+                    <div key={optIdx} className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setQFormCorrectIndex(optIdx)}
+                        title="Jadikan Kunci Jawaban Benar"
+                        className={`min-h-[42px] w-11 shrink-0 font-mono text-xs font-bold border cursor-pointer ${
+                          qFormCorrectIndex === optIdx
+                            ? 'bg-[#15803d] text-white border-[#15803d]'
+                            : 'bg-[#F8F7F4] dark:bg-[#1E2530] text-[#111113] dark:text-[#F3F1EC] border-[#111113] dark:border-[#3B4659]'
+                        }`}
+                      >
+                        {String.fromCharCode(65 + optIdx)}
+                        {qFormCorrectIndex === optIdx ? ' ✓' : ''}
+                      </button>
+                      <input
+                        type="text"
+                        value={qFormOptions[optIdx]}
+                        onChange={(e) => {
+                          const next: [string, string, string, string] = [...qFormOptions];
+                          next[optIdx] = e.target.value;
+                          setQFormOptions(next);
+                        }}
+                        placeholder={`Teks pilihan ${String.fromCharCode(65 + optIdx)}`}
+                        required
+                        className="flex-1 min-h-[42px] px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] text-xs text-[#111113] dark:text-[#F3F1EC]"
+                      />
+                    </div>
+                  ))}
+                  <p className="text-[11px] font-mono text-[#111113]/65 dark:text-[#F3F1EC]/65">
+                    Klik huruf A/B/C/D di sebelah kiri untuk memilih kunci jawaban yang benar (berwarna hijau).
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="v1-label block mb-1">Referensi Pedoman / SOP</label>
+                    <input
+                      type="text"
+                      value={qFormHandbookRef}
+                      onChange={(e) => setQFormHandbookRef(e.target.value)}
+                      placeholder="Contoh: BAB III Kode Etik"
+                      className="w-full min-h-[42px] px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] text-xs text-[#111113] dark:text-[#F3F1EC]"
+                    />
+                  </div>
+                  <div>
+                    <label className="v1-label block mb-1">Penjelasan Kunci Evaluasi HR</label>
+                    <input
+                      type="text"
+                      value={qFormExplanation}
+                      onChange={(e) => setQFormExplanation(e.target.value)}
+                      placeholder="Ringkasan alasan jawaban benar..."
+                      className="w-full min-h-[42px] px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] text-xs text-[#111113] dark:text-[#F3F1EC]"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2.5 pt-2 border-t border-[#111113]/20 dark:border-[#3B4659]">
+                  <button
+                    type="button"
+                    disabled={bankBusy}
+                    onClick={() => {
+                      setIsAddingQuestion(false);
+                      setEditingQuestion(null);
+                    }}
+                    className="min-h-[44px] px-4 py-2 border border-[#111113] dark:border-[#3B4659] font-mono text-xs font-bold uppercase cursor-pointer"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={bankBusy}
+                    className="min-h-[44px] inline-flex items-center justify-center gap-2 px-5 py-2 bg-[#111113] dark:bg-[#ea6c1f] text-white font-display uppercase tracking-wider text-xs font-bold hover:bg-[#d35400] cursor-pointer disabled:opacity-50"
+                  >
+                    <Save className="w-4 h-4" />
+                    {bankBusy ? 'Menyimpan ke Sheet...' : 'Simpan Pertanyaan'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
+
+          {/* MODAL: ADD / EDIT DISC BLOCK */}
+          {(isAddingDiscBlock || editingDiscBlock) && (
+            <div className="fixed inset-0 z-50 bg-[#111113]/75 dark:bg-black/80 backdrop-blur-xs overflow-y-auto flex items-start sm:items-center justify-center p-3.5 sm:p-6">
+              <form
+                onSubmit={handleSubmitDiscEditor}
+                className="w-full max-w-xl my-auto bg-white dark:bg-[#161B22] border-2 border-[#111113] dark:border-[#3B4659] shadow-[8px_8px_0px_#111113] dark:shadow-[8px_8px_0px_#000000] p-5 sm:p-6 space-y-4"
+              >
+                <div className="flex items-center justify-between gap-2 border-b-2 border-[#111113] dark:border-[#3B4659] pb-3">
+                  <div>
+                    <div className="v1-label">Editor Instrumen DISC</div>
+                    <h3 className="text-lg font-bold text-[#111113] dark:text-[#F3F1EC]">
+                      {editingDiscBlock ? 'Edit Blok Pernyataan DISC' : 'Tambah Blok DISC Baru'}
+                    </h3>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={bankBusy}
+                    onClick={() => {
+                      setIsAddingDiscBlock(false);
+                      setEditingDiscBlock(null);
+                    }}
+                    className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center border border-[#111113] dark:border-[#3B4659] cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div>
+                  <label className="v1-label block mb-1">Konteks Situasi Kerja</label>
+                  <input
+                    type="text"
+                    value={dFormContext}
+                    onChange={(e) => setDFormContext(e.target.value)}
+                    placeholder="Contoh: Saat menangani antrean warga yang padat..."
+                    required
+                    className="w-full min-h-[42px] px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] text-xs text-[#111113] dark:text-[#F3F1EC]"
+                  />
+                </div>
+
+                <div className="space-y-2.5">
+                  <div className="v1-label">4 Pernyataan Per Dimensi (D, I, S, C)</div>
+                  {(['D', 'I', 'S', 'C'] as DISCDimension[]).map((dim) => (
+                    <div key={dim} className="flex items-center gap-2">
+                      <span className="min-h-[42px] w-10 shrink-0 inline-flex items-center justify-center bg-[#111113] dark:bg-[#ea6c1f] text-white font-mono text-xs font-bold">
+                        {dim}
+                      </span>
+                      <input
+                        type="text"
+                        value={dFormStatements[dim]}
+                        onChange={(e) =>
+                          setDFormStatements((prev) => ({
+                            ...prev,
+                            [dim]: e.target.value,
+                          }))
+                        }
+                        placeholder={`Pernyataan perilaku tipe ${dim}...`}
+                        required
+                        className="flex-1 min-h-[42px] px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] text-xs text-[#111113] dark:text-[#F3F1EC]"
+                      />
+                    </div>
+                  ))}
+                </div>
+
+                <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2.5 pt-2 border-t border-[#111113]/20 dark:border-[#3B4659]">
+                  <button
+                    type="button"
+                    disabled={bankBusy}
+                    onClick={() => {
+                      setIsAddingDiscBlock(false);
+                      setEditingDiscBlock(null);
+                    }}
+                    className="min-h-[44px] px-4 py-2 border border-[#111113] dark:border-[#3B4659] font-mono text-xs font-bold uppercase cursor-pointer"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={bankBusy}
+                    className="min-h-[44px] inline-flex items-center justify-center gap-2 px-5 py-2 bg-[#111113] dark:bg-[#ea6c1f] text-white font-display uppercase tracking-wider text-xs font-bold hover:bg-[#d35400] cursor-pointer disabled:opacity-50"
+                  >
+                    <Save className="w-4 h-4" />
+                    {bankBusy ? 'Menyimpan...' : 'Simpan Blok DISC'}
+                  </button>
+                </div>
+              </form>
             </div>
           )}
         </div>

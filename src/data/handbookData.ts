@@ -1,4 +1,4 @@
-import { DepartmentDefinition, RankDefinition, RankId, DepartmentId } from '../types/hr';
+import type { DepartmentDefinition, RankDefinition, RankId, DepartmentId } from '../types/hr.ts';
 
 export const RANKS: RankDefinition[] = [
   {
