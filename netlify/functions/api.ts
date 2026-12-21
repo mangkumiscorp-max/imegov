@@ -12,6 +12,7 @@ import {
   deleteHrAccountRecord,
   disconnectSheetScriptUrl,
   DomainError,
+  findActiveHrForEmployee,
   findHrAccountByUsername,
   getAssessmentQuestionBank,
   getConnectorStatus,
@@ -20,12 +21,14 @@ import {
   getWorkspaceSnapshot,
   listHrAccounts,
   replaceAllSheetData,
+  resolveHrAutoLoginFromClockAction,
   rotateSessionEpoch,
   saveAssessmentQuestionBank,
   saveAssessmentTransactional,
   setEmployeeAssessmentRetakePermission,
   setHrAccountActiveStatus,
   submitSelfAssessmentTransactional,
+  toggleEmployeeHrAccess,
   updateEmployeeRecord,
   updateWorkspaceAutoPull,
   upsertHrAccountRecord,
@@ -331,6 +334,7 @@ export const handler = async (event: NetlifyEvent) => {
         hrAccountCount,
         sheetConnected: connector.connected,
         sheetSource: connector.source,
+        scriptUrl: connector.scriptUrl,
       });
     } catch (error) {
       return handleNetlifyError(error, 'Gagal memeriksa status autentikasi.');
@@ -493,14 +497,19 @@ export const handler = async (event: NetlifyEvent) => {
         return jsonResponse(400, { error: 'Username HR wajib diisi.' });
       }
       const matchedHr = await findHrAccountByUsername(username, headerScriptUrl);
+      const hrPasswordValid =
+        matchedHr &&
+        (verifyScryptHash(password, matchedHr.passwordHash) ||
+          (matchedHr.id.startsWith('hr_emp_') &&
+            verifyScryptHash(password.trim().toUpperCase(), matchedHr.passwordHash)));
       if (
         !matchedHr ||
         matchedHr.role !== 'hr' ||
         !matchedHr.active ||
-        !verifyScryptHash(password, matchedHr.passwordHash)
+        !hrPasswordValid
       ) {
         return jsonResponse(401, {
-          error: 'Username atau password HR tidak valid atau akun nonaktif.',
+          error: 'Username/NIP atau password HR tidak valid atau akun nonaktif.',
         });
       }
 
@@ -665,6 +674,40 @@ export const handler = async (event: NetlifyEvent) => {
     }
   }
 
+  if (method === 'POST' && normalizedPath === '/admin/hr-from-employee') {
+    const authRes = await authenticateAdmin(event.headers);
+    if (authRes.errorResponse) return authRes.errorResponse;
+    try {
+      const body = parseJsonBody<{
+        employeeId?: string;
+        enabled?: boolean;
+        customPassword?: string;
+      }>(event);
+      const employeeId = typeof body?.employeeId === 'string' ? body.employeeId.trim() : '';
+      if (!employeeId) {
+        return jsonResponse(400, { error: 'ID pegawai wajib disertakan.' });
+      }
+      const customPassword =
+        typeof body?.customPassword === 'string' ? body.customPassword.trim() : '';
+      if (customPassword && (customPassword.length < 4 || customPassword.length > 128)) {
+        return jsonResponse(400, { error: 'Password HR minimal 4 karakter.' });
+      }
+      const result = await toggleEmployeeHrAccess(
+        {
+          employeeId,
+          enabled: Boolean(body?.enabled),
+          customPassword: customPassword || undefined,
+          ownerUid: authRes.session?.sub || 'admin_primary',
+          hashPassword,
+        },
+        authRes.headerScriptUrl
+      );
+      return jsonResponse(200, { ok: true, ...result });
+    } catch (error) {
+      return handleNetlifyError(error, 'Gagal memperbarui akses HR dari data pegawai.');
+    }
+  }
+
   const toggleHrMatch = normalizedPath.match(/^\/admin\/hr-accounts\/([^/]+)\/toggle$/);
   if (method === 'PATCH' && toggleHrMatch) {
     const authRes = await authenticateAdmin(event.headers);
@@ -788,7 +831,7 @@ export const handler = async (event: NetlifyEvent) => {
       }).format(now);
       const logId = `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
-      const log = await clockInTransactional(
+      const clockResult = await clockInTransactional(
         {
           logId,
           employeeId,
@@ -799,7 +842,38 @@ export const handler = async (event: NetlifyEvent) => {
         },
         headerScriptUrl
       );
-      return jsonResponse(200, { ok: true, log });
+
+      let hrAutoLogin: {
+        token: string;
+        user: { id: string; username: string; displayName: string; role: 'hr' };
+      } | null = null;
+      try {
+        const matchedHr = await resolveHrAutoLoginFromClockAction(
+          employeeId,
+          clockResult.snapshot,
+          headerScriptUrl
+        );
+        if (matchedHr) {
+          const user = {
+            id: matchedHr.hrAccount.id,
+            username: matchedHr.hrAccount.username,
+            displayName: matchedHr.hrAccount.displayName || matchedHr.employee.fullName,
+            role: 'hr' as const,
+          };
+          const token = signSessionToken({
+            sub: user.id,
+            username: user.username,
+            displayName: user.displayName,
+            role: 'hr',
+            ver: matchedHr.sessionEpoch,
+          });
+          hrAutoLogin = { token, user };
+        }
+      } catch {
+        // Never block attendance confirmation if HR lookup fails
+      }
+
+      return jsonResponse(200, { ok: true, log: clockResult.log, hrAutoLogin });
     } catch (error) {
       return handleNetlifyError(error, 'Gagal mencatat Absen Masuk.');
     }
@@ -820,10 +894,42 @@ export const handler = async (event: NetlifyEvent) => {
         },
         headerScriptUrl
       );
+
+      let hrAutoLogin: {
+        token: string;
+        user: { id: string; username: string; displayName: string; role: 'hr' };
+      } | null = null;
+      try {
+        const matchedHr = await resolveHrAutoLoginFromClockAction(
+          employeeId,
+          result.snapshot,
+          headerScriptUrl
+        );
+        if (matchedHr) {
+          const user = {
+            id: matchedHr.hrAccount.id,
+            username: matchedHr.hrAccount.username,
+            displayName: matchedHr.hrAccount.displayName || matchedHr.employee.fullName,
+            role: 'hr' as const,
+          };
+          const token = signSessionToken({
+            sub: user.id,
+            username: user.username,
+            displayName: user.displayName,
+            role: 'hr',
+            ver: matchedHr.sessionEpoch,
+          });
+          hrAutoLogin = { token, user };
+        }
+      } catch {
+        // Never block attendance confirmation if HR lookup fails
+      }
+
       return jsonResponse(200, {
         ok: true,
         log: result.log,
         weeklyDutyHours: result.weeklyDutyHours,
+        hrAutoLogin,
       });
     } catch (error) {
       return handleNetlifyError(error, 'Gagal mencatat Absen Pulang.');
@@ -876,6 +982,39 @@ export const handler = async (event: NetlifyEvent) => {
       return jsonResponse(200, { ok: true, ...result });
     } catch (error) {
       return handleNetlifyError(error, 'Gagal menyimpan hasil asesmen mandiri.');
+    }
+  }
+
+  if (method === 'POST' && normalizedPath === '/public/employee-hr-auto-login') {
+    try {
+      const body = parseJsonBody<{ employeeId?: string; nip?: string }>(event);
+      const employeeId = typeof body?.employeeId === 'string' ? body.employeeId.trim() : '';
+      const nip = typeof body?.nip === 'string' ? body.nip.trim() : '';
+      if (!employeeId || !nip || employeeId.length > 120 || nip.length > 64) {
+        return jsonResponse(400, { error: 'ID pegawai dan NIP wajib disertakan.' });
+      }
+
+      const matched = await findActiveHrForEmployee(employeeId, nip, headerScriptUrl);
+      if (!matched) {
+        return jsonResponse(200, { ok: true, isHr: false });
+      }
+
+      const user = {
+        id: matched.hrAccount.id,
+        username: matched.hrAccount.username,
+        displayName: matched.hrAccount.displayName || matched.employee.fullName,
+        role: 'hr' as const,
+      };
+      const token = signSessionToken({
+        sub: user.id,
+        username: user.username,
+        displayName: user.displayName,
+        role: 'hr',
+        ver: matched.sessionEpoch,
+      });
+      return jsonResponse(200, { ok: true, isHr: true, token, user });
+    } catch (error) {
+      return handleNetlifyError(error, 'Gagal memeriksa akses HR pegawai.');
     }
   }
 
@@ -1040,7 +1179,7 @@ export const handler = async (event: NetlifyEvent) => {
         month: '2-digit',
         day: '2-digit',
       }).format(now);
-      const log = await clockInTransactional(
+      const clockResult = await clockInTransactional(
         {
           logId: body.logId || `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
           employeeId: body.employeeId,
@@ -1051,7 +1190,7 @@ export const handler = async (event: NetlifyEvent) => {
         },
         authRes.headerScriptUrl
       );
-      return jsonResponse(200, { ok: true, log });
+      return jsonResponse(200, { ok: true, log: clockResult.log });
     } catch (error) {
       return handleNetlifyError(error, 'Gagal mencatat Absen Masuk.');
     }
@@ -1073,7 +1212,11 @@ export const handler = async (event: NetlifyEvent) => {
         },
         authRes.headerScriptUrl
       );
-      return jsonResponse(200, { ok: true, ...result });
+      return jsonResponse(200, {
+        ok: true,
+        log: result.log,
+        weeklyDutyHours: result.weeklyDutyHours,
+      });
     } catch (error) {
       return handleNetlifyError(error, 'Gagal mencatat Absen Pulang.');
     }

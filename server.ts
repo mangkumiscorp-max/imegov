@@ -17,6 +17,7 @@ import {
   deleteHrAccountRecord,
   disconnectSheetScriptUrl,
   DomainError,
+  findActiveHrForEmployee,
   findHrAccountByUsername,
   getAssessmentQuestionBank,
   getConnectorStatus,
@@ -25,12 +26,14 @@ import {
   getWorkspaceSnapshot,
   listHrAccounts,
   replaceAllSheetData,
+  resolveHrAutoLoginFromClockAction,
   rotateSessionEpoch,
   saveAssessmentQuestionBank,
   saveAssessmentTransactional,
   setEmployeeAssessmentRetakePermission,
   setHrAccountActiveStatus,
   submitSelfAssessmentTransactional,
+  toggleEmployeeHrAccess,
   updateEmployeeRecord,
   updateWorkspaceAutoPull,
   upsertHrAccountRecord,
@@ -61,7 +64,14 @@ const realtimeBus = new EventEmitter();
 realtimeBus.setMaxListeners(200);
 
 function broadcastChange(
-  scope: 'attendance' | 'employees' | 'assessments' | 'admin' | 'session_reset' | 'all'
+  scope:
+    | 'attendance'
+    | 'employees'
+    | 'assessments'
+    | 'admin'
+    | 'session_reset'
+    | 'sheet_disconnected'
+    | 'all'
 ) {
   realtimeBus.emit('change', {
     scope,
@@ -204,7 +214,7 @@ async function startServer() {
   app.post('/api/sheet-connector/disconnect', requireAdmin, async (_req, res) => {
     try {
       await disconnectSheetScriptUrl();
-      broadcastChange('all');
+      broadcastChange('sheet_disconnected');
       res.json({ ok: true, connected: false });
     } catch (error) {
       handleRouteError(res, error, 'Gagal memutuskan koneksi Google Sheet.');
@@ -231,6 +241,7 @@ async function startServer() {
         hrAccountCount,
         sheetConnected: connector.connected,
         sheetSource: connector.source,
+        scriptUrl: connector.scriptUrl,
       });
     } catch (error) {
       handleRouteError(res, error, 'Gagal memeriksa status autentikasi.');
@@ -405,14 +416,19 @@ async function startServer() {
         return;
       }
       const matchedHr = await findHrAccountByUsername(username, headerUrl);
+      const hrPasswordValid =
+        matchedHr &&
+        (verifyScryptHash(password, matchedHr.passwordHash) ||
+          (matchedHr.id.startsWith('hr_emp_') &&
+            verifyScryptHash(password.trim().toUpperCase(), matchedHr.passwordHash)));
       if (
         !matchedHr ||
         matchedHr.role !== 'hr' ||
         !matchedHr.active ||
-        !verifyScryptHash(password, matchedHr.passwordHash)
+        !hrPasswordValid
       ) {
         res.status(401).json({
-          error: 'Username atau password HR tidak valid atau akun nonaktif.',
+          error: 'Username/NIP atau password HR tidak valid atau akun nonaktif.',
         });
         return;
       }
@@ -590,6 +606,41 @@ async function startServer() {
     }
   });
 
+  app.post('/api/admin/hr-from-employee', requireAdmin, async (req: AuthRequest, res) => {
+    try {
+      const body = req.body as {
+        employeeId?: string;
+        enabled?: boolean;
+        customPassword?: string;
+      };
+      const employeeId = typeof body?.employeeId === 'string' ? body.employeeId.trim() : '';
+      if (!employeeId) {
+        res.status(400).json({ error: 'ID pegawai wajib disertakan.' });
+        return;
+      }
+      const customPassword =
+        typeof body?.customPassword === 'string' ? body.customPassword.trim() : '';
+      if (customPassword && (customPassword.length < 4 || customPassword.length > 128)) {
+        res.status(400).json({ error: 'Password HR minimal 4 karakter.' });
+        return;
+      }
+      const result = await toggleEmployeeHrAccess(
+        {
+          employeeId,
+          enabled: Boolean(body?.enabled),
+          customPassword: customPassword || undefined,
+          ownerUid: req.session?.sub || 'admin_primary',
+          hashPassword,
+        },
+        req.sheetScriptUrlHeader
+      );
+      broadcastChange('admin');
+      res.json({ ok: true, ...result });
+    } catch (error) {
+      handleRouteError(res, error, 'Gagal memperbarui akses HR dari data pegawai.');
+    }
+  });
+
   app.patch('/api/admin/hr-accounts/:id/toggle', requireAdmin, async (req: AuthRequest, res) => {
     try {
       const body = req.body as { active?: boolean };
@@ -710,7 +761,7 @@ async function startServer() {
       }).format(now);
       const logId = `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
-      const log = await clockInTransactional(
+      const clockResult = await clockInTransactional(
         {
           logId,
           employeeId,
@@ -721,8 +772,39 @@ async function startServer() {
         },
         headerUrl
       );
+
+      let hrAutoLogin: {
+        token: string;
+        user: { id: string; username: string; displayName: string; role: 'hr' };
+      } | null = null;
+      try {
+        const matchedHr = await resolveHrAutoLoginFromClockAction(
+          employeeId,
+          clockResult.snapshot,
+          headerUrl
+        );
+        if (matchedHr) {
+          const user = {
+            id: matchedHr.hrAccount.id,
+            username: matchedHr.hrAccount.username,
+            displayName: matchedHr.hrAccount.displayName || matchedHr.employee.fullName,
+            role: 'hr' as const,
+          };
+          const token = signSessionToken({
+            sub: user.id,
+            username: user.username,
+            displayName: user.displayName,
+            role: 'hr',
+            ver: matchedHr.sessionEpoch,
+          });
+          hrAutoLogin = { token, user };
+        }
+      } catch {
+        // Never block attendance confirmation if HR lookup fails
+      }
+
       broadcastChange('attendance');
-      res.json({ ok: true, log });
+      res.json({ ok: true, log: clockResult.log, hrAutoLogin });
     } catch (error) {
       handleRouteError(res, error, 'Gagal mencatat Absen Masuk.');
     }
@@ -745,11 +827,43 @@ async function startServer() {
         },
         headerUrl
       );
+
+      let hrAutoLogin: {
+        token: string;
+        user: { id: string; username: string; displayName: string; role: 'hr' };
+      } | null = null;
+      try {
+        const matchedHr = await resolveHrAutoLoginFromClockAction(
+          employeeId,
+          result.snapshot,
+          headerUrl
+        );
+        if (matchedHr) {
+          const user = {
+            id: matchedHr.hrAccount.id,
+            username: matchedHr.hrAccount.username,
+            displayName: matchedHr.hrAccount.displayName || matchedHr.employee.fullName,
+            role: 'hr' as const,
+          };
+          const token = signSessionToken({
+            sub: user.id,
+            username: user.username,
+            displayName: user.displayName,
+            role: 'hr',
+            ver: matchedHr.sessionEpoch,
+          });
+          hrAutoLogin = { token, user };
+        }
+      } catch {
+        // Never block attendance confirmation if HR lookup fails
+      }
+
       broadcastChange('attendance');
       res.json({
         ok: true,
         log: result.log,
         weeklyDutyHours: result.weeklyDutyHours,
+        hrAutoLogin,
       });
     } catch (error) {
       handleRouteError(res, error, 'Gagal mencatat Absen Pulang.');
@@ -806,6 +920,42 @@ async function startServer() {
       res.json({ ok: true, ...result });
     } catch (error) {
       handleRouteError(res, error, 'Gagal menyimpan hasil asesmen mandiri.');
+    }
+  });
+
+  app.post('/api/public/employee-hr-auto-login', async (req, res) => {
+    try {
+      const headerUrl = extractSheetScriptUrlHeader(req.headers);
+      const body = req.body as { employeeId?: string; nip?: string };
+      const employeeId = typeof body?.employeeId === 'string' ? body.employeeId.trim() : '';
+      const nip = typeof body?.nip === 'string' ? body.nip.trim() : '';
+      if (!employeeId || !nip || employeeId.length > 120 || nip.length > 64) {
+        res.status(400).json({ error: 'ID pegawai dan NIP wajib disertakan.' });
+        return;
+      }
+
+      const matched = await findActiveHrForEmployee(employeeId, nip, headerUrl);
+      if (!matched) {
+        res.json({ ok: true, isHr: false });
+        return;
+      }
+
+      const user = {
+        id: matched.hrAccount.id,
+        username: matched.hrAccount.username,
+        displayName: matched.hrAccount.displayName || matched.employee.fullName,
+        role: 'hr' as const,
+      };
+      const token = signSessionToken({
+        sub: user.id,
+        username: user.username,
+        displayName: user.displayName,
+        role: 'hr',
+        ver: matched.sessionEpoch,
+      });
+      res.json({ ok: true, isHr: true, token, user });
+    } catch (error) {
+      handleRouteError(res, error, 'Gagal memeriksa akses HR pegawai.');
     }
   });
 
@@ -961,7 +1111,7 @@ async function startServer() {
         month: '2-digit',
         day: '2-digit',
       }).format(now);
-      const log = await clockInTransactional(
+      const clockResult = await clockInTransactional(
         {
           logId: body.logId || `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
           employeeId: body.employeeId,
@@ -973,7 +1123,7 @@ async function startServer() {
         req.sheetScriptUrlHeader
       );
       broadcastChange('attendance');
-      res.json({ ok: true, log });
+      res.json({ ok: true, log: clockResult.log });
     } catch (error) {
       handleRouteError(res, error, 'Gagal mencatat Absen Masuk.');
     }
@@ -995,7 +1145,11 @@ async function startServer() {
         req.sheetScriptUrlHeader
       );
       broadcastChange('attendance');
-      res.json({ ok: true, ...result });
+      res.json({
+        ok: true,
+        log: result.log,
+        weeklyDutyHours: result.weeklyDutyHours,
+      });
     } catch (error) {
       handleRouteError(res, error, 'Gagal mencatat Absen Pulang.');
     }

@@ -54,6 +54,7 @@ export interface AppsScriptSnapshotPayload {
 
 const CONNECTOR_FILE_PATH = path.resolve(process.cwd(), '.sheet-connector.json');
 let runtimeMemoryScriptUrl = '';
+let explicitlyDisconnectedAt = 0;
 
 const snapshotCache = new Map<
   string,
@@ -118,9 +119,15 @@ export function resolveSheetScriptConnection(headerScriptUrl?: string): {
   }
 
   if (headerScriptUrl && headerScriptUrl.trim()) {
-    const check = validateAppsScriptWebAppUrl(headerScriptUrl);
-    if (check.valid) {
-      return { scriptUrl: check.normalizedUrl, source: 'client' };
+    const recentlyDisconnected =
+      explicitlyDisconnectedAt > 0 && Date.now() - explicitlyDisconnectedAt < 30000;
+    if (!recentlyDisconnected) {
+      const check = validateAppsScriptWebAppUrl(headerScriptUrl);
+      if (check.valid) {
+        runtimeMemoryScriptUrl = check.normalizedUrl;
+        writeSavedConnectorFile(check.normalizedUrl);
+        return { scriptUrl: check.normalizedUrl, source: 'server' };
+      }
     }
   }
 
@@ -296,6 +303,7 @@ export async function connectSheetScriptUrl(rawUrl: string): Promise<{
   });
   const snap = result.snapshot ?? (await fetchSheetSnapshot(normalizedUrl, true));
 
+  explicitlyDisconnectedAt = 0;
   runtimeMemoryScriptUrl = normalizedUrl;
   writeSavedConnectorFile(normalizedUrl);
   const resolved = resolveSheetScriptConnection(normalizedUrl);
@@ -307,6 +315,7 @@ export async function connectSheetScriptUrl(rawUrl: string): Promise<{
 }
 
 export async function disconnectSheetScriptUrl(): Promise<void> {
+  explicitlyDisconnectedAt = Date.now();
   runtimeMemoryScriptUrl = '';
   writeSavedConnectorFile('');
   clearSnapshotCache();
@@ -348,10 +357,20 @@ export async function getConnectorStatus(headerScriptUrl?: string): Promise<{
     };
   } catch (err) {
     return {
-      connected: false,
+      connected: true,
       scriptUrl: resolved.scriptUrl,
       source: resolved.source,
-      workspaceConfig: null,
+      workspaceConfig: {
+        id: 'primary_workspace',
+        spreadsheetId: 'Menghubungkan ulang...',
+        spreadsheetTitle: 'Database Google Sheet Tersimpan',
+        spreadsheetUrl: '',
+        scriptUrl: resolved.scriptUrl,
+        source: resolved.source,
+        autoPullEnabled: true,
+        lastSyncedAt: '',
+        ownerUid: 'admin_primary',
+      },
       snapshotError: err instanceof Error ? err.message : 'Gagal terhubung ke Google Sheet.',
     };
   }
@@ -440,6 +459,232 @@ export async function deleteHrAccountRecord(
     action: 'deleteHrAccount',
     accountId: id,
   });
+}
+
+export async function toggleEmployeeHrAccess(
+  params: {
+    employeeId: string;
+    enabled: boolean;
+    customPassword?: string;
+    ownerUid?: string;
+    hashPassword: (rawPassword: string) => string;
+  },
+  headerScriptUrl?: string
+): Promise<{
+  employee: EmployeeRecord;
+  account: HrAccountCredential | null;
+  isNewlyCreated: boolean;
+  defaultPassword: string | null;
+}> {
+  const scriptUrl = requireScriptUrl(headerScriptUrl);
+  const snap = await fetchSheetSnapshot(scriptUrl, true);
+  const employees = parsePegawaiRowsToEmployees(snap.pegawaiRows, 'admin_primary');
+  const employee = employees.find((e) => e.id === params.employeeId);
+  if (!employee) {
+    throw new DomainError(404, 'Data pegawai tidak ditemukan di Google Sheet.');
+  }
+
+  const accounts = parseHrAccountsFromSheetRows(snap.akunRows, 'admin_primary');
+  const empAccountId = `hr_emp_${employee.id}`;
+  const cleanNipUser = employee.nip
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]/g, '');
+  const fallbackNameUser = employee.fullName
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '.')
+    .replace(/^\.+|\.+$/g, '')
+    .slice(0, 48);
+  const targetUsername =
+    cleanNipUser.length >= 2
+      ? cleanNipUser
+      : fallbackNameUser.length >= 2
+      ? fallbackNameUser
+      : `hr.${employee.id.slice(-6).toLowerCase()}`;
+
+  const existing = accounts.find(
+    (a) =>
+      a.id === empAccountId ||
+      (a.role === 'hr' && a.username.toLowerCase() === targetUsername)
+  );
+
+  if (!params.enabled) {
+    if (!existing) {
+      return {
+        employee,
+        account: null,
+        isNewlyCreated: false,
+        defaultPassword: null,
+      };
+    }
+    const updated = await setHrAccountActiveStatus(existing.id, false, scriptUrl);
+    return {
+      employee,
+      account: updated,
+      isNewlyCreated: false,
+      defaultPassword: null,
+    };
+  }
+
+  const customPw = typeof params.customPassword === 'string' ? params.customPassword.trim() : '';
+  const defaultNipPw = employee.nip.trim().toUpperCase() || targetUsername.toUpperCase();
+
+  if (existing) {
+    const nextHash = customPw ? params.hashPassword(customPw) : existing.passwordHash;
+    const updated = await upsertHrAccountRecord(
+      {
+        ...existing,
+        username: existing.username || targetUsername,
+        displayName: employee.fullName,
+        role: 'hr',
+        passwordHash: nextHash,
+        active: true,
+        ownerUid: params.ownerUid || existing.ownerUid || 'admin_primary',
+      },
+      scriptUrl
+    );
+    return {
+      employee,
+      account: updated,
+      isNewlyCreated: false,
+      defaultPassword: customPw || null,
+    };
+  }
+
+  const initialPassword = customPw || defaultNipPw;
+  const created = await upsertHrAccountRecord(
+    {
+      id: empAccountId,
+      username: targetUsername,
+      displayName: employee.fullName,
+      role: 'hr',
+      passwordHash: params.hashPassword(initialPassword),
+      active: true,
+      ownerUid: params.ownerUid || 'admin_primary',
+    },
+    scriptUrl
+  );
+  return {
+    employee,
+    account: created,
+    isNewlyCreated: true,
+    defaultPassword: initialPassword,
+  };
+}
+
+function normalizeNipStrict(nip: string): string {
+  return nip.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
+}
+
+export function findActiveHrInSnapshot(
+  snap: AppsScriptSnapshotPayload,
+  employeeId: string,
+  nip?: string
+): {
+  employee: EmployeeRecord;
+  hrAccount: HrAccountCredential;
+  sessionEpoch: string;
+} | null {
+  const cleanId = employeeId.trim();
+  if (!cleanId) return null;
+
+  const employees = parsePegawaiRowsToEmployees(snap.pegawaiRows, 'admin_primary');
+  const normalizedNip = nip ? normalizeNipStrict(nip) : '';
+  const employee = employees.find((e) => {
+    if (e.id !== cleanId) return false;
+    if (normalizedNip && normalizeNipStrict(e.nip) !== normalizedNip) return false;
+    return true;
+  });
+  if (!employee) {
+    return null;
+  }
+
+  const accounts = parseHrAccountsFromSheetRows(snap.akunRows, 'admin_primary');
+  const empAccountId = `hr_emp_${employee.id}`;
+  const cleanNipUser = employee.nip
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]/g, '');
+  const fallbackNameUser = employee.fullName
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '.')
+    .replace(/^\.+|\.+$/g, '')
+    .slice(0, 48);
+  const normalizedFullName = employee.fullName.trim().toLowerCase();
+
+  // Strictly match active HR accounts only (never auto-login Admin accounts)
+  const hrAccount = accounts.find(
+    (a) =>
+      a.active &&
+      a.role === 'hr' &&
+      (a.id === empAccountId ||
+        (cleanNipUser.length >= 2 && a.username.toLowerCase() === cleanNipUser) ||
+        (fallbackNameUser.length >= 2 && a.username.toLowerCase() === fallbackNameUser) ||
+        (normalizedFullName.length >= 2 &&
+          a.displayName.trim().toLowerCase() === normalizedFullName))
+  );
+  if (!hrAccount) {
+    return null;
+  }
+
+  const sessionEpoch = (snap.settings?.session_epoch || '1').trim() || '1';
+  return {
+    employee,
+    hrAccount,
+    sessionEpoch,
+  };
+}
+
+export async function findActiveHrForEmployee(
+  employeeId: string,
+  nip: string,
+  headerScriptUrl?: string
+): Promise<{
+  employee: EmployeeRecord;
+  hrAccount: HrAccountCredential;
+  sessionEpoch: string;
+} | null> {
+  const resolved = resolveSheetScriptConnection(headerScriptUrl);
+  if (!resolved.scriptUrl) {
+    return null;
+  }
+  const cleanId = employeeId.trim();
+  const cleanNipUpper = normalizeNipStrict(nip);
+  if (!cleanId || !cleanNipUpper) {
+    return null;
+  }
+
+  const snap = await fetchSheetSnapshot(resolved.scriptUrl);
+  const matched = findActiveHrInSnapshot(snap, cleanId, cleanNipUpper);
+  if (matched) {
+    return matched;
+  }
+
+  // Bypass 2s cache once in case Admin just checked this employee as HR moments ago
+  const freshSnap = await fetchSheetSnapshot(resolved.scriptUrl, true);
+  return findActiveHrInSnapshot(freshSnap, cleanId, cleanNipUpper);
+}
+
+export async function resolveHrAutoLoginFromClockAction(
+  employeeId: string,
+  snapshot?: AppsScriptSnapshotPayload,
+  headerScriptUrl?: string
+): Promise<{
+  employee: EmployeeRecord;
+  hrAccount: HrAccountCredential;
+  sessionEpoch: string;
+} | null> {
+  if (snapshot) {
+    return findActiveHrInSnapshot(snapshot, employeeId);
+  }
+  const resolved = resolveSheetScriptConnection(headerScriptUrl);
+  if (!resolved.scriptUrl) {
+    return null;
+  }
+  const freshSnap = await fetchSheetSnapshot(resolved.scriptUrl, true);
+  return findActiveHrInSnapshot(freshSnap, employeeId);
 }
 
 export async function getWorkspaceConfigRecord(
@@ -583,6 +828,8 @@ export async function getPublicTerminalSnapshot(headerScriptUrl?: string) {
   if (!resolved.scriptUrl) {
     return {
       sheetConnected: false,
+      scriptUrl: null,
+      sheetSource: 'none' as const,
       employees: [],
       attendanceLogs: [],
       questionBank: getDefaultQuestionBank(),
@@ -594,6 +841,8 @@ export async function getPublicTerminalSnapshot(headerScriptUrl?: string) {
   const questionBank = parseQuestionBankFromSettings(snap.settings);
   return {
     sheetConnected: true,
+    scriptUrl: resolved.scriptUrl,
+    sheetSource: resolved.source,
     employees: employees.map((e) => ({
       id: e.id,
       nip: e.nip,
@@ -609,7 +858,7 @@ export async function getPublicTerminalSnapshot(headerScriptUrl?: string) {
       discProfileCode: e.discResult?.profileCode ?? null,
       competencyOverall: e.competencyScores?.overall ?? 0,
     })),
-    attendanceLogs: attendanceLogs.slice(0, 500),
+    attendanceLogs: attendanceLogs.slice(0, 2000),
     questionBank,
   };
 }
@@ -622,6 +871,8 @@ export async function getWorkspaceSnapshot(
   if (!resolved.scriptUrl) {
     return {
       sheetConnected: false,
+      scriptUrl: null,
+      sheetSource: 'none' as const,
       employees: [] as EmployeeRecord[],
       attendanceLogs: [] as AttendanceRecord[],
       assessments: [] as SavedAssessmentSession[],
@@ -632,6 +883,8 @@ export async function getWorkspaceSnapshot(
   const snap = await fetchSheetSnapshot(resolved.scriptUrl, bypassCache);
   return {
     sheetConnected: true,
+    scriptUrl: resolved.scriptUrl,
+    sheetSource: resolved.source,
     employees: parsePegawaiRowsToEmployees(snap.pegawaiRows, 'admin_primary'),
     attendanceLogs: parseAbsensiRowsToAttendance(snap.absensiRows, 'admin_primary'),
     assessments: parseAsesmenRowsToAssessments(snap.asesmenRows),
@@ -925,7 +1178,7 @@ export async function clockInTransactional(
     clockInIso: string;
   },
   headerScriptUrl?: string
-): Promise<AttendanceRecord> {
+): Promise<{ log: AttendanceRecord; snapshot?: AppsScriptSnapshotPayload }> {
   const scriptUrl = requireScriptUrl(headerScriptUrl);
   const log: AttendanceRecord = {
     id: params.logId,
@@ -947,11 +1200,15 @@ export async function clockInTransactional(
     action: 'clockIn',
     row: attendanceToSheetRow(log),
   });
+  let finalLog = log;
   if (Array.isArray(res.row)) {
     const parsed = parseAbsensiRowsToAttendance([[], res.row], 'admin_primary');
-    if (parsed[0]) return parsed[0];
+    if (parsed[0]) finalLog = parsed[0];
   }
-  return log;
+  return {
+    log: finalLog,
+    snapshot: res.snapshot,
+  };
 }
 
 export async function clockOutTransactional(
@@ -961,7 +1218,11 @@ export async function clockOutTransactional(
     clockOutIso: string;
   },
   headerScriptUrl?: string
-): Promise<{ log: AttendanceRecord; weeklyDutyHours: number }> {
+): Promise<{
+  log: AttendanceRecord;
+  weeklyDutyHours: number;
+  snapshot?: AppsScriptSnapshotPayload;
+}> {
   const scriptUrl = requireScriptUrl(headerScriptUrl);
   const res = await callSheetAction<{
     row?: string[];
@@ -986,6 +1247,7 @@ export async function clockOutTransactional(
       typeof res.weeklyDutyHours === 'number'
         ? res.weeklyDutyHours
         : parsedLog.durationHours,
+    snapshot: res.snapshot,
   };
 }
 

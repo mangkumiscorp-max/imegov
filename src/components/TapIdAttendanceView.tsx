@@ -1,9 +1,11 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BellRing,
-  Camera,
+  Calendar,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   ClipboardCheck,
   Clock,
   CreditCard,
@@ -11,22 +13,36 @@ import {
   LogIn,
   LogOut,
   RotateCcw,
+  ScanLine,
   ShieldAlert,
   Sparkles,
+  SwitchCamera,
   Upload,
   UserCheck,
   VideoOff,
 } from 'lucide-react';
 import { DEPARTMENT_MAP, RANK_MAP } from '../data/handbookData';
 import { AttendanceMethod, AttendanceRecord, EmployeeRecord } from '../types/hr';
-import { cleanNipValue, extractGovIdData, extractNipFromRawText } from '../utils/govIdOcr';
+import {
+  cleanNipValue,
+  extractGovIdData,
+  extractNipFromRawText,
+  runLocalTesseractGovIdOcr,
+} from '../utils/govIdOcr';
 import {
   formatDurationClock,
   formatIndonesiaDateFull,
   formatIndonesiaDateLabel,
   formatIndonesiaTimeShort,
   formatIndonesiaTimeWithSeconds,
+  getIndonesiaDateString,
 } from '../utils/indonesiaTime';
+import {
+  computeWeeklyDutyRecap,
+  getMondayOfWeekYmd,
+  getMonthKeyFromYmd,
+} from '../utils/weeklyDuty';
+import { WeeklyDutyRecapPanel } from './WeeklyDutyRecapPanel';
 
 interface OcrExtractedResult {
   nip: string;
@@ -48,6 +64,7 @@ interface TapIdAttendanceViewProps {
     rawTapSummary: string
   ) => Promise<void>;
   onClockOut: (employee: EmployeeRecord, activeLog: AttendanceRecord) => Promise<void>;
+  onEnterHrPortal?: (employee: EmployeeRecord) => Promise<boolean>;
   onSwitchToAdminLogin?: () => void;
   onStartSelfAssessment?: (employee: EmployeeRecord) => void;
 }
@@ -71,6 +88,93 @@ function normalizeConfusableNip(nip: string): string {
     .replace(/2/g, 'Z');
 }
 
+function matchEmployeeFromQuery(
+  employees: EmployeeRecord[],
+  nip: string,
+  name: string
+): EmployeeRecord | null {
+  if (!nip && !name) return null;
+  if (nip) {
+    const exactNip = employees.find((e) => e.nip.toUpperCase() === nip);
+    if (exactNip) return exactNip;
+    const partialNip = employees.find((e) => e.nip.toUpperCase().includes(nip));
+    if (partialNip) return partialNip;
+
+    const confusableQuery = normalizeConfusableNip(nip);
+    if (confusableQuery.length >= 4) {
+      const fuzzyNip = employees.find(
+        (e) => normalizeConfusableNip(e.nip) === confusableQuery
+      );
+      if (fuzzyNip) return fuzzyNip;
+    }
+  }
+  if (name && name.length >= 2) {
+    const q = name.toLowerCase();
+    const exactName = employees.find((e) => e.fullName.toLowerCase() === q);
+    if (exactName) return exactName;
+    const partialName = employees.find((e) =>
+      e.fullName.toLowerCase().includes(q)
+    );
+    if (partialName) return partialName;
+
+    // Token-set match handles FIRST NAME + LAST NAME vs LAST NAME + FIRST NAME
+    const queryTokens = normalizeNameTokens(name);
+    if (queryTokens.length >= 2) {
+      const tokenMatched = employees.find((e) => {
+        const empTokens = normalizeNameTokens(e.fullName);
+        if (empTokens.length < 2) return false;
+        return (
+          queryTokens.every((t) => empTokens.includes(t)) ||
+          empTokens.every((t) => queryTokens.includes(t))
+        );
+      });
+      if (tokenMatched) return tokenMatched;
+    }
+  }
+  return null;
+}
+
+function buildCleanQueryFromOcr(result: OcrExtractedResult | null): {
+  nip: string;
+  name: string;
+  summary: string;
+} {
+  if (!result) return { nip: '', name: '', summary: '' };
+  let cleanNip = cleanNipValue(result.nip || '');
+  if (cleanNip.length < 3 && result.rawText) {
+    cleanNip = extractNipFromRawText(result.rawText);
+  }
+  return {
+    nip: cleanNip,
+    name: (result.fullName || '').trim(),
+    summary: `OCR (${result.confidence}): ${cleanNip || '-'} · ${result.fullName || '-'}`,
+  };
+}
+
+function captureLiveVideoFrame(video: HTMLVideoElement): string | null {
+  if (!video.videoWidth || !video.videoHeight) return null;
+  const srcW = Math.max(1, Math.round(video.videoWidth * 0.9));
+  const srcH = Math.max(1, Math.round(video.videoHeight * 0.86));
+  const srcX = Math.max(0, Math.round((video.videoWidth - srcW) / 2));
+  const srcY = Math.max(0, Math.round((video.videoHeight - srcH) / 2));
+
+  const maxWidth = 1280;
+  const scale = srcW > maxWidth ? maxWidth / srcW : 1;
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(srcW * scale));
+  canvas.height = Math.max(1, Math.round(srcH * scale));
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.drawImage(video, srcX, srcY, srcW, srcH, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL('image/jpeg', 0.85);
+}
+
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    window.setTimeout(resolve, ms);
+  });
+}
+
 export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
   employees,
   attendanceLogs,
@@ -78,18 +182,33 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
   showLiveOnDutySummary = false,
   onClockIn,
   onClockOut,
+  onEnterHrPortal,
   onSwitchToAdminLogin,
   onStartSelfAssessment,
 }) => {
   const [tapMethod, setTapMethod] = useState<AttendanceMethod>('upload');
   const [dismissedReminderEmpId, setDismissedReminderEmpId] = useState<string | null>(null);
+  const [showAllHistory, setShowAllHistory] = useState(false);
 
-  // Camera state
+  // Live Camera Scanner state & refs
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const scanSessionIdRef = useRef(0);
+  const scanLoopActiveRef = useRef(false);
+  const boostInFlightRef = useRef(false);
+  const employeesRef = useRef<EmployeeRecord[]>(employees);
+  const facingModeRef = useRef<'environment' | 'user'>('environment');
+
+  const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const [cameraActive, setCameraActive] = useState(false);
+  const [cameraStarting, setCameraStarting] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
-  const [capturedPreview, setCapturedPreview] = useState<string | null>(null);
+  const [liveScanning, setLiveScanning] = useState(false);
+  const [scanPassBusy, setScanPassBusy] = useState(false);
+  const [scanMissCount, setScanMissCount] = useState(0);
+  const [scanStatusText, setScanStatusText] = useState('Arahkan kartu ID Government ke dalam bingkai...');
+  const [scanMatchedLocked, setScanMatchedLocked] = useState(false);
+  const [boostScanning, setBoostScanning] = useState(false);
 
   // Upload state
   const [uploadPreview, setUploadPreview] = useState<string | null>(null);
@@ -109,52 +228,238 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   useEffect(() => {
+    employeesRef.current = employees;
+  }, [employees]);
+
+  useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, []);
 
-  const stopCamera = () => {
+  const stopCamera = useCallback(() => {
+    scanSessionIdRef.current += 1;
+    scanLoopActiveRef.current = false;
+    boostInFlightRef.current = false;
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
     }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
     setCameraActive(false);
-  };
+    setCameraStarting(false);
+    setLiveScanning(false);
+    setScanPassBusy(false);
+    setBoostScanning(false);
+  }, []);
+
+  const runLiveScanLoop = useCallback(
+    async (sessionId: number) => {
+      while (scanSessionIdRef.current === sessionId && scanLoopActiveRef.current) {
+        if (boostInFlightRef.current) {
+          await waitMs(300);
+          continue;
+        }
+        const video = videoRef.current;
+        if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
+          await waitMs(250);
+          continue;
+        }
+
+        const frameUrl = captureLiveVideoFrame(video);
+        if (!frameUrl) {
+          await waitMs(300);
+          continue;
+        }
+
+        setScanPassBusy(true);
+        try {
+          const result = await runLocalTesseractGovIdOcr(frameUrl);
+          if (scanSessionIdRef.current !== sessionId || !scanLoopActiveRef.current) {
+            break;
+          }
+
+          const query = buildCleanQueryFromOcr(result);
+          const matched = matchEmployeeFromQuery(
+            employeesRef.current,
+            query.nip,
+            query.name
+          );
+
+          if (matched) {
+            setOcrResult(result);
+            setOcrError(null);
+            setScanMatchedLocked(true);
+            setScanMissCount(0);
+            setScanStatusText(`ID Terdeteksi: ${matched.fullName}`);
+            stopCamera();
+            return;
+          }
+
+          setScanMissCount((prev) => prev + 1);
+          const hint = query.nip || query.name;
+          setScanStatusText(
+            hint
+              ? `Terbaca sementara: "${hint}" — tahan kartu lebih stabil...`
+              : 'Memindai kartu ID Government secara otomatis...'
+          );
+        } catch {
+          if (scanSessionIdRef.current !== sessionId || !scanLoopActiveRef.current) {
+            break;
+          }
+          setScanMissCount((prev) => prev + 1);
+          setScanStatusText('Menyesuaikan fokus pemindaian...');
+        } finally {
+          if (scanSessionIdRef.current === sessionId) {
+            setScanPassBusy(false);
+          }
+        }
+
+        await waitMs(850);
+      }
+    },
+    [stopCamera]
+  );
+
+  const startLiveScanner = useCallback(
+    async (mode?: 'environment' | 'user') => {
+      const targetMode = mode ?? facingModeRef.current;
+      stopCamera();
+      const sessionId = scanSessionIdRef.current;
+
+      setCameraError(null);
+      setOcrError(null);
+      setScanMissCount(0);
+      setScanMatchedLocked(false);
+      setCameraStarting(true);
+      setScanStatusText('Mengaktifkan kamera pemindai...');
+
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setCameraStarting(false);
+        setCameraError('Browser Anda tidak mendukung akses kamera langsung.');
+        return;
+      }
+
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: targetMode },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+          },
+          audio: false,
+        });
+
+        // Guard against race if user switched tabs or unmounted while awaiting permission
+        if (scanSessionIdRef.current !== sessionId) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+
+        streamRef.current = stream;
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          await videoRef.current.play().catch(() => {});
+        }
+        setCameraStarting(false);
+        setCameraActive(true);
+        setLiveScanning(true);
+        setScanStatusText('Memindai kartu ID Government secara otomatis...');
+        scanLoopActiveRef.current = true;
+        void runLiveScanLoop(sessionId);
+      } catch (err) {
+        if (scanSessionIdRef.current !== sessionId) return;
+        setCameraStarting(false);
+        setCameraError(
+          err instanceof Error
+            ? `Akses kamera ditolak atau tidak tersedia: ${err.message}`
+            : 'Tidak dapat mengakses kamera perangkat.'
+        );
+      }
+    },
+    [runLiveScanLoop, stopCamera]
+  );
 
   useEffect(() => {
-    if (tapMethod !== 'camera') {
+    if (tapMethod === 'camera' && !scanMatchedLocked) {
+      void startLiveScanner(facingModeRef.current);
+    } else {
       stopCamera();
     }
     return () => {
       stopCamera();
     };
-  }, [tapMethod]);
+  }, [tapMethod, scanMatchedLocked, startLiveScanner, stopCamera]);
 
-  const startCamera = async () => {
-    setCameraError(null);
+  const handleFlipCamera = () => {
+    const nextMode = facingMode === 'environment' ? 'user' : 'environment';
+    facingModeRef.current = nextMode;
+    setFacingMode(nextMode);
+    if (tapMethod === 'camera' && !scanMatchedLocked) {
+      void startLiveScanner(nextMode);
+    }
+  };
+
+  const handleRescanCamera = () => {
+    setOcrResult(null);
     setOcrError(null);
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setCameraError('Browser Anda tidak mendukung akses kamera langsung.');
+    setStatusBanner(null);
+    setCameraError(null);
+    setDismissedReminderEmpId(null);
+    setScanMissCount(0);
+    setScanMatchedLocked(false);
+    void startLiveScanner(facingModeRef.current);
+  };
+
+  const handleBoostScanOnce = async () => {
+    const video = videoRef.current;
+    if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
+      setCameraError('Kamera belum siap menampilkan kartu ID.');
       return;
     }
+    const frameUrl = captureLiveVideoFrame(video);
+    if (!frameUrl) return;
+
+    const sessionId = scanSessionIdRef.current;
+    boostInFlightRef.current = true;
+    setBoostScanning(true);
+    setOcrError(null);
+    setScanStatusText('Membaca detail kartu ID lebih tajam...');
+
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'environment' },
-        audio: false,
-      });
-      streamRef.current = stream;
-      setCameraActive(true);
-      window.setTimeout(() => {
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-        }
-      }, 60);
-    } catch (err) {
-      setCameraError(
-        err instanceof Error
-          ? `Akses kamera ditolak atau tidak tersedia: ${err.message}`
-          : 'Tidak dapat mengakses kamera perangkat.'
+      const data = await extractGovIdData(frameUrl, 'image/jpeg');
+      if (scanSessionIdRef.current !== sessionId) return;
+      const query = buildCleanQueryFromOcr(data);
+      const matched = matchEmployeeFromQuery(
+        employeesRef.current,
+        query.nip,
+        query.name
       );
+
+      setOcrResult(data);
+      if (matched) {
+        setScanMatchedLocked(true);
+        setScanMissCount(0);
+        setScanStatusText(`ID Terdeteksi: ${matched.fullName}`);
+        stopCamera();
+      } else {
+        setScanStatusText(
+          query.nip || query.name
+            ? `Belum cocok di database: "${query.nip || query.name}". Sesuaikan posisi kartu ID.`
+            : 'Kartu ID belum terbaca jelas. Dekatkan & pastikan pencahayaan cukup.'
+        );
+      }
+    } catch (err) {
+      if (scanSessionIdRef.current !== sessionId) return;
+      setOcrError(
+        err instanceof Error ? err.message : 'Gagal membaca kartu ID dari kamera.'
+      );
+    } finally {
+      if (scanSessionIdRef.current === sessionId) {
+        boostInFlightRef.current = false;
+        setBoostScanning(false);
+      }
     }
   };
 
@@ -172,24 +477,6 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
     } finally {
       setScanningOcr(false);
     }
-  };
-
-  const handleCaptureCameraPhoto = async () => {
-    const video = videoRef.current;
-    if (!video || !video.videoWidth || !video.videoHeight) {
-      setCameraError('Kamera belum siap menampilkan gambar.');
-      return;
-    }
-    const canvas = document.createElement('canvas');
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
-    setCapturedPreview(dataUrl);
-    stopCamera();
-    await runOcrRequest(dataUrl, 'image/jpeg');
   };
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -211,66 +498,15 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
     reader.readAsDataURL(file);
   };
 
-  const activeQuery = useMemo(() => {
-    if (ocrResult) {
-      let cleanNip = cleanNipValue(ocrResult.nip || '');
-      if (cleanNip.length < 3 && ocrResult.rawText) {
-        cleanNip = extractNipFromRawText(ocrResult.rawText);
-      }
-      return {
-        nip: cleanNip,
-        name: (ocrResult.fullName || '').trim(),
-        summary: `OCR (${ocrResult.confidence}): ${cleanNip || '-'} · ${ocrResult.fullName || '-'}`,
-      };
-    }
-    return { nip: '', name: '', summary: '' };
-  }, [ocrResult]);
+  const activeQuery = useMemo(
+    () => buildCleanQueryFromOcr(ocrResult),
+    [ocrResult]
+  );
 
-  const matchedEmployee = useMemo(() => {
-    if (!activeQuery.nip && !activeQuery.name) return null;
-    if (activeQuery.nip) {
-      const exactNip = employees.find(
-        (e) => e.nip.toUpperCase() === activeQuery.nip
-      );
-      if (exactNip) return exactNip;
-      const partialNip = employees.find((e) =>
-        e.nip.toUpperCase().includes(activeQuery.nip)
-      );
-      if (partialNip) return partialNip;
-
-      const confusableQuery = normalizeConfusableNip(activeQuery.nip);
-      if (confusableQuery.length >= 4) {
-        const fuzzyNip = employees.find(
-          (e) => normalizeConfusableNip(e.nip) === confusableQuery
-        );
-        if (fuzzyNip) return fuzzyNip;
-      }
-    }
-    if (activeQuery.name && activeQuery.name.length >= 2) {
-      const q = activeQuery.name.toLowerCase();
-      const exactName = employees.find((e) => e.fullName.toLowerCase() === q);
-      if (exactName) return exactName;
-      const partialName = employees.find((e) =>
-        e.fullName.toLowerCase().includes(q)
-      );
-      if (partialName) return partialName;
-
-      // Token-set match handles FIRST NAME + LAST NAME vs LAST NAME + FIRST NAME
-      const queryTokens = normalizeNameTokens(activeQuery.name);
-      if (queryTokens.length >= 2) {
-        const tokenMatched = employees.find((e) => {
-          const empTokens = normalizeNameTokens(e.fullName);
-          if (empTokens.length < 2) return false;
-          return (
-            queryTokens.every((t) => empTokens.includes(t)) ||
-            empTokens.every((t) => queryTokens.includes(t))
-          );
-        });
-        if (tokenMatched) return tokenMatched;
-      }
-    }
-    return null;
-  }, [employees, activeQuery]);
+  const matchedEmployee = useMemo(
+    () => matchEmployeeFromQuery(employees, activeQuery.nip, activeQuery.name),
+    [employees, activeQuery]
+  );
 
   // Active on_duty log map by employeeId (keeps latest active clock-in per person)
   const activeLogByEmployeeId = useMemo(() => {
@@ -298,14 +534,31 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
     return attendanceLogs.filter((log) => log.employeeId === matchedEmployee.id);
   }, [attendanceLogs, matchedEmployee]);
 
+  // Compute live current week (Senin - Minggu WIB) duty hours for the verified employee card
+  const matchedCurrentWeekRecap = useMemo(() => {
+    if (!matchedEmployee) return null;
+    const todayYmd = getIndonesiaDateString(nowMs);
+    const mondayYmd = getMondayOfWeekYmd(todayYmd);
+    const monthKey = getMonthKeyFromYmd(todayYmd);
+    return computeWeeklyDutyRecap(
+      matchedEmployeeLogs,
+      matchedEmployee.id,
+      mondayYmd,
+      monthKey,
+      nowMs
+    );
+  }, [matchedEmployee, matchedEmployeeLogs, nowMs]);
+
   const handleClearScannedId = () => {
     setOcrResult(null);
     setOcrError(null);
     setUploadPreview(null);
-    setCapturedPreview(null);
     setStatusBanner(null);
     setCameraError(null);
     setDismissedReminderEmpId(null);
+    setScanMissCount(0);
+    setScanMatchedLocked(false);
+    setScanStatusText('Memindai kartu ID Government secara otomatis...');
   };
 
   const handleTriggerClockIn = async (emp: EmployeeRecord, method: AttendanceMethod, summary: string) => {
@@ -346,6 +599,28 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
     }
   };
 
+  const handleEnterHrDirectly = async (emp: EmployeeRecord) => {
+    if (!onEnterHrPortal) return;
+    setStatusBanner(null);
+    setBusyEmpId(emp.id);
+    try {
+      const ok = await onEnterHrPortal(emp);
+      if (!ok) {
+        setStatusBanner({
+          type: 'error',
+          message: `${emp.fullName} belum diceklis sebagai Staf HR aktif oleh Admin.`,
+        });
+      }
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Gagal membuka Portal HR.',
+      });
+    } finally {
+      setBusyEmpId(null);
+    }
+  };
+
   const matchedActiveLog = matchedEmployee
     ? activeLogByEmployeeId.get(matchedEmployee.id)
     : undefined;
@@ -364,7 +639,7 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
                 Absensi Goverment — Presensi Pegawai
               </h2>
               <p className="text-xs text-[#111113]/70 dark:text-[#F3F1EC]/70 mt-0.5">
-                Unggah foto / screenshot Kartu ID San Andreas Government atau ambil foto langsung dengan kamera untuk menampilkan profil &amp; Absen Masuk / Pulang.
+                Unggah foto / screenshot Kartu ID San Andreas Government atau scan langsung kartu ID melalui kamera untuk menampilkan profil &amp; Absen Masuk / Pulang.
               </p>
             </div>
           </div>
@@ -412,15 +687,20 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => setTapMethod('camera')}
+            onClick={() => {
+              setTapMethod('camera');
+              if (!matchedEmployee) {
+                setScanMatchedLocked(false);
+              }
+            }}
             className={`min-h-[46px] flex items-center justify-center gap-2 px-4 py-3 border border-[#111113] dark:border-[#3B4659] font-display uppercase tracking-wider text-xs font-bold transition-colors cursor-pointer ${
               tapMethod === 'camera'
                 ? 'bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white shadow-[3px_3px_0px_#d35400] dark:shadow-[3px_3px_0px_#000000]'
                 : 'bg-white dark:bg-[#1E2530] text-[#111113] dark:text-[#F3F1EC] hover:bg-[#F8F7F4] dark:hover:bg-[#252D3B]'
             }`}
           >
-            <Camera className="w-4 h-4" />
-            2. Foto ID (Kamera)
+            <ScanLine className="w-4 h-4" />
+            2. Scan ID (Kamera)
           </button>
         </div>
 
@@ -430,68 +710,151 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
             {tapMethod === 'camera' && (
               <div className="space-y-3">
                 <div className="aspect-video bg-[#111113] border-2 border-[#111113] dark:border-[#3B4659] relative overflow-hidden flex items-center justify-center">
-                  {cameraActive ? (
-                    <video
-                      ref={videoRef}
-                      autoPlay
-                      playsInline
-                      muted
-                      className="w-full h-full object-cover"
-                    />
-                  ) : capturedPreview ? (
-                    <img
-                      src={capturedPreview}
-                      alt="Hasil Foto ID Government"
-                      className="w-full h-full object-contain bg-[#111113]"
-                    />
-                  ) : (
-                    <div className="text-center p-6 space-y-2">
-                      <VideoOff className="w-8 h-8 text-[#F8F7F4]/50 mx-auto" />
-                      <p className="font-mono text-xs text-[#F8F7F4]/70">
-                        Aktifkan kamera untuk memotret kartu ID Government San Andreas.
-                      </p>
+                  {/* Keep video element mounted so stream attaches instantly without timing gaps */}
+                  <video
+                    ref={videoRef}
+                    autoPlay
+                    playsInline
+                    muted
+                    className={`w-full h-full object-cover transition-opacity duration-200 ${
+                      cameraActive ? 'opacity-100' : 'opacity-0 pointer-events-none'
+                    }`}
+                  />
+
+                  {/* Live HUD Viewfinder & Animated Laser Sweep */}
+                  {cameraActive && (
+                    <div className="absolute inset-0 pointer-events-none flex items-center justify-center">
+                      <div className="relative w-[84%] h-[74%] shadow-[0_0_0_9999px_rgba(17,17,19,0.48)]">
+                        {/* Corner Brackets */}
+                        <span className="absolute top-0 left-0 w-7 h-7 border-t-[3px] border-l-[3px] border-[#ea6c1f]" />
+                        <span className="absolute top-0 right-0 w-7 h-7 border-t-[3px] border-r-[3px] border-[#ea6c1f]" />
+                        <span className="absolute bottom-0 left-0 w-7 h-7 border-b-[3px] border-l-[3px] border-[#ea6c1f]" />
+                        <span className="absolute bottom-0 right-0 w-7 h-7 border-b-[3px] border-r-[3px] border-[#ea6c1f]" />
+
+                        {/* Animated Scan Sweep Laser */}
+                        {liveScanning && (
+                          <div className="animate-scan-sweep absolute left-2 right-2 h-0.5 bg-[#ea6c1f] shadow-[0_0_12px_2px_rgba(234,108,31,0.85)]" />
+                        )}
+                      </div>
+
+                      {/* Top Status Indicator */}
+                      <div className="absolute top-2.5 left-3 right-3 flex items-center justify-between gap-2">
+                        <span className="bg-[#111113]/85 border border-[#ea6c1f]/70 text-[#F8F7F4] text-[10px] px-2 py-0.5 font-mono uppercase tracking-wider inline-flex items-center gap-1.5">
+                          <span className="w-1.5 h-1.5 rounded-full bg-[#ea6c1f] animate-pulse" />
+                          {boostScanning
+                            ? 'MEMBACA TAJAM...'
+                            : scanPassBusy
+                            ? 'MEMINDAI...'
+                            : 'SCANNER AKTIF'}
+                        </span>
+                        <span className="bg-[#111113]/85 text-[#F8F7F4]/80 text-[10px] px-2 py-0.5 font-mono uppercase">
+                          {facingMode === 'environment' ? 'KAMERA BELAKANG' : 'KAMERA DEPAN'}
+                        </span>
+                      </div>
+
+                      {/* Bottom Viewfinder Prompt */}
+                      <div className="absolute bottom-2.5 left-3 right-3 flex justify-center">
+                        <span className="bg-[#111113]/90 border border-[#3B4659] text-[#F8F7F4] text-[10px] px-2.5 py-1 font-mono uppercase tracking-wide text-center truncate max-w-full">
+                          {scanStatusText}
+                        </span>
+                      </div>
                     </div>
                   )}
-                  {cameraActive && (
-                    <div className="absolute inset-4 sm:inset-6 border-2 border-dashed border-[#d35400] pointer-events-none flex items-end justify-center pb-2">
-                      <span className="bg-[#111113] text-[#F8F7F4] text-[10px] px-2 py-0.5 font-mono uppercase">
-                        Posisikan Kartu ID di Dalam Bingkai
-                      </span>
+
+                  {/* Verified Lock Confirmation (No captured photo saved/shown) */}
+                  {!cameraActive && scanMatchedLocked && matchedEmployee && (
+                    <div className="absolute inset-0 bg-[#0D1117] flex flex-col items-center justify-center p-5 text-center space-y-3">
+                      <div className="w-12 h-12 border-2 border-emerald-500 bg-emerald-950/60 flex items-center justify-center">
+                        <CheckCircle2 className="w-7 h-7 text-emerald-400" />
+                      </div>
+                      <div className="space-y-1">
+                        <div className="font-mono text-[10px] uppercase tracking-widest font-bold text-emerald-400">
+                          Scan ID Government Berhasil
+                        </div>
+                        <div className="font-display text-lg font-bold uppercase text-[#F3F1EC] leading-tight">
+                          {matchedEmployee.fullName}
+                        </div>
+                        <div className="font-mono text-xs text-[#F3F1EC]/70">
+                          {matchedEmployee.nip}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Initializing / Inactive Fallback State */}
+                  {!cameraActive && !(scanMatchedLocked && matchedEmployee) && (
+                    <div className="absolute inset-0 flex flex-col items-center justify-center text-center p-6 space-y-2">
+                      {cameraStarting ? (
+                        <>
+                          <ScanLine className="w-8 h-8 text-[#ea6c1f] animate-pulse" />
+                          <p className="font-mono text-xs text-[#F8F7F4]/85">
+                            Menyiapkan scanner kamera langsung...
+                          </p>
+                        </>
+                      ) : (
+                        <>
+                          <VideoOff className="w-8 h-8 text-[#F8F7F4]/50" />
+                          <p className="font-mono text-xs text-[#F8F7F4]/70">
+                            Scanner nonaktif. Tekan tombol di bawah untuk mulai memindai Kartu ID Government.
+                          </p>
+                        </>
+                      )}
                     </div>
                   )}
                 </div>
 
+                {/* Controls below scanner */}
                 <div className="flex flex-wrap gap-2">
-                  {!cameraActive ? (
-                    <button
-                      type="button"
-                      onClick={startCamera}
-                      className="min-h-[44px] w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white font-display uppercase tracking-wider text-xs font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer"
-                    >
-                      <Camera className="w-3.5 h-3.5" />
-                      {capturedPreview ? 'Foto Ulang dengan Kamera' : 'Nyalakan Kamera'}
-                    </button>
-                  ) : (
+                  {cameraActive ? (
                     <>
                       <button
                         type="button"
-                        disabled={scanningOcr}
-                        onClick={handleCaptureCameraPhoto}
-                        className="min-h-[44px] flex-1 sm:flex-none inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-[#d35400] text-white font-display uppercase tracking-wider text-xs font-bold hover:bg-[#111113] transition-colors cursor-pointer disabled:opacity-50"
+                        onClick={handleFlipCamera}
+                        className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#1E2530] font-display uppercase tracking-wider text-xs font-bold text-[#111113] dark:text-[#F3F1EC] hover:bg-[#111113] hover:text-[#F8F7F4] dark:hover:bg-[#252D3B] cursor-pointer"
                       >
-                        <Sparkles className="w-3.5 h-3.5" />
-                        {scanningOcr ? 'Memindai ID...' : 'Ambil Foto & Pindai ID'}
+                        <SwitchCamera className="w-3.5 h-3.5" />
+                        Ganti Kamera
                       </button>
+
+                      {scanMissCount >= 3 && (
+                        <button
+                          type="button"
+                          disabled={boostScanning}
+                          onClick={() => void handleBoostScanOnce()}
+                          className="min-h-[42px] flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-[#d35400] text-white font-display uppercase tracking-wider text-xs font-bold hover:bg-[#111113] transition-colors cursor-pointer disabled:opacity-50"
+                        >
+                          <Sparkles className="w-3.5 h-3.5" />
+                          {boostScanning ? 'Membaca Tajam...' : 'Bantu Baca Lebih Tajam'}
+                        </button>
+                      )}
+
                       <button
                         type="button"
                         onClick={stopCamera}
-                        className="min-h-[44px] px-3.5 py-2.5 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#1E2530] font-display uppercase tracking-wider text-xs font-bold text-[#111113] dark:text-[#F3F1EC] hover:bg-[#111113] hover:text-[#F8F7F4] cursor-pointer"
+                        className="min-h-[42px] px-3.5 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#1E2530] font-display uppercase tracking-wider text-xs font-bold text-[#111113] dark:text-[#F3F1EC] hover:bg-[#111113] hover:text-[#F8F7F4] cursor-pointer"
                       >
-                        Matikan Kamera
+                        Hentikan Scan
                       </button>
                     </>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={cameraStarting}
+                      onClick={handleRescanCamera}
+                      className="min-h-[44px] w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white font-display uppercase tracking-wider text-xs font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      <ScanLine className="w-3.5 h-3.5" />
+                      {scanMatchedLocked ? 'Scan Ulang ID' : cameraError ? 'Coba Aktifkan Scanner' : 'Mulai Scan ID'}
+                    </button>
                   )}
                 </div>
+
+                {/* Friendly tip after repeated local scan misses */}
+                {cameraActive && scanMissCount >= 3 && (
+                  <div className="p-2.5 bg-[#fff7ed] dark:bg-amber-950/40 border border-[#d35400] dark:border-amber-700 font-mono text-[11px] text-[#111113] dark:text-amber-200 leading-relaxed">
+                    Tips: Pastikan kartu ID berada utuh di dalam bingkai, tidak memantulkan cahaya, dan tahan stabil. Jika masih sulit terbaca, tekan <strong>Bantu Baca Lebih Tajam</strong>.
+                  </div>
+                )}
 
                 {cameraError && (
                   <div className="p-3 bg-red-50 dark:bg-red-950/50 border border-[#b91c1c] dark:border-red-700 font-mono text-xs text-[#991b1b] dark:text-red-300">
@@ -637,10 +1000,19 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
                         </div>
                       </div>
                       <div className="bg-white dark:bg-[#161B22] border border-[#111113] dark:border-[#3B4659] p-3">
-                        <div className="v1-label">Jam Duty Mingguan</div>
-                        <div className="font-mono font-bold text-[#111113] dark:text-[#F3F1EC] mt-0.5">
-                          {matchedEmployee.weeklyDutyHours.toFixed(2)} JAM
+                        <div className="v1-label">Duty Minggu Ini (Sen–Min)</div>
+                        <div className="font-mono font-bold text-[#111113] dark:text-[#F3F1EC] mt-0.5 tabular-nums">
+                          {(matchedCurrentWeekRecap
+                            ? matchedCurrentWeekRecap.totalHours
+                            : matchedEmployee.weeklyDutyHours
+                          ).toFixed(2)}{' '}
+                          JAM
                         </div>
+                        {matchedCurrentWeekRecap && matchedCurrentWeekRecap.totalLiveHours > 0 && (
+                          <div className="text-[10px] font-mono text-emerald-700 dark:text-emerald-400 mt-0.5">
+                            Termasuk +{matchedCurrentWeekRecap.totalLiveHours.toFixed(2)}j aktif
+                          </div>
+                        )}
                       </div>
                       <div className="bg-white dark:bg-[#161B22] border border-[#111113] dark:border-[#3B4659] p-3">
                         <div className="v1-label">Status Shift (WIB)</div>
@@ -689,6 +1061,18 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
                         Absen Pulang
                       </button>
                     </div>
+
+                    {onEnterHrPortal && Boolean(activeLog) && (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handleEnterHrDirectly(matchedEmployee)}
+                        className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 px-4 py-2 border-2 border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#161B22] font-display uppercase tracking-wider text-xs font-bold text-[#111113] dark:text-[#F3F1EC] hover:bg-[#111113] hover:text-white dark:hover:bg-[#ea6c1f] transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        <UserCheck className="w-4 h-4 text-[#d35400] dark:text-[#fb923c]" />
+                        {isBusy ? 'Memeriksa Akses HR...' : 'Sudah Absen? Masuk Portal HR'}
+                      </button>
+                    )}
 
                     {/* Mandatory Assessment Notification & Self-Service Launcher */}
                     {onStartSelfAssessment && (() => {
@@ -784,7 +1168,7 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
                 <p className="text-xs text-[#111113]/65 dark:text-[#F3F1EC]/65 max-w-sm">
                   Unggah foto/screenshot kartu ID Goverment di sebelah kiri atau pindai dengan kamera untuk menampilkan data profil dan melakukan Absen Masuk / Pulang.
                 </p>
-                {(ocrResult || ocrError || uploadPreview || capturedPreview) && (
+                {(ocrResult || ocrError || uploadPreview) && (
                   <button
                     type="button"
                     onClick={handleClearScannedId}
@@ -822,17 +1206,42 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
         )}
       </div>
 
-      {/* Attendance Log History — displayed strictly for the verified ID Goverment employee */}
+      {/* Weekly Duty Recap (Senin – Minggu) with Month & Week Filters for the verified employee */}
+      {stationAuthenticated && matchedEmployee && (
+        <WeeklyDutyRecapPanel
+          employee={matchedEmployee}
+          attendanceLogs={matchedEmployeeLogs}
+          nowMs={nowMs}
+        />
+      )}
+
+      {/* Full Attendance Log History — collapsible so weekly recap stays prominent */}
       {stationAuthenticated && matchedEmployee && matchedEmployeeLogs.length > 0 && (
         <div className="bg-white dark:bg-[#161B22] border-2 border-[#111113] dark:border-[#3B4659] shadow-[6px_6px_0px_#111113] dark:shadow-[6px_6px_0px_#000000]">
-          <div className="px-4 sm:px-5 py-3.5 border-b-2 border-[#111113] dark:border-[#3B4659] flex items-center justify-between">
-            <h3 className="text-sm font-bold text-[#111113] dark:text-[#F3F1EC]">
-              Riwayat Presensi — {matchedEmployee.fullName} ({matchedEmployeeLogs.length})
-            </h3>
-          </div>
+          <button
+            type="button"
+            onClick={() => setShowAllHistory((prev) => !prev)}
+            className="w-full px-4 sm:px-5 py-3.5 flex items-center justify-between gap-2 text-left hover:bg-[#F8F7F4] dark:hover:bg-[#1E2530] transition-colors cursor-pointer"
+          >
+            <span className="flex items-center gap-2 text-sm font-bold text-[#111113] dark:text-[#F3F1EC]">
+              <Calendar className="w-4 h-4 text-[#d35400] dark:text-[#fb923c] shrink-0" />
+              Semua Riwayat Presensi — {matchedEmployee.fullName} ({matchedEmployeeLogs.length})
+            </span>
+            <span className="inline-flex items-center gap-1 font-mono text-[11px] font-bold uppercase text-[#111113]/70 dark:text-[#F3F1EC]/70 shrink-0">
+              {showAllHistory ? 'Tutup' : 'Tampilkan'}
+              {showAllHistory ? (
+                <ChevronUp className="w-4 h-4" />
+              ) : (
+                <ChevronDown className="w-4 h-4" />
+              )}
+            </span>
+          </button>
 
-          {/* Mobile Log Cards */}
-          <div className="md:hidden divide-y divide-[#111113]/20 dark:divide-[#3B4659] max-h-80 overflow-y-auto">
+          {showAllHistory && (
+            <>
+              <div className="border-t-2 border-[#111113] dark:border-[#3B4659]" />
+              {/* Mobile Log Cards */}
+              <div className="md:hidden divide-y divide-[#111113]/20 dark:divide-[#3B4659] max-h-80 overflow-y-auto">
             {matchedEmployeeLogs.slice(0, 30).map((log) => (
               <div key={log.id} className="p-3.5 space-y-1.5 text-xs">
                 <div className="flex items-center justify-between gap-2">
@@ -885,7 +1294,7 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
                     </td>
                     <td className="py-2 px-3 font-mono text-[11px] text-[#111113]/75 dark:text-[#F3F1EC]/75">
                       {log.tapMethod === 'camera'
-                        ? 'FOTO KAMERA'
+                        ? 'SCAN KAMERA'
                         : log.tapMethod === 'upload'
                         ? 'UPLOAD ID'
                         : log.tapMethod === 'copy_paste'
@@ -915,6 +1324,8 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
               </tbody>
             </table>
           </div>
+            </>
+          )}
         </div>
       )}
 

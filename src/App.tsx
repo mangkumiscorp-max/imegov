@@ -3,6 +3,7 @@ import {
   BellRing,
   BookOpen,
   ClipboardCheck,
+  Clock,
   CreditCard,
   FileSpreadsheet,
   GitBranch,
@@ -28,6 +29,7 @@ import { GoogleSheetsDatabaseView } from './components/GoogleSheetsDatabaseView'
 import { HandbookReferenceView } from './components/HandbookReferenceView';
 import { SelfAssessmentModal } from './components/SelfAssessmentModal';
 import { TapIdAttendanceView } from './components/TapIdAttendanceView';
+import { WeeklyDutyRecapPanel } from './components/WeeklyDutyRecapPanel';
 import { COMPETENCY_QUESTIONS, DISC_BLOCKS } from './data/assessmentQuestions';
 import {
   AssessmentQuestionBank,
@@ -65,6 +67,7 @@ interface AuthServerStatus {
   hrAccountCount: number;
   sheetConnected?: boolean;
   sheetSource?: 'env' | 'server' | 'client' | 'none';
+  scriptUrl?: string | null;
 }
 
 const ALL_NAV_ITEMS: {
@@ -217,7 +220,9 @@ function PortalShell() {
   const [sheetScriptUrl, setSheetScriptUrl] = useState<string>(
     () => readStoredString(STORAGE_KEYS.sheetScriptUrl) || ''
   );
-  const [sheetConnected, setSheetConnected] = useState<boolean>(false);
+  const [sheetConnected, setSheetConnected] = useState<boolean>(() =>
+    Boolean(readStoredString(STORAGE_KEYS.sheetScriptUrl))
+  );
   const [connectorSource, setConnectorSource] = useState<'env' | 'server' | 'client' | 'none'>('none');
 
   // Persisted Portal Password Session state (Zero Firebase / Zero Google OAuth)
@@ -244,6 +249,7 @@ function PortalShell() {
   const [claimConfirm, setClaimConfirm] = useState('');
   const [claimScriptUrl, setClaimScriptUrl] = useState('');
   const [employeeAssessmentModalOpen, setEmployeeAssessmentModalOpen] = useState(false);
+  const [employeeDutyRecapId, setEmployeeDutyRecapId] = useState<string | null>(null);
   const [sessionChecking, setSessionChecking] = useState<boolean>(() =>
     Boolean(readStoredString(STORAGE_KEYS.sessionToken))
   );
@@ -282,16 +288,17 @@ function PortalShell() {
   }, []);
 
   useEffect(() => {
-    if (!adminLoginModalOpen && !employeeAssessmentModalOpen) return;
+    if (!adminLoginModalOpen && !employeeAssessmentModalOpen && !employeeDutyRecapId) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !signingIn) {
         setAdminLoginModalOpen(false);
         setEmployeeAssessmentModalOpen(false);
+        setEmployeeDutyRecapId(null);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [adminLoginModalOpen, employeeAssessmentModalOpen, signingIn]);
+  }, [adminLoginModalOpen, employeeAssessmentModalOpen, employeeDutyRecapId, signingIn]);
 
   // Operational data backed directly by Google Sheet via Apps Script
   const [employees, setEmployees] = useState<EmployeeRecord[]>([]);
@@ -308,6 +315,8 @@ function PortalShell() {
   const [employeeLoginNip, setEmployeeLoginNip] = useState('');
   const [employeeLoginMatchedId, setEmployeeLoginMatchedId] = useState<string | null>(null);
   const [employeeLoginError, setEmployeeLoginError] = useState<string | null>(null);
+  const [employeeLoginBusy, setEmployeeLoginBusy] = useState(false);
+  const [autoLoginNotice, setAutoLoginNotice] = useState<string | null>(null);
   const [dismissedHrAssessmentBanner, setDismissedHrAssessmentBanner] = useState(false);
   const [dataLoading, setDataLoading] = useState(false);
   const [sheetSyncing, setSheetSyncing] = useState(false);
@@ -323,6 +332,11 @@ function PortalShell() {
     return employees.find((e) => e.id === employeeLoginMatchedId) ?? null;
   }, [employees, employeeLoginMatchedId]);
 
+  const activeDutyRecapEmployee = useMemo(() => {
+    if (!employeeDutyRecapId) return null;
+    return employees.find((e) => e.id === employeeDutyRecapId) ?? null;
+  }, [employees, employeeDutyRecapId]);
+
   const pendingAssessmentCount = useMemo(() => {
     return employees.filter((e) => {
       const count =
@@ -333,6 +347,7 @@ function PortalShell() {
   }, [employees]);
 
   const initialLoadDoneRef = useRef(false);
+  const verifiedTokenRef = useRef<string | null>(null);
 
   const saveLocalScriptUrl = useCallback((url: string) => {
     const clean = url.trim();
@@ -348,18 +363,26 @@ function PortalShell() {
     }
   }, []);
 
-  const persistPortalSession = useCallback((token: string, user: AuthSessionUser) => {
-    setSessionToken(token);
-    setSessionUser(user);
-    try {
-      window.localStorage.setItem(STORAGE_KEYS.sessionToken, token);
-      window.localStorage.setItem(STORAGE_KEYS.sessionUser, JSON.stringify(user));
-    } catch {
-      // ignore storage quota errors
-    }
-  }, []);
+  const persistPortalSession = useCallback(
+    (token: string, user: AuthSessionUser, alreadyVerified = false) => {
+      if (alreadyVerified) {
+        verifiedTokenRef.current = token;
+        setSessionChecking(false);
+      }
+      setSessionToken(token);
+      setSessionUser(user);
+      try {
+        window.localStorage.setItem(STORAGE_KEYS.sessionToken, token);
+        window.localStorage.setItem(STORAGE_KEYS.sessionUser, JSON.stringify(user));
+      } catch {
+        // ignore storage quota errors
+      }
+    },
+    []
+  );
 
   const clearPortalSession = useCallback(() => {
+    verifiedTokenRef.current = null;
     setSessionToken(null);
     setSessionUser(null);
     setTerminalLockedMode(false);
@@ -417,12 +440,16 @@ function PortalShell() {
     });
     if (res.ok && res.json) {
       setAuthStatus(res.json);
-      setSheetConnected(Boolean(res.json.sheetConnected));
+      const isConnected = Boolean(res.json.sheetConnected);
+      setSheetConnected(isConnected);
       if (res.json.sheetSource) {
         setConnectorSource(res.json.sheetSource);
       }
+      if (isConnected && res.json.scriptUrl && res.json.scriptUrl !== sheetScriptUrl) {
+        saveLocalScriptUrl(res.json.scriptUrl);
+      }
     }
-  }, [getBaseHeaders]);
+  }, [getBaseHeaders, sheetScriptUrl, saveLocalScriptUrl]);
 
   useEffect(() => {
     fetchAuthStatus();
@@ -436,6 +463,10 @@ function PortalShell() {
     }
     if (sessionToken.endsWith('.localclient')) {
       clearPortalSession();
+      setSessionChecking(false);
+      return;
+    }
+    if (verifiedTokenRef.current === sessionToken) {
       setSessionChecking(false);
       return;
     }
@@ -454,7 +485,8 @@ function PortalShell() {
           return;
         }
         if (res.ok && res.json?.user) {
-          persistPortalSession(sessionToken, res.json.user);
+          verifiedTokenRef.current = sessionToken;
+          persistPortalSession(sessionToken, res.json.user, true);
         }
       } finally {
         if (!cancelled) {
@@ -494,6 +526,8 @@ function PortalShell() {
   const loadPublicTerminalData = useCallback(async () => {
     const res = await safeFetchJson<{
       sheetConnected?: boolean;
+      scriptUrl?: string | null;
+      sheetSource?: 'env' | 'server' | 'client' | 'none';
       employees?: Array<{
         id: string;
         nip: string;
@@ -517,7 +551,14 @@ function PortalShell() {
     });
 
     if (res.ok && res.json) {
-      setSheetConnected(Boolean(res.json.sheetConnected));
+      const isConnected = Boolean(res.json.sheetConnected);
+      setSheetConnected(isConnected);
+      if (res.json.sheetSource) {
+        setConnectorSource(res.json.sheetSource);
+      }
+      if (isConnected && res.json.scriptUrl && res.json.scriptUrl !== sheetScriptUrl) {
+        saveLocalScriptUrl(res.json.scriptUrl);
+      }
       setEmployees(
         Array.isArray(res.json.employees)
           ? res.json.employees.map(toEmployeeFromPublicRoster)
@@ -532,7 +573,7 @@ function PortalShell() {
         setQuestionBank(res.json.questionBank);
       }
     }
-  }, [getBaseHeaders]);
+  }, [getBaseHeaders, sheetScriptUrl, saveLocalScriptUrl]);
 
   const loadWorkspaceData = useCallback(
     async (showLoader = false, forceRefresh = false) => {
@@ -548,6 +589,8 @@ function PortalShell() {
         const url = forceRefresh ? '/api/hr/workspace-data?refresh=1' : '/api/hr/workspace-data';
         const res = await safeFetchJson<{
           sheetConnected?: boolean;
+          scriptUrl?: string | null;
+          sheetSource?: 'env' | 'server' | 'client' | 'none';
           employees?: EmployeeRecord[];
           attendanceLogs?: AttendanceRecord[];
           assessments?: SavedAssessmentSession[];
@@ -560,7 +603,14 @@ function PortalShell() {
           return;
         }
         if (res.ok && res.json) {
-          setSheetConnected(Boolean(res.json.sheetConnected));
+          const isConnected = Boolean(res.json.sheetConnected);
+          setSheetConnected(isConnected);
+          if (res.json.sheetSource) {
+            setConnectorSource(res.json.sheetSource);
+          }
+          if (isConnected && res.json.scriptUrl && res.json.scriptUrl !== sheetScriptUrl) {
+            saveLocalScriptUrl(res.json.scriptUrl);
+          }
           setEmployees(Array.isArray(res.json.employees) ? res.json.employees : []);
           setAttendanceLogs(Array.isArray(res.json.attendanceLogs) ? res.json.attendanceLogs : []);
           setAssessments(Array.isArray(res.json.assessments) ? res.json.assessments : []);
@@ -581,7 +631,7 @@ function PortalShell() {
         setSheetSyncing(false);
       }
     },
-    [sessionUser, getAuthHeaders, clearPortalSession]
+    [sessionUser, getAuthHeaders, clearPortalSession, sheetScriptUrl, saveLocalScriptUrl]
   );
 
   const loadAdminBootstrap = useCallback(async () => {
@@ -609,12 +659,12 @@ function PortalShell() {
         if (res.json.connector.source) {
           setConnectorSource(res.json.connector.source);
         }
-        if (res.json.connector.scriptUrl && !sheetScriptUrl) {
-          setSheetScriptUrl(res.json.connector.scriptUrl);
+        if (res.json.connector.scriptUrl && res.json.connector.scriptUrl !== sheetScriptUrl) {
+          saveLocalScriptUrl(res.json.connector.scriptUrl);
         }
       }
     }
-  }, [isAdminSession, getAuthHeaders, clearPortalSession, sheetScriptUrl]);
+  }, [isAdminSession, getAuthHeaders, clearPortalSession, sheetScriptUrl, saveLocalScriptUrl]);
 
   // Initial load + Real-time SSE (Node) or fast polling (Netlify) across all cities
   useEffect(() => {
@@ -665,6 +715,18 @@ function PortalShell() {
           try {
             const payload = JSON.parse(event.data) as { scope?: string };
             const scope = payload?.scope || 'all';
+            if (scope === 'sheet_disconnected') {
+              saveLocalScriptUrl('');
+              setSheetConnected(false);
+              setConnectorSource('none');
+              setWorkspaceConfig(null);
+              setEmployees([]);
+              setAttendanceLogs([]);
+              setAssessments([]);
+              setHrAccounts([]);
+              fetchAuthStatus();
+              return;
+            }
             if (scope === 'session_reset') {
               clearPortalSession();
               setActiveSection('dashboard');
@@ -737,6 +799,7 @@ function PortalShell() {
     loadWorkspaceData,
     loadAdminBootstrap,
     fetchAuthStatus,
+    saveLocalScriptUrl,
   ]);
 
   // Connect / Disconnect Google Sheet Web App URL (Zero Google Login)
@@ -862,7 +925,7 @@ function PortalShell() {
       if (targetUrl) {
         saveLocalScriptUrl(targetUrl);
       }
-      persistPortalSession(res.json.token, res.json.user);
+      persistPortalSession(res.json.token, res.json.user, true);
       setClaimPassword('');
       setClaimConfirm('');
       setClaimScriptUrl('');
@@ -902,11 +965,11 @@ function PortalShell() {
         throw new Error(res.json?.error || 'Username atau password salah.');
       }
 
-      persistPortalSession(res.json.token, res.json.user);
+      persistPortalSession(res.json.token, res.json.user, true);
       setLoginPassword('');
       setAdminLoginModalOpen(false);
       setTerminalLockedMode(false);
-      if (res.json.user.role === 'admin' && !sheetConnected) {
+      if (res.json.user.role === 'admin' && !sheetConnected && !sheetScriptUrl) {
         setActiveSection('drive_db');
       } else {
         setActiveSection('dashboard');
@@ -925,6 +988,7 @@ function PortalShell() {
     setMobileNavOpen(false);
     setActionError(null);
     setAuthError(null);
+    setAutoLoginNotice(null);
     setAssessments([]);
     setHrAccounts([]);
     await loadPublicTerminalData();
@@ -1020,6 +1084,50 @@ function PortalShell() {
       throw new Error(res.json?.error || 'Gagal menghapus akun HR.');
     }
     setHrAccounts((prev) => prev.filter((a) => a.id !== accountId));
+  };
+
+  const handleToggleEmployeeHrAccess = async (
+    employeeId: string,
+    enabled: boolean,
+    customPassword?: string
+  ) => {
+    if (!isAdminSession) {
+      throw new Error('Hanya Admin yang dapat mengatur akses HR pegawai.');
+    }
+    const headers = getAuthHeaders(true);
+    const res = await safeFetchJson<{
+      ok?: boolean;
+      account?: HrAccountCredential | null;
+      isNewlyCreated?: boolean;
+      defaultPassword?: string | null;
+      error?: string;
+    }>('/api/admin/hr-from-employee', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        employeeId,
+        enabled,
+        customPassword: customPassword?.trim() || undefined,
+      }),
+    });
+    if (!res.ok || !res.json?.ok) {
+      throw new Error(res.json?.error || 'Gagal memperbarui akses HR dari data pegawai.');
+    }
+    const updatedAcc = res.json.account;
+    if (updatedAcc) {
+      setHrAccounts((prev) =>
+        [...prev.filter((a) => a.id !== updatedAcc.id), updatedAcc].sort((a, b) =>
+          a.username.localeCompare(b.username)
+        )
+      );
+    } else {
+      await loadAdminBootstrap();
+    }
+    return {
+      account: updatedAcc ?? null,
+      isNewlyCreated: Boolean(res.json.isNewlyCreated),
+      defaultPassword: res.json.defaultPassword ?? null,
+    };
   };
 
   const handleChangeAdminPassword = async (
@@ -1246,7 +1354,50 @@ function PortalShell() {
     setEmployees((prev) => prev.map((e) => (e.id === updated.id ? updated : e)));
   };
 
-  const handleEmployeeLoginLookup = (e: React.FormEvent) => {
+  const applyHrAutoLoginSession = useCallback(
+    (token: string, user: AuthSessionUser, noticePrefix?: string) => {
+      persistPortalSession(token, user, true);
+      setEmployeeLoginNip('');
+      setEmployeeLoginMatchedId(null);
+      setEmployeeAssessmentModalOpen(false);
+      setAdminLoginModalOpen(false);
+      setTerminalLockedMode(false);
+      setActiveSection('dashboard');
+      setAutoLoginNotice(
+        noticePrefix
+          ? `${noticePrefix} · Anda otomatis masuk ke Portal HR sebagai ${user.displayName}.`
+          : `Anda otomatis masuk ke Portal HR sebagai ${user.displayName}.`
+      );
+    },
+    [persistPortalSession]
+  );
+
+  const tryAutoLoginHrEmployee = async (
+    employee: EmployeeRecord,
+    noticePrefix?: string
+  ): Promise<boolean> => {
+    const res = await safeFetchJson<{
+      ok?: boolean;
+      isHr?: boolean;
+      token?: string;
+      user?: AuthSessionUser;
+    }>('/api/public/employee-hr-auto-login', {
+      method: 'POST',
+      headers: getBaseHeaders(true),
+      body: JSON.stringify({
+        employeeId: employee.id,
+        nip: employee.nip,
+      }),
+    });
+
+    if (res.ok && res.json?.isHr && res.json.token && res.json.user) {
+      applyHrAutoLoginSession(res.json.token, res.json.user, noticePrefix);
+      return true;
+    }
+    return false;
+  };
+
+  const handleEmployeeLoginLookup = async (e: React.FormEvent) => {
     e.preventDefault();
     setEmployeeLoginError(null);
     const query = employeeLoginNip.trim();
@@ -1262,7 +1413,8 @@ function PortalShell() {
       employees.find((emp) => emp.fullName.toLowerCase() === lower) ??
       employees.find(
         (emp) =>
-          emp.nip.toUpperCase().includes(upper) || emp.fullName.toLowerCase().includes(lower)
+          (upper.length >= 2 && emp.nip.toUpperCase().includes(upper)) ||
+          emp.fullName.toLowerCase().includes(lower)
       );
     if (!matched) {
       setEmployeeLoginError(
@@ -1271,6 +1423,16 @@ function PortalShell() {
       setEmployeeLoginMatchedId(null);
       return;
     }
+
+    // Automatically check server if this employee has active HR access checked by Admin
+    setEmployeeLoginBusy(true);
+    try {
+      const loggedIn = await tryAutoLoginHrEmployee(matched);
+      if (loggedIn) return;
+    } finally {
+      setEmployeeLoginBusy(false);
+    }
+
     setEmployeeLoginMatchedId(matched.id);
   };
 
@@ -1310,19 +1472,21 @@ function PortalShell() {
     const useHrEndpoint = Boolean(sessionUser) && !terminalLockedMode;
     const headers = useHrEndpoint ? getAuthHeaders(true) : getBaseHeaders(true);
 
-    const res = await safeFetchJson<{ ok?: boolean; log?: AttendanceRecord; error?: string }>(
-      useHrEndpoint ? '/api/hr/clock-in' : '/api/public/clock-in',
-      {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          logId: makeUniqueId('att'),
-          employeeId: employee.id,
-          tapMethod: method,
-          rawTapSummary,
-        }),
-      }
-    );
+    const res = await safeFetchJson<{
+      ok?: boolean;
+      log?: AttendanceRecord;
+      hrAutoLogin?: { token: string; user: AuthSessionUser } | null;
+      error?: string;
+    }>(useHrEndpoint ? '/api/hr/clock-in' : '/api/public/clock-in', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        logId: makeUniqueId('att'),
+        employeeId: employee.id,
+        tapMethod: method,
+        rawTapSummary,
+      }),
+    });
 
     if (!res.ok || !res.json?.log) {
       throw new Error(res.json?.error || 'Gagal mencatat Absen Masuk ke Google Sheet.');
@@ -1330,6 +1494,20 @@ function PortalShell() {
 
     const createdLog = res.json.log;
     setAttendanceLogs((prev) => [createdLog, ...prev.filter((l) => l.id !== createdLog.id)]);
+
+    // Auto-login checked HR employee directly into HR Portal when clocking in from Absensi Goverment
+    const canAutoLoginHr = !sessionUser || (terminalLockedMode && sessionUser.role !== 'admin');
+    if (canAutoLoginHr) {
+      if (res.json.hrAutoLogin?.token && res.json.hrAutoLogin?.user) {
+        applyHrAutoLoginSession(
+          res.json.hrAutoLogin.token,
+          res.json.hrAutoLogin.user,
+          'Absen Masuk berhasil tercatat'
+        );
+      } else {
+        await tryAutoLoginHrEmployee(employee, 'Absen Masuk berhasil tercatat');
+      }
+    }
   };
 
   const handleClockOut = async (
@@ -1343,6 +1521,7 @@ function PortalShell() {
       ok?: boolean;
       log?: AttendanceRecord;
       weeklyDutyHours?: number;
+      hrAutoLogin?: { token: string; user: AuthSessionUser } | null;
       error?: string;
     }>(useHrEndpoint ? '/api/hr/clock-out' : '/api/public/clock-out', {
       method: 'POST',
@@ -1366,6 +1545,20 @@ function PortalShell() {
       setEmployees((prev) =>
         prev.map((e) => (e.id === employee.id ? { ...e, weeklyDutyHours: nextHours } : e))
       );
+    }
+
+    // Auto-login checked HR employee directly into HR Portal when clocking out from Absensi Goverment
+    const canAutoLoginHr = !sessionUser || (terminalLockedMode && sessionUser.role !== 'admin');
+    if (canAutoLoginHr) {
+      if (res.json.hrAutoLogin?.token && res.json.hrAutoLogin?.user) {
+        applyHrAutoLoginSession(
+          res.json.hrAutoLogin.token,
+          res.json.hrAutoLogin.user,
+          'Absen Pulang berhasil tercatat'
+        );
+      } else {
+        await tryAutoLoginHrEmployee(employee, 'Absen Pulang berhasil tercatat');
+      }
     }
   };
 
@@ -1436,7 +1629,7 @@ function PortalShell() {
                 className="min-h-[44px] inline-flex items-center gap-2 px-3.5 py-2 bg-[#d35400] text-white border border-[#111113] dark:border-[#fb923c] font-display uppercase tracking-wider text-xs font-bold hover:bg-[#111113] transition-colors cursor-pointer"
               >
                 <ClipboardCheck className="w-4 h-4 shrink-0" />
-                <span>Asesmen Wajib Karyawan</span>
+                <span>Login Pegawai / Asesmen</span>
               </button>
 
               <button
@@ -1453,6 +1646,9 @@ function PortalShell() {
 
               {sessionUser && (
                 <>
+                  <span className="hidden sm:inline-flex items-center px-2.5 py-1.5 border border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#1E2530] font-mono text-[10px] font-bold uppercase text-[#111113] dark:text-[#F3F1EC]">
+                    Sesi: {sessionUser.role.toUpperCase()}
+                  </span>
                   <button
                     type="button"
                     onClick={() => setTerminalLockedMode(false)}
@@ -1504,6 +1700,11 @@ function PortalShell() {
             stationAuthenticated={true}
             onClockIn={handleClockIn}
             onClockOut={handleClockOut}
+            onEnterHrPortal={
+              !sessionUser || (terminalLockedMode && sessionUser.role !== 'admin')
+                ? (emp) => tryAutoLoginHrEmployee(emp, 'ID Goverment terverifikasi')
+                : undefined
+            }
             onSwitchToAdminLogin={() => {
               setCredTab('admin');
               setAdminLoginModalOpen(true);
@@ -1723,13 +1924,13 @@ function PortalShell() {
 
                       <div>
                         <label className="v1-label block mb-1">
-                          {credTab === 'admin' ? 'Username Admin' : 'Username HR'}
+                          {credTab === 'admin' ? 'Username Admin' : 'Username / NIP Pegawai HR'}
                         </label>
                         <input
                           type="text"
                           value={loginUsername}
                           onChange={(e) => setLoginUsername(e.target.value)}
-                          placeholder={credTab === 'admin' ? 'admin' : 'hr.sarah'}
+                          placeholder={credTab === 'admin' ? 'admin' : 'SA-GOV-101 atau username HR'}
                           className="w-full min-h-[44px] p-3 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-sm text-[#111113] dark:text-[#F3F1EC]"
                           required={credTab === 'hr'}
                         />
@@ -1741,11 +1942,17 @@ function PortalShell() {
                           type="password"
                           value={loginPassword}
                           onChange={(e) => setLoginPassword(e.target.value)}
-                          placeholder="••••••••"
+                          placeholder={credTab === 'hr' ? 'NIP pegawai atau password HR' : '••••••••'}
                           className="w-full min-h-[44px] p-3 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-sm text-[#111113] dark:text-[#F3F1EC]"
                           required
                         />
                       </div>
+
+                      {credTab === 'hr' && (
+                        <p className="text-[11px] font-mono text-[#111113]/65 dark:text-[#F3F1EC]/65 leading-relaxed">
+                          Pegawai yang diceklis sebagai HR oleh Admin login memakai <strong>NIP / Citizen ID</strong> sebagai Username &amp; Password bawaan.
+                        </p>
+                      )}
 
                       <button
                         type="submit"
@@ -1796,22 +2003,23 @@ function PortalShell() {
                   <div className="min-w-0">
                     <div className="v1-label inline-flex items-center gap-1.5 text-[#d35400] dark:text-[#fb923c]">
                       <UserCheck className="w-3.5 h-3.5" />
-                      Mandiri Karyawan · 1x Pengisian
+                      Pegawai &amp; Auto-Login Staf HR
                     </div>
                     <h2
                       id="employee-assessment-popup-title"
                       className="text-xl sm:text-2xl font-bold text-[#111113] dark:text-[#F3F1EC] leading-tight"
                     >
-                      Asesmen Wajib Karyawan
+                      Login Pegawai / Asesmen Wajib
                     </h2>
                   </div>
                 </div>
 
                 <button
                   type="button"
+                  disabled={employeeLoginBusy}
                   onClick={() => setEmployeeAssessmentModalOpen(false)}
-                  aria-label="Tutup popup asesmen karyawan"
-                  className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center border border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#1E2530] text-[#111113] dark:text-[#F3F1EC] hover:bg-[#111113] hover:text-[#F8F7F4] dark:hover:bg-[#ea6c1f] dark:hover:text-white transition-colors cursor-pointer shrink-0"
+                  aria-label="Tutup popup login pegawai"
+                  className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center border border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#1E2530] text-[#111113] dark:text-[#F3F1EC] hover:bg-[#111113] hover:text-[#F8F7F4] dark:hover:bg-[#ea6c1f] dark:hover:text-white transition-colors cursor-pointer shrink-0 disabled:opacity-50"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -1822,7 +2030,7 @@ function PortalShell() {
               <div className="space-y-4">
                 <form onSubmit={handleEmployeeLoginLookup} className="space-y-3">
                   <p className="text-xs text-[#111113]/75 dark:text-[#F3F1EC]/75 leading-relaxed">
-                    Masukkan <strong>Citizen ID / NIP</strong> atau nama lengkap Anda untuk mengecek status kewajiban asesmen dan mengisi asesmen mandiri.
+                    Masukkan <strong>Citizen ID / NIP</strong> atau nama lengkap Anda. Pegawai biasa langsung melihat status asesmen wajib; pegawai yang terdaftar sebagai <strong>HR</strong> akan otomatis masuk ke Portal HR.
                   </p>
 
                   {employeeLoginError && (
@@ -1842,9 +2050,10 @@ function PortalShell() {
                     />
                     <button
                       type="submit"
-                      className="min-h-[44px] px-4 py-2 bg-[#111113] dark:bg-[#ea6c1f] text-white font-display uppercase tracking-wider text-xs font-bold hover:bg-[#d35400] transition-colors cursor-pointer shrink-0"
+                      disabled={employeeLoginBusy}
+                      className="min-h-[44px] px-4 py-2 bg-[#111113] dark:bg-[#ea6c1f] text-white font-display uppercase tracking-wider text-xs font-bold hover:bg-[#d35400] transition-colors cursor-pointer shrink-0 disabled:opacity-50"
                     >
-                      Cek Status
+                      {employeeLoginBusy ? 'Memeriksa...' : 'Masuk'}
                     </button>
                   </div>
                 </form>
@@ -1933,6 +2142,19 @@ function PortalShell() {
                             : 'Isi Asesmen Wajib Sekarang'}
                         </button>
                       )}
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const targetId = employeeLoginMatched.id;
+                          setEmployeeAssessmentModalOpen(false);
+                          setEmployeeDutyRecapId(targetId);
+                        }}
+                        className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 border-2 border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#161B22] font-display uppercase tracking-wider text-xs font-bold text-[#111113] dark:text-[#F3F1EC] hover:bg-[#111113] hover:text-white dark:hover:bg-[#ea6c1f] transition-colors cursor-pointer"
+                      >
+                        <Clock className="w-4 h-4 text-[#d35400] dark:text-[#fb923c]" />
+                        Lihat Rekap Jam Duty (Senin – Minggu)
+                      </button>
                     </div>
                   );
                 })()}
@@ -1945,6 +2167,33 @@ function PortalShell() {
                   className="w-full min-h-[44px] py-2.5 px-4 border border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#1E2530] font-display uppercase tracking-wider text-xs font-bold text-[#111113] dark:text-[#F3F1EC] hover:bg-[#111113] hover:text-[#F8F7F4] dark:hover:bg-[#0D1117] transition-colors cursor-pointer"
                 >
                   Tutup &amp; Kembali ke Absensi
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Dedicated Popup Modal: Rekap Jam Duty Mingguan (Senin – Minggu) untuk Karyawan */}
+        {activeDutyRecapEmployee && (
+          <div className="fixed inset-0 z-50 bg-[#111113]/75 dark:bg-black/80 backdrop-blur-xs overflow-y-auto flex items-start sm:items-center justify-center p-3.5 sm:p-6">
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="Rekap Jam Duty Mingguan Karyawan"
+              className="w-full max-w-3xl my-auto bg-white dark:bg-[#161B22] border-2 border-[#111113] dark:border-[#3B4659] shadow-[8px_8px_0px_#111113] dark:shadow-[8px_8px_0px_#000000] p-4 sm:p-6 space-y-4"
+            >
+              <WeeklyDutyRecapPanel
+                employee={activeDutyRecapEmployee}
+                attendanceLogs={attendanceLogs}
+                compact
+              />
+              <div className="pt-2 border-t border-[#111113]/20 dark:border-[#3B4659] flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => setEmployeeDutyRecapId(null)}
+                  className="w-full sm:w-auto min-h-[44px] px-5 py-2.5 bg-[#111113] dark:bg-[#ea6c1f] text-white font-display uppercase tracking-wider text-xs font-bold hover:bg-[#d35400] transition-colors cursor-pointer"
+                >
+                  Tutup Rekap Duty
                 </button>
               </div>
             </div>
@@ -2268,6 +2517,22 @@ function PortalShell() {
         </header>
 
         <main className="flex-1 p-3.5 sm:p-6 pb-20 lg:pb-6 max-w-7xl w-full mx-auto">
+          {autoLoginNotice && (
+            <div className="mb-5 p-3.5 bg-[#f0fdf4] dark:bg-emerald-950/50 border-2 border-[#15803d] dark:border-emerald-700 shadow-[4px_4px_0px_#111113] dark:shadow-[4px_4px_0px_#000000] text-xs flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 text-[#15803d] dark:text-emerald-300 font-semibold">
+                <UserCheck className="w-4 h-4 shrink-0" />
+                <span>{autoLoginNotice}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAutoLoginNotice(null)}
+                className="min-h-[34px] px-2.5 py-1 border border-[#15803d]/40 dark:border-emerald-700 font-mono text-[10px] font-bold uppercase text-[#15803d] dark:text-emerald-300 cursor-pointer shrink-0"
+              >
+                Tutup
+              </button>
+            </div>
+          )}
+
           {isAdminSession && !sheetConnected && activeSection !== 'drive_db' && (
             <div className="mb-5 p-4 bg-[#111113] dark:bg-[#161B22] text-[#F8F7F4] border-2 border-[#111113] dark:border-[#ea6c1f] shadow-[4px_4px_0px_#d35400] text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <span className="font-mono leading-relaxed">
@@ -2418,6 +2683,7 @@ function PortalShell() {
                   onToggleAutoPull={handleToggleAutoPull}
                   onSaveInlineEmployee={handleUpdateEmployee}
                   onCreateHrAccount={handleCreateHrAccount}
+                  onToggleEmployeeHrAccess={handleToggleEmployeeHrAccess}
                   onToggleHrAccountActive={handleToggleHrAccountActive}
                   onDeleteHrAccount={handleDeleteHrAccount}
                   onChangeAdminPassword={handleChangeAdminPassword}

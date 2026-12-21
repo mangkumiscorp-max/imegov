@@ -1,18 +1,23 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Code2,
   Copy,
   ExternalLink,
   FileSpreadsheet,
   KeyRound,
   Link2,
+  LogOut,
   RefreshCw,
   Save,
+  Search,
   Shield,
   Trash2,
   Unplug,
+  UserCheck,
   UserPlus,
 } from 'lucide-react';
 import { GOOGLE_APPS_SCRIPT_CODE } from '../data/appsScriptTemplate';
@@ -61,6 +66,15 @@ interface GoogleSheetsDatabaseViewProps {
     password: string;
     role: 'hr' | 'admin';
   }) => Promise<void>;
+  onToggleEmployeeHrAccess: (
+    employeeId: string,
+    enabled: boolean,
+    customPassword?: string
+  ) => Promise<{
+    account: HrAccountCredential | null;
+    isNewlyCreated: boolean;
+    defaultPassword: string | null;
+  }>;
   onToggleHrAccountActive: (account: HrAccountCredential) => Promise<void>;
   onDeleteHrAccount: (accountId: string) => Promise<void>;
   onChangeAdminPassword: (currentPassword: string, newPassword: string) => Promise<void>;
@@ -85,6 +99,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
   onToggleAutoPull,
   onSaveInlineEmployee,
   onCreateHrAccount,
+  onToggleEmployeeHrAccess,
   onToggleHrAccountActive,
   onDeleteHrAccount,
   onChangeAdminPassword,
@@ -99,15 +114,23 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
 
   // Apps Script Link Connector UI
   const [scriptUrlInput, setScriptUrlInput] = useState(activeScriptUrl || '');
-  const [showScriptCode, setShowScriptCode] = useState(!sheetConnected);
+  const [showScriptCode, setShowScriptCode] = useState(false);
   const [copiedScript, setCopiedScript] = useState(false);
   const [copiedEnvLine, setCopiedEnvLine] = useState(false);
   const [connectBusy, setConnectBusy] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
   const [connectNotice, setConnectNotice] = useState<string | null>(null);
-  const [showSwitchLink, setShowSwitchLink] = useState(false);
+  const [confirmDisconnectSheet, setConfirmDisconnectSheet] = useState(false);
 
-  // HR Account & Password creation state (Admin-only)
+  // HR Checklist from Existing Employees state (Primary Admin HR Assignment)
+  const [hrSearchQuery, setHrSearchQuery] = useState('');
+  const [hrFilterMode, setHrFilterMode] = useState<'all' | 'hr_only' | 'non_hr'>('all');
+  const [togglingEmployeeId, setTogglingEmployeeId] = useState<string | null>(null);
+  const [editingPassEmpId, setEditingPassEmpId] = useState<string | null>(null);
+  const [customEmpHrPass, setCustomEmpHrPass] = useState('');
+  const [showManualHrSection, setShowManualHrSection] = useState(false);
+
+  // Manual HR Account & Password creation state (Optional fallback)
   const [newUsername, setNewUsername] = useState('');
   const [newDisplayName, setNewDisplayName] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -129,6 +152,115 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
       setScriptUrlInput(activeScriptUrl);
     }
   }, [activeScriptUrl, scriptUrlInput]);
+
+  useEffect(() => {
+    if (sheetConnected) {
+      setShowScriptCode(false);
+      setConfirmDisconnectSheet(false);
+    }
+  }, [sheetConnected]);
+
+  // Match each registered employee with their HR account record (by hr_emp_<id> or NIP username)
+  const employeeHrMap = useMemo(() => {
+    const map = new Map<string, HrAccountCredential>();
+    for (const emp of employees) {
+      const empAccId = `hr_emp_${emp.id}`;
+      const cleanNip = emp.nip.trim().toLowerCase().replace(/[^a-z0-9._-]/g, '');
+      const found = hrAccounts.find(
+        (acc) =>
+          acc.id === empAccId ||
+          (acc.role === 'hr' && cleanNip.length >= 2 && acc.username.toLowerCase() === cleanNip)
+      );
+      if (found) {
+        map.set(emp.id, found);
+      }
+    }
+    return map;
+  }, [employees, hrAccounts]);
+
+  const activeEmployeeHrCount = useMemo(() => {
+    let count = 0;
+    for (const emp of employees) {
+      const acc = employeeHrMap.get(emp.id);
+      if (acc && acc.active) count += 1;
+    }
+    return count;
+  }, [employees, employeeHrMap]);
+
+  const filteredEmployeesForHr = useMemo(() => {
+    const q = hrSearchQuery.trim().toLowerCase();
+    return employees.filter((emp) => {
+      const acc = employeeHrMap.get(emp.id);
+      const isHrActive = Boolean(acc && acc.active);
+      if (hrFilterMode === 'hr_only' && !isHrActive) return false;
+      if (hrFilterMode === 'non_hr' && isHrActive) return false;
+      if (!q) return true;
+      return (
+        emp.fullName.toLowerCase().includes(q) ||
+        emp.nip.toLowerCase().includes(q)
+      );
+    });
+  }, [employees, employeeHrMap, hrFilterMode, hrSearchQuery]);
+
+  const manualOnlyHrAccounts = useMemo(() => {
+    const linkedIds = new Set<string>();
+    for (const acc of employeeHrMap.values()) {
+      linkedIds.add(acc.id);
+    }
+    return hrAccounts.filter((acc) => !linkedIds.has(acc.id));
+  }, [hrAccounts, employeeHrMap]);
+
+  const handleToggleEmployeeChecklist = async (emp: EmployeeRecord, nextChecked: boolean) => {
+    setAccountErr(null);
+    setAccountMsg(null);
+    setTogglingEmployeeId(emp.id);
+    try {
+      const res = await onToggleEmployeeHrAccess(emp.id, nextChecked);
+      if (nextChecked) {
+        const uname = res.account?.username || emp.nip.toLowerCase();
+        if (res.defaultPassword) {
+          setAccountMsg(
+            `Akses HR diaktifkan untuk ${emp.fullName}. Login HR: Username "${uname}" · Password bawaan "${res.defaultPassword}".`
+          );
+        } else {
+          setAccountMsg(
+            `Akses HR diaktifkan kembali untuk ${emp.fullName} (Username: "${uname}").`
+          );
+        }
+      } else {
+        setAccountMsg(`Akses HR untuk ${emp.fullName} telah dicabut (nonaktif).`);
+      }
+    } catch (err) {
+      setAccountErr(
+        err instanceof Error ? err.message : `Gagal mengubah akses HR untuk ${emp.fullName}.`
+      );
+    } finally {
+      setTogglingEmployeeId(null);
+    }
+  };
+
+  const handleSaveCustomEmpHrPassword = async (emp: EmployeeRecord) => {
+    const pw = customEmpHrPass.trim();
+    if (pw.length < 4) {
+      setAccountErr('Password khusus HR minimal 4 karakter.');
+      return;
+    }
+    setAccountErr(null);
+    setAccountMsg(null);
+    setTogglingEmployeeId(emp.id);
+    try {
+      const res = await onToggleEmployeeHrAccess(emp.id, true, pw);
+      setEditingPassEmpId(null);
+      setCustomEmpHrPass('');
+      setAccountMsg(
+        `Password HR untuk ${emp.fullName} (Username: "${res.account?.username || emp.nip.toLowerCase()}") berhasil diperbarui.`
+      );
+    } catch (err) {
+      setAccountErr(err instanceof Error ? err.message : 'Gagal memperbarui password HR.');
+    } finally {
+      setTogglingEmployeeId(null);
+    }
+  };
 
   const handleCopyScript = async () => {
     try {
@@ -160,9 +292,8 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
     try {
       await onConnectScriptUrl(scriptUrlInput.trim());
       setConnectNotice(
-        'Google Sheet berhasil terhubung tanpa login! 5 tab database otomatis siap dipakai dan tersinkron langsung.'
+        'Google Sheet berhasil terhubung dan terkunci aktif! Tidak perlu memasukkan link lagi sebelum di-logout oleh Admin.'
       );
-      setShowSwitchLink(false);
       setShowScriptCode(false);
     } catch (err) {
       setConnectError(
@@ -279,7 +410,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
             )}
         </div>
 
-        {/* Status Bar when connected */}
+        {/* Status Bar when connected — Locked until Admin explicitly logs out database */}
         {sheetConnected && workspaceConfig ? (
           <div className="space-y-3">
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-center p-4 bg-[#f0fdf4] dark:bg-emerald-950/30 border-2 border-[#15803d] dark:border-emerald-700">
@@ -287,14 +418,12 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-mono text-[10px] font-bold uppercase tracking-wider text-[#15803d] dark:text-emerald-300 flex items-center gap-1">
                     <CheckCircle2 className="w-3.5 h-3.5" />
-                    Google Sheet Aktif Sebagai Database Utama
+                    Google Sheet Terhubung &amp; Tersimpan Otomatis
                   </span>
                   <span className="px-1.5 py-0.5 bg-white dark:bg-[#0D1117] border border-[#15803d] dark:border-emerald-700 font-mono text-[10px] font-bold uppercase text-[#15803d] dark:text-emerald-300">
                     {connectorSource === 'env'
-                      ? 'Global Server / Netlify ENV'
-                      : connectorSource === 'server'
-                      ? 'Tersimpan di Server'
-                      : 'Tersimpan di Browser'}
+                      ? 'Permanen ENV Server'
+                      : 'Terkunci Sampai Admin Logout DB'}
                   </span>
                 </div>
                 <div className="font-bold text-sm text-[#111113] dark:text-[#F3F1EC] truncate">
@@ -306,6 +435,9 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                     ? formatIndonesiaTimeWithSeconds(workspaceConfig.lastSyncedAt)
                     : 'Baru dimuat'}
                 </div>
+                <p className="text-[11px] text-[#15803d] dark:text-emerald-300/90 pt-0.5">
+                  Link database tidak perlu dimasukkan ulang saat login/refresh. Koneksi tetap aktif sampai Admin menekan tombol <strong>Logout Database Sheet</strong>.
+                </p>
               </div>
 
               <div className="lg:col-span-6 flex flex-wrap items-center justify-start lg:justify-end gap-2">
@@ -329,15 +461,26 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                   Tarik Terbaru
                 </button>
 
-                <button
-                  type="button"
-                  onClick={() => setShowSwitchLink((prev) => !prev)}
-                  className="min-h-[42px] px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#1E2530] font-mono text-[11px] font-bold uppercase tracking-wider text-[#111113] dark:text-[#F3F1EC] hover:bg-[#F8F7F4] dark:hover:bg-[#0D1117] cursor-pointer"
-                >
-                  {showSwitchLink ? 'Tutup Ganti Link' : 'Ganti Link'}
-                </button>
-
                 {connectorSource !== 'env' && (
+                  <button
+                    type="button"
+                    disabled={connectBusy}
+                    onClick={() => setConfirmDisconnectSheet((prev) => !prev)}
+                    className="min-h-[42px] inline-flex items-center gap-1.5 px-3 py-2 border border-[#b91c1c] bg-white dark:bg-[#161B22] font-mono text-[11px] font-bold uppercase tracking-wider text-[#b91c1c] dark:text-red-400 hover:bg-[#b91c1c] hover:text-white cursor-pointer disabled:opacity-50"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    Logout Database Sheet
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {confirmDisconnectSheet && connectorSource !== 'env' && (
+              <div className="p-3.5 bg-[#fef2f2] dark:bg-red-950/50 border-2 border-[#b91c1c] dark:border-red-700 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="text-[#991b1b] dark:text-red-200 font-semibold">
+                  Konfirmasi Logout Database Google Sheet? Koneksi akan diputus dan Admin harus memasukkan link Sheet baru lagi.
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
                   <button
                     type="button"
                     disabled={connectBusy}
@@ -346,28 +489,36 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                       try {
                         await onDisconnectScriptUrl();
                         setScriptUrlInput('');
-                        setConnectNotice('Koneksi Google Sheet diputuskan.');
+                        setConfirmDisconnectSheet(false);
+                        setConnectNotice('Database Google Sheet telah di-logout oleh Admin.');
                       } finally {
                         setConnectBusy(false);
                       }
                     }}
-                    className="min-h-[42px] inline-flex items-center gap-1.5 px-3 py-2 border border-[#b91c1c] bg-white dark:bg-[#161B22] font-mono text-[11px] font-bold uppercase tracking-wider text-[#b91c1c] dark:text-red-400 hover:bg-[#b91c1c] hover:text-white cursor-pointer disabled:opacity-50"
+                    className="min-h-[38px] px-3.5 py-1.5 bg-[#b91c1c] text-white font-display uppercase tracking-wider text-[11px] font-bold hover:bg-[#111113] cursor-pointer disabled:opacity-50"
                   >
-                    <Unplug className="w-3.5 h-3.5" />
-                    Putuskan
+                    {connectBusy ? 'Memutus...' : 'Ya, Logout Database'}
                   </button>
-                )}
+                  <button
+                    type="button"
+                    disabled={connectBusy}
+                    onClick={() => setConfirmDisconnectSheet(false)}
+                    className="min-h-[38px] px-3 py-1.5 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#161B22] font-display uppercase tracking-wider text-[11px] font-bold text-[#111113] dark:text-[#F3F1EC] cursor-pointer"
+                  >
+                    Batal
+                  </button>
+                </div>
               </div>
-            </div>
+            )}
 
-            {/* Netlify Multi-City Permanent Env Helper */}
+            {/* Permanent Server ENV Helper (optional for Cloud Run / Netlify) */}
             {activeScriptUrl && connectorSource !== 'env' && (
               <div className="p-3.5 bg-[#F8F7F4] dark:bg-[#1E2530] border border-[#111113] dark:border-[#3B4659] text-xs space-y-2">
                 <div className="font-bold text-[#111113] dark:text-[#F3F1EC]">
-                  Untuk Deploy ke Netlify (Agar Semua Pegawai Beda Kota Otomatis Terhubung Tanpa Tempel Link Ulang):
+                  Opsional (ENV Permanen Cloud Run / Netlify):
                 </div>
                 <p className="text-[#111113]/75 dark:text-[#F3F1EC]/75">
-                  Tambahkan 1 baris Environment Variable ini di <strong>Netlify → Site configuration → Environment variables</strong> lalu redeploy:
+                  Agar koneksi tetap permanen bahkan saat server di-redeploy ulang, simpan 1 baris Environment Variable ini di pengaturan hosting Anda:
                 </p>
                 <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                   <code className="flex-1 px-3 py-2 bg-white dark:bg-[#0D1117] border border-[#111113] dark:border-[#3B4659] font-mono text-[11px] text-[#111113] dark:text-[#F3F1EC] break-all">
@@ -392,13 +543,13 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
               Google Sheet Belum Terhubung
             </div>
             <p className="text-[#111113]/85 dark:text-[#F3F1EC]/85">
-              Ikuti 2 langkah singkat di bawah: salin script ke Google Sheet Anda, lalu tempel link Web App (<code className="font-mono font-bold">/exec</code>) untuk langsung menjadikan Google Sheet sebagai database web ini.
+              Ikuti 2 langkah singkat di bawah: salin script ke Google Sheet Anda, lalu tempel link Web App (<code className="font-mono font-bold">/exec</code>) sekali saja untuk langsung menjadikan Google Sheet sebagai database web ini.
             </p>
           </div>
         )}
 
-        {/* Step 1 & Step 2: Script Copy + Paste Link Form */}
-        {(!sheetConnected || showSwitchLink) && (
+        {/* Step 1 & Step 2: Only shown when Google Sheet is NOT connected (until Admin logs out DB) */}
+        {!sheetConnected && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
             {/* Step 1: Copy Apps Script */}
             <div className="lg:col-span-6 p-4 bg-[#F8F7F4] dark:bg-[#1E2530] border-2 border-[#111113] dark:border-[#3B4659] space-y-3 text-xs">
@@ -518,69 +669,64 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
         )}
       </div>
 
-      {/* Admin-Only HR Account & Password Management */}
+      {/* Admin-Only HR Access Checklist from Existing Employees + Optional Manual Accounts */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         <div className="lg:col-span-7 bg-white dark:bg-[#161B22] border-2 border-[#111113] dark:border-[#3B4659] shadow-[6px_6px_0px_#111113] dark:shadow-[6px_6px_0px_#000000] p-4 sm:p-5 space-y-4">
-          <div className="flex items-center gap-2 border-b-2 border-[#111113] dark:border-[#3B4659] pb-3">
-            <UserPlus className="w-4 h-4 text-[#d35400] dark:text-[#fb923c] shrink-0" />
-            <div>
-              <h3 className="text-base font-bold text-[#111113] dark:text-[#F3F1EC]">
-                Kelola Akun &amp; Password HR (Tab {TAB_AKUN_HR} Google Sheet)
-              </h3>
-              <p className="text-[11px] text-[#111113]/65 dark:text-[#F3F1EC]/65">
-                Password dienkripsi satu arah (scrypt) dan disimpan langsung ke tab {TAB_AKUN_HR} Google Sheet Anda.
-              </p>
+          <div className="flex flex-wrap items-start justify-between gap-3 border-b-2 border-[#111113] dark:border-[#3B4659] pb-3">
+            <div className="flex items-start gap-2">
+              <UserCheck className="w-4 h-4 text-[#d35400] dark:text-[#fb923c] shrink-0 mt-1" />
+              <div>
+                <h3 className="text-base font-bold text-[#111113] dark:text-[#F3F1EC]">
+                  Akses Staf HR · Ceklis dari Data Pegawai
+                </h3>
+                <p className="text-[11px] text-[#111113]/65 dark:text-[#F3F1EC]/65">
+                  Cukup ceklis pegawai yang sudah diinput untuk langsung memberi akses login Staf HR (login bawaan memakai NIP / Citizen ID sebagai Username &amp; Password).
+                </p>
+              </div>
             </div>
+            <span className="px-2.5 py-1 bg-[#F8F7F4] dark:bg-[#1E2530] border border-[#111113] dark:border-[#3B4659] font-mono text-[11px] font-bold text-[#d35400] dark:text-[#fb923c] shrink-0">
+              {activeEmployeeHrCount} / {employees.length} PEGAWAI HR
+            </span>
           </div>
 
-          <form
-            onSubmit={handleAddAccountSubmit}
-            className="grid grid-cols-1 sm:grid-cols-12 gap-2 text-xs"
-          >
-            <input
-              type="text"
-              value={newUsername}
-              onChange={(e) => setNewUsername(e.target.value)}
-              placeholder="Username (cth: hr.sarah)"
-              disabled={!sheetConnected}
-              className="sm:col-span-3 min-h-[44px] sm:min-h-[38px] px-2.5 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-[#111113] dark:text-[#F3F1EC] disabled:opacity-50"
-              required
-            />
-            <input
-              type="text"
-              value={newDisplayName}
-              onChange={(e) => setNewDisplayName(e.target.value)}
-              placeholder="Nama Lengkap"
-              disabled={!sheetConnected}
-              className="sm:col-span-3 min-h-[44px] sm:min-h-[38px] px-2.5 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-[#111113] dark:text-[#F3F1EC] disabled:opacity-50"
-              required
-            />
-            <input
-              type="password"
-              value={newPassword}
-              onChange={(e) => setNewPassword(e.target.value)}
-              placeholder="Password (min. 6)"
-              disabled={!sheetConnected}
-              className="sm:col-span-3 min-h-[44px] sm:min-h-[38px] px-2.5 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-[#111113] dark:text-[#F3F1EC] disabled:opacity-50"
-              required
-            />
-            <select
-              value={newRole}
-              onChange={(e) => setNewRole(e.target.value as 'hr' | 'admin')}
-              disabled={!sheetConnected}
-              className="sm:col-span-1 min-h-[44px] sm:min-h-[38px] px-2 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-[#111113] dark:text-[#F3F1EC] disabled:opacity-50"
-            >
-              <option value="hr">HR</option>
-              <option value="admin">Admin</option>
-            </select>
-            <button
-              type="submit"
-              disabled={accountBusy || !sheetConnected}
-              className="sm:col-span-2 min-h-[44px] sm:min-h-[38px] px-3 py-2 bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white font-display uppercase tracking-wider font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer disabled:opacity-50"
-            >
-              {accountBusy ? '...' : '+ Tambah'}
-            </button>
-          </form>
+          {/* Search & Filter Bar for Employee HR Checklist */}
+          <div className="flex flex-col sm:flex-row gap-2 text-xs">
+            <div className="relative flex-1">
+              <Search className="w-3.5 h-3.5 text-[#111113]/50 dark:text-[#F3F1EC]/50 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={hrSearchQuery}
+                onChange={(e) => setHrSearchQuery(e.target.value)}
+                placeholder="Cari nama atau NIP pegawai..."
+                disabled={!sheetConnected}
+                className="w-full min-h-[40px] pl-8 pr-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-xs text-[#111113] dark:text-[#F3F1EC] disabled:opacity-50"
+              />
+            </div>
+            <div className="grid grid-cols-3 border border-[#111113] dark:border-[#3B4659] shrink-0">
+              {(
+                [
+                  { id: 'all', label: 'Semua' },
+                  { id: 'hr_only', label: 'Aktif HR' },
+                  { id: 'non_hr', label: 'Belum HR' },
+                ] as const
+              ).map((tab, idx) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setHrFilterMode(tab.id)}
+                  className={`min-h-[40px] px-2.5 py-1.5 font-mono text-[10px] uppercase font-bold cursor-pointer transition-colors ${
+                    idx > 0 ? 'border-l border-[#111113] dark:border-[#3B4659]' : ''
+                  } ${
+                    hrFilterMode === tab.id
+                      ? 'bg-[#111113] dark:bg-[#ea6c1f] text-white'
+                      : 'bg-white dark:bg-[#161B22] text-[#111113]/70 dark:text-[#F3F1EC]/70'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          </div>
 
           {accountErr && (
             <div className="p-2.5 bg-[#fef2f2] dark:bg-red-950/50 border border-[#b91c1c] dark:border-red-700 text-xs text-[#b91c1c] dark:text-red-300">
@@ -588,69 +734,269 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
             </div>
           )}
           {accountMsg && (
-            <div className="p-2.5 bg-[#f0fdf4] dark:bg-emerald-950/50 border border-[#15803d] dark:border-emerald-700 text-xs text-[#15803d] dark:text-emerald-300">
+            <div className="p-2.5 bg-[#f0fdf4] dark:bg-emerald-950/50 border border-[#15803d] dark:border-emerald-700 text-xs text-[#15803d] dark:text-emerald-300 font-medium">
               {accountMsg}
             </div>
           )}
 
-          <div className="border border-[#111113] dark:border-[#3B4659] overflow-x-auto">
+          {/* Employee Checklist Table */}
+          <div className="border border-[#111113] dark:border-[#3B4659] overflow-x-auto max-h-[380px] overflow-y-auto">
             <table className="w-full text-left border-collapse text-xs">
-              <thead>
+              <thead className="sticky top-0 z-10">
                 <tr className="border-b-2 border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#1E2530] font-mono text-[10px] font-bold uppercase tracking-[0.12em] text-[#111113]/75 dark:text-[#F3F1EC]/75">
-                  <th className="py-2 px-3">Username</th>
-                  <th className="py-2 px-3">Nama</th>
-                  <th className="py-2 px-3">Peran</th>
-                  <th className="py-2 px-3">Status</th>
-                  <th className="py-2 px-3 text-right">Aksi</th>
+                  <th className="py-2.5 px-3 w-14 text-center">HR</th>
+                  <th className="py-2.5 px-3">Pegawai &amp; NIP</th>
+                  <th className="py-2.5 px-3">Jabatan</th>
+                  <th className="py-2.5 px-3 text-right">Status &amp; Password</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#111113]/20 dark:divide-[#3B4659]">
-                {hrAccounts.length === 0 ? (
+                {!sheetConnected ? (
                   <tr>
-                    <td colSpan={5} className="py-5 text-center text-[#111113]/60 dark:text-[#F3F1EC]/60">
-                      {sheetConnected
-                        ? 'Belum ada akun HR tambahan. Tambahkan di atas untuk login staf HR.'
-                        : 'Hubungkan link Google Sheet terlebih dahulu untuk mengelola akun HR.'}
+                    <td colSpan={4} className="py-6 text-center text-[#111113]/60 dark:text-[#F3F1EC]/60">
+                      Hubungkan link Google Sheet terlebih dahulu untuk menceklis staf HR dari data pegawai.
+                    </td>
+                  </tr>
+                ) : employees.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="py-6 text-center text-[#111113]/60 dark:text-[#F3F1EC]/60">
+                      Belum ada data pegawai yang diinput. Tambahkan pegawai di menu <strong>Pegawai &amp; Kode Etik</strong> terlebih dahulu, lalu ceklis di sini.
+                    </td>
+                  </tr>
+                ) : filteredEmployeesForHr.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="py-5 text-center text-[#111113]/60 dark:text-[#F3F1EC]/60">
+                      Tidak ada pegawai yang cocok dengan pencarian/filter saat ini.
                     </td>
                   </tr>
                 ) : (
-                  hrAccounts.map((acc) => (
-                    <tr key={acc.id} className="hover:bg-[#F8F7F4]/60 dark:hover:bg-[#1E2530]/60">
-                      <td className="py-2 px-3 font-mono font-bold text-[#111113] dark:text-[#F3F1EC]">
-                        {acc.username}
-                      </td>
-                      <td className="py-2 px-3 text-[#111113] dark:text-[#F3F1EC]">{acc.displayName}</td>
-                      <td className="py-2 px-3 font-mono uppercase text-[11px] font-semibold text-[#111113] dark:text-[#F3F1EC]">
-                        {acc.role}
-                      </td>
-                      <td className="py-2 px-3">
-                        <button
-                          type="button"
-                          onClick={() => onToggleHrAccountActive(acc)}
-                          className={`px-2 py-1 font-mono text-[10px] font-bold uppercase tracking-wider border cursor-pointer ${
-                            acc.active
-                              ? 'bg-[#f0fdf4] dark:bg-emerald-950/50 border-[#15803d] dark:border-emerald-700 text-[#15803d] dark:text-emerald-300'
-                              : 'bg-[#F8F7F4] dark:bg-[#1E2530] border-[#111113]/40 dark:border-[#3B4659] text-[#111113]/60 dark:text-[#F3F1EC]/60'
-                          }`}
-                        >
-                          {acc.active ? 'Aktif' : 'Nonaktif'}
-                        </button>
-                      </td>
-                      <td className="py-2 px-3 text-right">
-                        <button
-                          type="button"
-                          onClick={() => onDeleteHrAccount(acc.id)}
-                          className="p-2 text-[#111113]/50 dark:text-[#F3F1EC]/50 hover:text-[#b91c1c] dark:hover:text-red-400 cursor-pointer"
-                          title="Hapus akun"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </td>
-                    </tr>
-                  ))
+                  filteredEmployeesForHr.map((emp) => {
+                    const linkedAcc = employeeHrMap.get(emp.id);
+                    const isHrActive = Boolean(linkedAcc && linkedAcc.active);
+                    const isBusy = togglingEmployeeId === emp.id;
+                    const rankTitle =
+                      RANKS.find((r) => r.id === emp.rankId)?.title ?? emp.rankId;
+                    const isEditingPw = editingPassEmpId === emp.id;
+
+                    return (
+                      <tr
+                        key={emp.id}
+                        className={`transition-colors ${
+                          isHrActive
+                            ? 'bg-[#f0fdf4]/70 dark:bg-emerald-950/20'
+                            : 'hover:bg-[#F8F7F4]/60 dark:hover:bg-[#1E2530]/60'
+                        }`}
+                      >
+                        <td className="py-2.5 px-3 text-center align-middle">
+                          <label className="inline-flex items-center justify-center min-w-[36px] min-h-[36px] cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={isHrActive}
+                              disabled={isBusy}
+                              onChange={(e) =>
+                                handleToggleEmployeeChecklist(emp, e.target.checked)
+                              }
+                              aria-label={`Jadikan ${emp.fullName} sebagai Staf HR`}
+                              className="w-5 h-5 accent-[#d35400] cursor-pointer disabled:opacity-50"
+                            />
+                          </label>
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <div className="font-bold text-[#111113] dark:text-[#F3F1EC]">
+                            {emp.fullName}
+                          </div>
+                          <div className="font-mono text-[11px] text-[#111113]/65 dark:text-[#F3F1EC]/65">
+                            NIP: {emp.nip}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 text-[#111113]/80 dark:text-[#F3F1EC]/80">
+                          {rankTitle}
+                        </td>
+                        <td className="py-2.5 px-3 text-right">
+                          {isBusy ? (
+                            <span className="font-mono text-[10px] uppercase text-[#d35400] dark:text-[#fb923c] font-bold">
+                              Menyimpan...
+                            </span>
+                          ) : isHrActive ? (
+                            <div className="flex flex-col items-end gap-1.5">
+                              <div className="flex items-center gap-1.5 flex-wrap justify-end">
+                                <span className="px-2 py-0.5 bg-[#f0fdf4] dark:bg-emerald-950/60 border border-[#15803d] dark:border-emerald-700 font-mono text-[10px] font-bold uppercase text-[#15803d] dark:text-emerald-300">
+                                  AKTIF HR
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (isEditingPw) {
+                                      setEditingPassEmpId(null);
+                                      setCustomEmpHrPass('');
+                                    } else {
+                                      setEditingPassEmpId(emp.id);
+                                      setCustomEmpHrPass('');
+                                    }
+                                  }}
+                                  className="px-2 py-0.5 border border-[#111113]/40 dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-[10px] font-bold uppercase text-[#111113] dark:text-[#F3F1EC] hover:bg-[#111113] hover:text-white cursor-pointer"
+                                >
+                                  {isEditingPw ? 'Batal' : 'Ubah Pass'}
+                                </button>
+                              </div>
+                              <div className="font-mono text-[10px] text-[#111113]/65 dark:text-[#F3F1EC]/65">
+                                User: <strong>{linkedAcc?.username || emp.nip.toLowerCase()}</strong>
+                              </div>
+                              {isEditingPw && (
+                                <div className="flex items-center gap-1 mt-1">
+                                  <input
+                                    type="password"
+                                    value={customEmpHrPass}
+                                    onChange={(e) => setCustomEmpHrPass(e.target.value)}
+                                    placeholder="Pass baru (min. 4)"
+                                    className="w-32 px-2 py-1 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-[11px] text-[#111113] dark:text-[#F3F1EC]"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSaveCustomEmpHrPassword(emp)}
+                                    className="px-2 py-1 bg-[#111113] dark:bg-[#ea6c1f] text-white font-mono text-[10px] font-bold uppercase cursor-pointer"
+                                  >
+                                    Simpan
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="font-mono text-[10px] uppercase text-[#111113]/45 dark:text-[#F3F1EC]/45">
+                              Pegawai Biasa
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
+          </div>
+
+          {/* Collapsible Manual HR Accounts (Optional fallback for non-employee accounts) */}
+          <div className="border-t border-[#111113]/20 dark:border-[#3B4659] pt-3">
+            <button
+              type="button"
+              onClick={() => setShowManualHrSection((prev) => !prev)}
+              className="w-full flex items-center justify-between gap-2 text-left font-mono text-[11px] font-bold uppercase tracking-wider text-[#111113]/70 dark:text-[#F3F1EC]/70 hover:text-[#111113] dark:hover:text-[#F3F1EC] cursor-pointer py-1"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <UserPlus className="w-3.5 h-3.5" />
+                Kelola Akun Manual / Admin Tambahan ({manualOnlyHrAccounts.length})
+              </span>
+              {showManualHrSection ? (
+                <ChevronUp className="w-4 h-4 shrink-0" />
+              ) : (
+                <ChevronDown className="w-4 h-4 shrink-0" />
+              )}
+            </button>
+
+            {showManualHrSection && (
+              <div className="mt-3 space-y-3">
+                <form
+                  onSubmit={handleAddAccountSubmit}
+                  className="grid grid-cols-1 sm:grid-cols-12 gap-2 text-xs"
+                >
+                  <input
+                    type="text"
+                    value={newUsername}
+                    onChange={(e) => setNewUsername(e.target.value)}
+                    placeholder="Username (cth: hr.sarah)"
+                    disabled={!sheetConnected}
+                    className="sm:col-span-3 min-h-[42px] sm:min-h-[38px] px-2.5 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-[#111113] dark:text-[#F3F1EC] disabled:opacity-50"
+                    required
+                  />
+                  <input
+                    type="text"
+                    value={newDisplayName}
+                    onChange={(e) => setNewDisplayName(e.target.value)}
+                    placeholder="Nama Lengkap"
+                    disabled={!sheetConnected}
+                    className="sm:col-span-3 min-h-[42px] sm:min-h-[38px] px-2.5 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-[#111113] dark:text-[#F3F1EC] disabled:opacity-50"
+                    required
+                  />
+                  <input
+                    type="password"
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    placeholder="Password (min. 6)"
+                    disabled={!sheetConnected}
+                    className="sm:col-span-3 min-h-[42px] sm:min-h-[38px] px-2.5 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-[#111113] dark:text-[#F3F1EC] disabled:opacity-50"
+                    required
+                  />
+                  <select
+                    value={newRole}
+                    onChange={(e) => setNewRole(e.target.value as 'hr' | 'admin')}
+                    disabled={!sheetConnected}
+                    className="sm:col-span-1 min-h-[42px] sm:min-h-[38px] px-2 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-[#111113] dark:text-[#F3F1EC] disabled:opacity-50"
+                  >
+                    <option value="hr">HR</option>
+                    <option value="admin">Admin</option>
+                  </select>
+                  <button
+                    type="submit"
+                    disabled={accountBusy || !sheetConnected}
+                    className="sm:col-span-2 min-h-[42px] sm:min-h-[38px] px-3 py-2 bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white font-display uppercase tracking-wider font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    {accountBusy ? '...' : '+ Tambah'}
+                  </button>
+                </form>
+
+                {manualOnlyHrAccounts.length > 0 && (
+                  <div className="border border-[#111113] dark:border-[#3B4659] overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="border-b-2 border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#1E2530] font-mono text-[10px] font-bold uppercase tracking-[0.12em] text-[#111113]/75 dark:text-[#F3F1EC]/75">
+                          <th className="py-2 px-3">Username</th>
+                          <th className="py-2 px-3">Nama</th>
+                          <th className="py-2 px-3">Peran</th>
+                          <th className="py-2 px-3">Status</th>
+                          <th className="py-2 px-3 text-right">Aksi</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#111113]/20 dark:divide-[#3B4659]">
+                        {manualOnlyHrAccounts.map((acc) => (
+                          <tr key={acc.id} className="hover:bg-[#F8F7F4]/60 dark:hover:bg-[#1E2530]/60">
+                            <td className="py-2 px-3 font-mono font-bold text-[#111113] dark:text-[#F3F1EC]">
+                              {acc.username}
+                            </td>
+                            <td className="py-2 px-3 text-[#111113] dark:text-[#F3F1EC]">{acc.displayName}</td>
+                            <td className="py-2 px-3 font-mono uppercase text-[11px] font-semibold text-[#111113] dark:text-[#F3F1EC]">
+                              {acc.role}
+                            </td>
+                            <td className="py-2 px-3">
+                              <button
+                                type="button"
+                                onClick={() => onToggleHrAccountActive(acc)}
+                                className={`px-2 py-1 font-mono text-[10px] font-bold uppercase tracking-wider border cursor-pointer ${
+                                  acc.active
+                                    ? 'bg-[#f0fdf4] dark:bg-emerald-950/50 border-[#15803d] dark:border-emerald-700 text-[#15803d] dark:text-emerald-300'
+                                    : 'bg-[#F8F7F4] dark:bg-[#1E2530] border-[#111113]/40 dark:border-[#3B4659] text-[#111113]/60 dark:text-[#F3F1EC]/60'
+                                }`}
+                              >
+                                {acc.active ? 'Aktif' : 'Nonaktif'}
+                              </button>
+                            </td>
+                            <td className="py-2 px-3 text-right">
+                              <button
+                                type="button"
+                                onClick={() => onDeleteHrAccount(acc.id)}
+                                className="p-2 text-[#111113]/50 dark:text-[#F3F1EC]/50 hover:text-[#b91c1c] dark:hover:text-red-400 cursor-pointer"
+                                title="Hapus akun"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
 

@@ -2,14 +2,8 @@ import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { getSessionEpoch } from '../services/googleSheetBackend.ts';
 
-const DETERMINISTIC_SEED = `sa-gov-hr-sheet-backend|${process.env.GOOGLE_SHEET_WEBAPP_URL || 'default-portal'}`;
-
 const SESSION_SECRET =
-  process.env.SESSION_SECRET ||
-  crypto
-    .createHmac('sha256', 'sa-hr-portal-session-secret-v2')
-    .update(DETERMINISTIC_SEED)
-    .digest('hex');
+  process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 
 export interface SessionClaims {
   sub: string;
