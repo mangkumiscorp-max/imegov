@@ -1715,8 +1715,13 @@ function PortalShell() {
 
         {/* Bottom Admin / HR Login Trigger */}
         <footer className="max-w-5xl w-full mx-auto mt-6 pt-4 border-t-2 border-[#111113]/20 dark:border-[#3B4659] flex flex-wrap items-center justify-between gap-3">
-          <div className="font-mono text-[11px] uppercase tracking-wider text-[#111113]/60 dark:text-[#F3F1EC]/60">
-            Pemerintah San Andreas · Database Google Sheet Real-Time
+          <div className="font-mono text-[11px] uppercase tracking-wider text-[#111113]/60 dark:text-[#F3F1EC]/60 flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span>Pemerintah San Andreas</span>
+            <span aria-hidden="true">·</span>
+            <span className="inline-flex items-center gap-1.5 font-bold text-[#15803d] dark:text-emerald-400 tabular-nums">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 dark:bg-emerald-400" />
+              Total On Duty: {onDutyCount} Orang
+            </span>
           </div>
 
           <button

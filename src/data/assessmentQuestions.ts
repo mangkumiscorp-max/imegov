@@ -285,7 +285,7 @@ export const COMPETENCY_QUESTIONS: CompetencyQuestion[] = [
     ],
     correctIndex: 1,
     handbookRef: 'BAB IV §4.1 & BAB V §5.1 — SOP Pelayanan ID Card & Dokumen Sipil',
-    explanation: 'Standar pelayanan ID Card/Ganti Foto serta dokumen Civil Affairs mensyaratkan verifikasi data pemohon, pemenuhan syarat administratif, dan dokumentasi transaksi resmi.',
+    explanation: 'Standar pelayanan ID Card/Ganti Foto serta dokumen Civil Affairs (DCA) mensyaratkan verifikasi data pemohon, pemenuhan syarat administratif, dan dokumentasi transaksi resmi.',
   },
   {
     id: 'q_sop_4',
@@ -404,18 +404,18 @@ export const COMPETENCY_QUESTIONS: CompetencyQuestion[] = [
     options: [
       'Division of Finance',
       'Division of Social Affair',
-      'Division of Civil Affairs (Home Affairs)',
-      'Division of Public Safety (DHSD)',
+      'Division of Civil Affairs (DCA)',
+      'Division of Public Safety (DPS)',
     ],
     correctIndex: 2,
-    handbookRef: 'BAB II §2.3 — Division of Civil Affairs',
-    explanation: 'Division of Civil Affairs (Home Affairs) menangani administrasi kependudukan serta penerbitan ID Card, SKB, Akta Nikah/Perceraian, SIU, dan HGB.',
+    handbookRef: 'BAB II §2.3 — Division of Civil Affairs (DCA)',
+    explanation: 'Division of Civil Affairs (DCA) menangani administrasi kependudukan serta penerbitan ID Card, SKB, Akta Nikah/Perceraian, SIU, dan HGB.',
   },
   {
     id: 'q_div_2',
     category: 'pengetahuan_divisi',
     targetStage: 'Onboarding / Intern',
-    question: 'Apabila Anda ditempatkan di Division of Public Safety (DHSD), salah satu kewenangan utama divisi tersebut adalah:',
+    question: 'Apabila Anda ditempatkan di Division of Public Safety (DPS), salah satu kewenangan utama divisi tersebut adalah:',
     options: [
       'Penyaluran bantuan sosial dan pengelolaan media sosial pemerintah',
       'Penerbitan maupun pencabutan Weapon License serta respon Federal Rapid Response Unit',
@@ -423,8 +423,8 @@ export const COMPETENCY_QUESTIONS: CompetencyQuestion[] = [
       'Pengawasan standar K3 rumah sakit dan sertifikasi mutu pangan',
     ],
     correctIndex: 1,
-    handbookRef: 'BAB II §2.3 — Division of Public Safety (DHSD)',
-    explanation: 'DHSD/Public Safety bertugas melindungi aset & pejabat negara, mengoperasikan Federal Rapid Response Unit, memverifikasi Panic Button, serta menerbitkan/mencabut Weapon License.',
+    handbookRef: 'BAB II §2.3 — Division of Public Safety (DPS)',
+    explanation: 'DPS/Public Safety bertugas melindungi aset & pejabat negara, mengoperasikan Federal Rapid Response Unit, memverifikasi Panic Button, serta menerbitkan/mencabut Weapon License.',
   },
   {
     id: 'q_div_3',
@@ -449,7 +449,7 @@ export const COMPETENCY_QUESTIONS: CompetencyQuestion[] = [
     options: [
       'Division of Health Service',
       'Division of Government Personnel (HR)',
-      'Division of Civil Affairs',
+      'Division of Civil Affairs (DCA)',
       'Executive Secretary',
     ],
     correctIndex: 0,

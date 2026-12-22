@@ -276,8 +276,8 @@ export const RANKS: RankDefinition[] = [
 export const DEPARTMENTS: DepartmentDefinition[] = [
   {
     id: 'public_safety',
-    name: 'Division of Public Safety (DHSD)',
-    shortName: 'Public Safety / DHSD',
+    name: 'Division of Public Safety (DPS)',
+    shortName: 'Public Safety (DPS)',
     indonesianTitle: 'Divisi Keamanan & Pertahanan Publik',
     plateCode: 'GOV-PS',
     mandate:
@@ -300,8 +300,8 @@ export const DEPARTMENTS: DepartmentDefinition[] = [
   },
   {
     id: 'finance',
-    name: 'Division of Finance (Treasury & Economic)',
-    shortName: 'Finance & Treasury',
+    name: 'Division of Finance',
+    shortName: 'Division of Finance',
     indonesianTitle: 'Divisi Keuangan, Perbendaharaan & Ekonomi',
     plateCode: 'GOV-FN',
     mandate:
@@ -324,8 +324,8 @@ export const DEPARTMENTS: DepartmentDefinition[] = [
   },
   {
     id: 'civil_affairs',
-    name: 'Division of Civil Affairs (Home Affairs)',
-    shortName: 'Civil Affairs',
+    name: 'Division of Civil Affairs (DCA)',
+    shortName: 'Civil Affairs (DCA)',
     indonesianTitle: 'Divisi Administrasi Kependudukan & Urusan Sipil',
     plateCode: 'GOV-CA',
     mandate:
@@ -471,7 +471,7 @@ export const SOP_REFERENCE = {
     {
       code: 'Code RED',
       severity: 'Ancaman Tinggi / Mengancam Nyawa',
-      action: 'Aktifkan segera saat terjadi serangan bersenjata, penyanderaan, atau ancaman fatal terhadap personel/gedung. Tim DHSD & penegak hukum merespon prioritas penuh.',
+      action: 'Aktifkan segera saat terjadi serangan bersenjata, penyanderaan, atau ancaman fatal terhadap personel/gedung. Tim DPS & penegak hukum merespon prioritas penuh.',
     },
     {
       code: 'Code YELLOW',
