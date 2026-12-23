@@ -26,6 +26,7 @@ import type {
   EmployeeRecord,
   FitAndProperStatus,
   HrAccountCredential,
+  LeaveRequestRecord,
   WorkspaceSheetConfig,
 } from '../types/hr.ts';
 
@@ -637,6 +638,80 @@ export function findActiveHrInSnapshot(
   };
 }
 
+// Ranks corresponding to the Discord approval role tags:
+// @Head of Ministry (Gov), @Head of Oversight (Gov), @Secretary (Gov)
+const LEAVE_APPROVER_RANK_LABELS: Partial<Record<string, string>> = {
+  head_of_ministry: 'Head of Ministry (Gov)',
+  deputy_of_ministry: 'Head of Ministry (Gov)',
+  inspector_general: 'Head of Oversight (Gov)',
+  deputy_inspector_general: 'Head of Oversight (Gov)',
+  executive_secretary: 'Secretary (Gov)',
+  deputy_executive_secretary: 'Secretary (Gov)',
+  secretary_department: 'Secretary (Gov)',
+};
+
+export interface PortalAutoLoginMatch {
+  role: 'hr' | 'approver';
+  employee: EmployeeRecord;
+  sessionEpoch: string;
+  accountId: string;
+  username: string;
+  displayName: string;
+  approverTitle?: string;
+}
+
+export function findLeaveApproverInSnapshot(
+  snap: AppsScriptSnapshotPayload,
+  employeeId: string,
+  nip?: string
+): PortalAutoLoginMatch | null {
+  const cleanId = employeeId.trim();
+  if (!cleanId) return null;
+
+  const employees = parsePegawaiRowsToEmployees(snap.pegawaiRows, 'admin_primary');
+  const normalizedNip = nip ? normalizeNipStrict(nip) : '';
+  const employee = employees.find((e) => {
+    if (e.id !== cleanId) return false;
+    if (normalizedNip && normalizeNipStrict(e.nip) !== normalizedNip) return false;
+    return true;
+  });
+  if (!employee) return null;
+
+  const approverLabel = LEAVE_APPROVER_RANK_LABELS[employee.rankId];
+  if (!approverLabel) return null;
+
+  const sessionEpoch = (snap.settings?.session_epoch || '1').trim() || '1';
+  const cleanNip = employee.nip.trim().toLowerCase().replace(/[^a-z0-9._-]/g, '');
+  return {
+    role: 'approver',
+    employee,
+    sessionEpoch,
+    accountId: `approver_emp_${employee.id}`,
+    username: cleanNip || employee.id,
+    displayName: employee.fullName,
+    approverTitle: approverLabel,
+  };
+}
+
+export function findPortalAccessInSnapshot(
+  snap: AppsScriptSnapshotPayload,
+  employeeId: string,
+  nip?: string
+): PortalAutoLoginMatch | null {
+  const hrMatch = findActiveHrInSnapshot(snap, employeeId, nip);
+  if (hrMatch) {
+    return {
+      role: 'hr',
+      employee: hrMatch.employee,
+      sessionEpoch: hrMatch.sessionEpoch,
+      accountId: hrMatch.hrAccount.id,
+      username: hrMatch.hrAccount.username,
+      displayName: hrMatch.hrAccount.displayName || hrMatch.employee.fullName,
+    };
+  }
+  return findLeaveApproverInSnapshot(snap, employeeId, nip);
+}
+
 export async function findActiveHrForEmployee(
   employeeId: string,
   nip: string,
@@ -667,6 +742,31 @@ export async function findActiveHrForEmployee(
   return findActiveHrInSnapshot(freshSnap, cleanId, cleanNipUpper);
 }
 
+export async function findPortalAccessForEmployee(
+  employeeId: string,
+  nip: string,
+  headerScriptUrl?: string
+): Promise<PortalAutoLoginMatch | null> {
+  const resolved = resolveSheetScriptConnection(headerScriptUrl);
+  if (!resolved.scriptUrl) {
+    return null;
+  }
+  const cleanId = employeeId.trim();
+  const cleanNipUpper = normalizeNipStrict(nip);
+  if (!cleanId || !cleanNipUpper) {
+    return null;
+  }
+
+  const snap = await fetchSheetSnapshot(resolved.scriptUrl);
+  const matched = findPortalAccessInSnapshot(snap, cleanId, cleanNipUpper);
+  if (matched) {
+    return matched;
+  }
+
+  const freshSnap = await fetchSheetSnapshot(resolved.scriptUrl, true);
+  return findPortalAccessInSnapshot(freshSnap, cleanId, cleanNipUpper);
+}
+
 export async function resolveHrAutoLoginFromClockAction(
   employeeId: string,
   snapshot?: AppsScriptSnapshotPayload,
@@ -685,6 +785,22 @@ export async function resolveHrAutoLoginFromClockAction(
   }
   const freshSnap = await fetchSheetSnapshot(resolved.scriptUrl, true);
   return findActiveHrInSnapshot(freshSnap, employeeId);
+}
+
+export async function resolvePortalAutoLoginFromClockAction(
+  employeeId: string,
+  snapshot?: AppsScriptSnapshotPayload,
+  headerScriptUrl?: string
+): Promise<PortalAutoLoginMatch | null> {
+  if (snapshot) {
+    return findPortalAccessInSnapshot(snapshot, employeeId);
+  }
+  const resolved = resolveSheetScriptConnection(headerScriptUrl);
+  if (!resolved.scriptUrl) {
+    return null;
+  }
+  const freshSnap = await fetchSheetSnapshot(resolved.scriptUrl, true);
+  return findPortalAccessInSnapshot(freshSnap, employeeId);
 }
 
 export async function getWorkspaceConfigRecord(
@@ -1269,4 +1385,201 @@ export async function replaceAllSheetData(
     akunRows: params.hrAccounts.map(hrAccountToSheetRow),
   });
   return res.snapshot ?? (await fetchSheetSnapshot(scriptUrl, true));
+}
+
+const LEAVE_REQUESTS_SETTING_KEY = 'leave_requests_json';
+const MAX_LEAVE_REQUESTS = 80;
+
+function parseLeaveRequestsJson(raw: string | undefined): LeaveRequestRecord[] {
+  if (!raw || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is LeaveRequestRecord =>
+          Boolean(item) &&
+          typeof item === 'object' &&
+          typeof item.id === 'string' &&
+          (item.type === 'izin' || item.type === 'dinas_luar') &&
+          typeof item.employeeName === 'string'
+      )
+      .sort((a, b) => (b.submittedAt || '').localeCompare(a.submittedAt || ''));
+  } catch {
+    return [];
+  }
+}
+
+export async function listLeaveRequests(
+  headerScriptUrl?: string,
+  bypassCache = false
+): Promise<LeaveRequestRecord[]> {
+  const resolved = resolveSheetScriptConnection(headerScriptUrl);
+  if (!resolved.scriptUrl) {
+    return [];
+  }
+  const snap = await fetchSheetSnapshot(resolved.scriptUrl, bypassCache);
+  return parseLeaveRequestsJson(snap.settings?.[LEAVE_REQUESTS_SETTING_KEY]);
+}
+
+function serializeBoundedLeaveRequests(records: LeaveRequestRecord[]): string {
+  const sorted = [...records]
+    .sort((a, b) => (b.submittedAt || '').localeCompare(a.submittedAt || ''))
+    .slice(0, MAX_LEAVE_REQUESTS);
+
+  // Keep payload comfortably inside Google Sheets' 50,000-character single-cell limit
+  let json = JSON.stringify(sorted);
+  while (json.length > 46000 && sorted.length > 1) {
+    sorted.pop();
+    json = JSON.stringify(sorted);
+  }
+  return json;
+}
+
+function formatLeaveDateCell(rec: LeaveRequestRecord): string {
+  if (rec.dateLabel && rec.dateLabel.trim() && rec.dateLabel.trim() !== '-') {
+    return rec.dateLabel.trim();
+  }
+  if (rec.startDate && rec.endDate && rec.endDate !== rec.startDate) {
+    return `${rec.startDate} s/d ${rec.endDate}`;
+  }
+  return rec.startDate || '-';
+}
+
+export function leaveRequestToSheetRow(rec: LeaveRequestRecord): string[] {
+  return [
+    rec.id,
+    rec.type === 'izin' ? 'IZIN' : 'DINAS LUAR',
+    rec.source === 'discord' ? 'DISCORD' : 'WEB',
+    rec.employeeName || '-',
+    rec.jobTitle || '-',
+    formatLeaveDateCell(rec),
+    rec.reasonIc || '-',
+    rec.type === 'izin' ? rec.reasonOoc || '-' : rec.location || '-',
+    rec.notes || '',
+    rec.discordUsername ? `@${rec.discordUsername}` : '-',
+    rec.status === 'approved'
+      ? 'DISETUJUI'
+      : rec.status === 'rejected'
+      ? 'DITOLAK'
+      : 'MENUNGGU',
+    rec.decisionBy || '',
+    rec.decisionAt || '',
+    rec.decisionNote || '',
+    rec.discordMessageId || '',
+    rec.submittedAt || '',
+  ];
+}
+
+export async function syncAllLeaveRequestsToSheet(
+  records: LeaveRequestRecord[],
+  headerScriptUrl?: string
+): Promise<{
+  saved: boolean;
+  tabSynced: boolean;
+  count: number;
+  tabWarning?: string;
+}> {
+  const resolved = resolveSheetScriptConnection(headerScriptUrl);
+  if (!resolved.scriptUrl) {
+    return {
+      saved: false,
+      tabSynced: false,
+      count: records.length,
+      tabWarning: 'Google Sheet belum terhubung.',
+    };
+  }
+  const sorted = [...records].sort((a, b) =>
+    (b.submittedAt || '').localeCompare(a.submittedAt || '')
+  );
+
+  // Always update Pengaturan JSON backup first (works on older Apps Script versions too)
+  await callSheetAction(resolved.scriptUrl, {
+    action: 'setSetting',
+    key: LEAVE_REQUESTS_SETTING_KEY,
+    value: serializeBoundedLeaveRequests(sorted),
+  });
+
+  // Also write every record cleanly to the dedicated Izin_Dinas_Luar tab
+  try {
+    await callSheetAction(resolved.scriptUrl, {
+      action: 'replaceLeaveRequests',
+      rows: sorted.map(leaveRequestToSheetRow),
+    });
+    return { saved: true, tabSynced: true, count: sorted.length };
+  } catch (err) {
+    return {
+      saved: true,
+      tabSynced: false,
+      count: sorted.length,
+      tabWarning:
+        err instanceof Error && err.message.includes('Aksi tidak dikenal')
+          ? 'Data tersimpan ke cadangan Pengaturan. Perbarui & Deploy ulang Apps Script dari tab Database Google Sheet agar tab khusus "Izin_Dinas_Luar" otomatis terbuat.'
+          : err instanceof Error
+          ? err.message
+          : 'Gagal menulis ke tab Izin_Dinas_Luar.',
+    };
+  }
+}
+
+export async function saveLeaveRequestRecord(
+  record: LeaveRequestRecord,
+  headerScriptUrl?: string
+): Promise<{ saved: boolean; records: LeaveRequestRecord[] }> {
+  const resolved = resolveSheetScriptConnection(headerScriptUrl);
+  if (!resolved.scriptUrl) {
+    return { saved: false, records: [record] };
+  }
+  const existing = await listLeaveRequests(resolved.scriptUrl, true);
+  const next = [record, ...existing.filter((r) => r.id !== record.id)];
+  await callSheetAction(resolved.scriptUrl, {
+    action: 'setSetting',
+    key: LEAVE_REQUESTS_SETTING_KEY,
+    value: serializeBoundedLeaveRequests(next),
+  });
+  // Best-effort sync to dedicated Izin_Dinas_Luar tab (does not fail if Apps Script not yet upgraded)
+  await callSheetAction(resolved.scriptUrl, {
+    action: 'upsertLeaveRequest',
+    row: leaveRequestToSheetRow(record),
+  }).catch(() => {});
+  return { saved: true, records: next };
+}
+
+export async function updateLeaveRequestDecisionRecord(
+  id: string,
+  patch: {
+    status: 'approved' | 'rejected';
+    decisionBy: string;
+    decisionAt: string;
+    decisionNote?: string | null;
+    discordSyncMode?: 'reaction' | 'message_edit' | 'none';
+  },
+  headerScriptUrl?: string
+): Promise<LeaveRequestRecord> {
+  const scriptUrl = requireScriptUrl(headerScriptUrl);
+  const existing = await listLeaveRequests(scriptUrl, true);
+  const idx = existing.findIndex((r) => r.id === id);
+  if (idx === -1) {
+    throw new DomainError(404, 'Data pengajuan izin / dinas luar tidak ditemukan.');
+  }
+  const updated: LeaveRequestRecord = {
+    ...existing[idx],
+    status: patch.status,
+    decisionBy: patch.decisionBy,
+    decisionAt: patch.decisionAt,
+    decisionNote: patch.decisionNote ?? null,
+    discordSyncMode: patch.discordSyncMode ?? existing[idx].discordSyncMode ?? 'none',
+  };
+  const next = existing.map((item, i) => (i === idx ? updated : item));
+  await callSheetAction(scriptUrl, {
+    action: 'setSetting',
+    key: LEAVE_REQUESTS_SETTING_KEY,
+    value: serializeBoundedLeaveRequests(next),
+  });
+  // Best-effort sync to dedicated Izin_Dinas_Luar tab
+  await callSheetAction(scriptUrl, {
+    action: 'upsertLeaveRequest',
+    row: leaveRequestToSheetRow(updated),
+  }).catch(() => {});
+  return updated;
 }

@@ -21,6 +21,7 @@ var TAB_ABSENSI = 'Absensi_Harian';
 var TAB_ASESMEN = 'Asesmen_DISC';
 var TAB_AKUN_HR = 'Akun_HR';
 var TAB_PENGATURAN = 'Pengaturan';
+var TAB_IZIN_DINAS = 'Izin_Dinas_Luar';
 
 var HEADERS = {
   Pegawai: [
@@ -92,6 +93,24 @@ var HEADERS = {
     'Kunci',
     'Nilai',
     'Diperbarui'
+  ],
+  Izin_Dinas_Luar: [
+    'ID Pengajuan',
+    'Jenis',
+    'Sumber',
+    'Nama Pegawai',
+    'Jabatan',
+    'Tanggal / Periode',
+    'Alasan IC / Tujuan Kunjungan',
+    'Alasan OOC / Tujuan Lokasi',
+    'Catatan',
+    'Akun Discord',
+    'Status',
+    'Diputuskan Oleh',
+    'Waktu Keputusan',
+    'Catatan Keputusan',
+    'ID Pesan Discord',
+    'Waktu Kirim (ISO)'
   ]
 };
 
@@ -121,6 +140,7 @@ function ensureWorkbookTabs_(ss) {
   ensureTab_(ss, TAB_ABSENSI, HEADERS.Absensi_Harian);
   ensureTab_(ss, TAB_ASESMEN, HEADERS.Asesmen_DISC);
   ensureTab_(ss, TAB_AKUN_HR, HEADERS.Akun_HR);
+  ensureTab_(ss, TAB_IZIN_DINAS, HEADERS.Izin_Dinas_Luar);
   var settingsSheet = ensureTab_(ss, TAB_PENGATURAN, HEADERS.Pengaturan);
   var settingsMap = readSettingsMap_(settingsSheet);
   if (!settingsMap.session_epoch) {
@@ -195,6 +215,7 @@ function buildSnapshot_(ss) {
   var asesmenSheet = ss.getSheetByName(TAB_ASESMEN);
   var akunSheet = ss.getSheetByName(TAB_AKUN_HR);
   var settingSheet = ss.getSheetByName(TAB_PENGATURAN);
+  var izinSheet = ss.getSheetByName(TAB_IZIN_DINAS);
 
   return {
     ok: true,
@@ -205,6 +226,7 @@ function buildSnapshot_(ss) {
     absensiRows: readSheetRows_(absensiSheet),
     asesmenRows: readSheetRows_(asesmenSheet),
     akunRows: readSheetRows_(akunSheet),
+    izinRows: izinSheet ? readSheetRows_(izinSheet) : [],
     settings: readSettingsMap_(settingSheet),
     fetchedAt: new Date().toISOString()
   };
@@ -535,6 +557,59 @@ function doPost(e) {
       }
       upsertSettingRow_(ss.getSheetByName(TAB_PENGATURAN), setKey, setVal);
       return jsonOut_({ ok: true, snapshot: buildSnapshot_(ss) });
+    }
+
+    if (action === 'upsertLeaveRequest') {
+      var lrRow = payload.row;
+      if (!Array.isArray(lrRow) || lrRow.length < 16) {
+        return jsonOut_({ ok: false, statusCode: 400, error: 'Data izin/dinas luar tidak valid.' });
+      }
+      var lrSheet = ensureTab_(ss, TAB_IZIN_DINAS, HEADERS.Izin_Dinas_Luar);
+      var lrId = String(lrRow[0] || '').trim();
+      var lrMsgId = String(lrRow[14] || '').trim();
+      var lrRows = readSheetRows_(lrSheet);
+      var lrMatchIdx = -1;
+      for (var li = 1; li < lrRows.length; li++) {
+        var rId = String(lrRows[li][0] || '').trim();
+        var rMsg = String(lrRows[li][14] || '').trim();
+        if (rId === lrId || (lrMsgId && rMsg === lrMsgId)) {
+          lrMatchIdx = li + 1;
+          break;
+        }
+      }
+      if (lrMatchIdx !== -1) {
+        writeTextRow_(lrSheet, lrMatchIdx, lrRow);
+      } else {
+        lrSheet.insertRowAfter(1);
+        writeTextRow_(lrSheet, 2, lrRow);
+      }
+      return jsonOut_({ ok: true, snapshot: buildSnapshot_(ss) });
+    }
+
+    if (action === 'replaceLeaveRequests') {
+      var lrList = Array.isArray(payload.rows) ? payload.rows : [];
+      var lrSheetAll = ensureTab_(ss, TAB_IZIN_DINAS, HEADERS.Izin_Dinas_Luar);
+      lrSheetAll.clearContents();
+      var lrValues = [HEADERS.Izin_Dinas_Luar];
+      for (var lj = 0; lj < lrList.length; lj++) {
+        var lrItem = lrList[lj];
+        if (!Array.isArray(lrItem)) continue;
+        var lrPad = [];
+        for (var lc = 0; lc < HEADERS.Izin_Dinas_Luar.length; lc++) {
+          var lCell = lrItem[lc];
+          lrPad.push(lCell === null || lCell === undefined ? '' : String(lCell));
+        }
+        lrValues.push(lrPad);
+      }
+      var lrRange = lrSheetAll.getRange(1, 1, lrValues.length, HEADERS.Izin_Dinas_Luar.length);
+      lrRange.setNumberFormat('@');
+      lrRange.setValues(lrValues);
+      var lrHdr = lrSheetAll.getRange(1, 1, 1, HEADERS.Izin_Dinas_Luar.length);
+      lrHdr.setFontWeight('bold');
+      lrHdr.setBackground('#111113');
+      lrHdr.setFontColor('#F8F7F4');
+      lrSheetAll.setFrozenRows(1);
+      return jsonOut_({ ok: true, count: lrList.length, snapshot: buildSnapshot_(ss) });
     }
 
     if (action === 'rotateSessionEpoch') {

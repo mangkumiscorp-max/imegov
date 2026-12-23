@@ -14,6 +14,7 @@ import {
   LogOut,
   RotateCcw,
   ScanLine,
+  Send,
   ShieldAlert,
   Sparkles,
   SwitchCamera,
@@ -67,6 +68,7 @@ interface TapIdAttendanceViewProps {
   onEnterHrPortal?: (employee: EmployeeRecord) => Promise<boolean>;
   onSwitchToAdminLogin?: () => void;
   onStartSelfAssessment?: (employee: EmployeeRecord) => void;
+  onOpenDiscordForm?: (employee: EmployeeRecord) => void;
 }
 
 function normalizeNameTokens(name: string): string[] {
@@ -185,6 +187,7 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
   onEnterHrPortal,
   onSwitchToAdminLogin,
   onStartSelfAssessment,
+  onOpenDiscordForm,
 }) => {
   const [tapMethod, setTapMethod] = useState<AttendanceMethod>('upload');
   const [dismissedReminderEmpId, setDismissedReminderEmpId] = useState<string | null>(null);
@@ -1061,6 +1064,17 @@ export const TapIdAttendanceView: React.FC<TapIdAttendanceViewProps> = ({
                         Absen Pulang
                       </button>
                     </div>
+
+                    {onOpenDiscordForm && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenDiscordForm(matchedEmployee)}
+                        className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 px-4 py-2 border-2 border-[#111113] dark:border-indigo-400 bg-[#5865F2] text-white font-display uppercase tracking-wider text-xs font-bold hover:bg-[#4752C4] transition-colors cursor-pointer"
+                      >
+                        <Send className="w-4 h-4" />
+                        Ajukan Izin / Dinas Luar (Discord)
+                      </button>
+                    )}
 
                     {onEnterHrPortal && Boolean(activeLog) && (
                       <button

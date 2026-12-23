@@ -9,7 +9,8 @@ export interface SessionClaims {
   sub: string;
   username: string;
   displayName: string;
-  role: 'admin' | 'hr';
+  role: 'admin' | 'hr' | 'approver';
+  approverTitle?: string;
   ver: string;
   exp: number;
 }
@@ -63,7 +64,9 @@ export function verifySessionToken(token: string, expectedEpoch?: string): Sessi
     if (!decoded || typeof decoded.exp !== 'number' || Date.now() > decoded.exp) {
       return null;
     }
-    if (decoded.role !== 'admin' && decoded.role !== 'hr') return null;
+    if (decoded.role !== 'admin' && decoded.role !== 'hr' && decoded.role !== 'approver') {
+      return null;
+    }
     if (expectedEpoch && (!decoded.ver || decoded.ver !== expectedEpoch)) {
       return null;
     }
@@ -110,6 +113,22 @@ export const requireAuth = async (
 
   req.session = portalSession;
   next();
+};
+
+export const requireHrOrAdmin = async (
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction
+) => {
+  await requireAuth(req, res, () => {
+    if (!req.session || (req.session.role !== 'admin' && req.session.role !== 'hr')) {
+      res.status(403).json({
+        error: 'Akses ditolak. Akun Approver hanya memiliki akses persetujuan Izin & Dinas Luar.',
+      });
+      return;
+    }
+    next();
+  });
 };
 
 export const requireAdmin = async (

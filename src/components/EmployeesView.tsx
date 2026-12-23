@@ -1,28 +1,43 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Calendar,
   CheckCircle2,
   Edit3,
   Plus,
   Search,
   Trash2,
+  Users,
   X,
 } from 'lucide-react';
 import { DEPARTMENTS, DEPARTMENT_MAP, RANKS, RANK_MAP } from '../data/handbookData';
 import {
+  AttendanceRecord,
   DepartmentId,
   EmployeeRecord,
   FitAndProperStatus,
   HOMRecommendationStatus,
   InfractionItem,
+  LeaveRequestRecord,
   RankId,
   SPStatus,
 } from '../types/hr';
 import { GovIdOcrPayload, GovIdUploadScanner } from './GovIdUploadScanner';
+import { LeaveAttendanceReviewPanel } from './LeaveAttendanceReviewPanel';
 import { makeUniqueId } from '../utils/portalAuth';
 
 interface EmployeesViewProps {
   employees: EmployeeRecord[];
+  attendanceLogs: AttendanceRecord[];
+  leaveRequests: LeaveRequestRecord[];
+  signerName: string;
+  onSyncLeaveToSheet: () => Promise<{
+    ok: boolean;
+    tabSynced?: boolean;
+    count?: number;
+    tabWarning?: string;
+    error?: string;
+  }>;
   onCreateEmployee: (
     payload: Omit<EmployeeRecord, 'id' | 'ownerUid' | 'createdAt' | 'updatedAt'>
   ) => Promise<void>;
@@ -40,11 +55,16 @@ function computeSPFromPoints(points: number): SPStatus {
 
 export const EmployeesView: React.FC<EmployeesViewProps> = ({
   employees,
+  attendanceLogs,
+  leaveRequests,
+  signerName,
+  onSyncLeaveToSheet,
   onCreateEmployee,
   onUpdateEmployee,
   onDeleteEmployee,
   onInspectCareer,
 }) => {
+  const [activeTab, setActiveTab] = useState<'directory' | 'review'>('directory');
   const [search, setSearch] = useState('');
   const [deptFilter, setDeptFilter] = useState<string>('all');
   const [rankFilter, setRankFilter] = useState<string>('all');
@@ -217,8 +237,46 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
 
   return (
     <div className="space-y-5 sm:space-y-6">
-      {/* Filter & Action Toolbar */}
-      <div className="bg-white dark:bg-[#161B22] border-2 border-[#111113] dark:border-[#3B4659] shadow-[6px_6px_0px_#111113] dark:shadow-[6px_6px_0px_#000000] p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
+      {/* Sub-Tab Switcher */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+        <button
+          type="button"
+          onClick={() => setActiveTab('directory')}
+          className={`min-h-[46px] flex items-center justify-center gap-2 px-4 py-2.5 border-2 border-[#111113] dark:border-[#3B4659] font-display uppercase tracking-wider text-xs font-bold transition-colors cursor-pointer ${
+            activeTab === 'directory'
+              ? 'bg-[#111113] dark:bg-[#ea6c1f] text-white shadow-[3px_3px_0px_#d35400] dark:shadow-[3px_3px_0px_#000000]'
+              : 'bg-white dark:bg-[#161B22] text-[#111113] dark:text-[#F3F1EC] hover:bg-[#F8F7F4] dark:hover:bg-[#1E2530]'
+          }`}
+        >
+          <Users className="w-4 h-4" />
+          1. Data Pegawai &amp; Kode Etik ({employees.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('review')}
+          className={`min-h-[46px] flex items-center justify-center gap-2 px-4 py-2.5 border-2 border-[#111113] dark:border-[#3B4659] font-display uppercase tracking-wider text-xs font-bold transition-colors cursor-pointer ${
+            activeTab === 'review'
+              ? 'bg-[#111113] dark:bg-[#ea6c1f] text-white shadow-[3px_3px_0px_#d35400] dark:shadow-[3px_3px_0px_#000000]'
+              : 'bg-white dark:bg-[#161B22] text-[#111113] dark:text-[#F3F1EC] hover:bg-[#F8F7F4] dark:hover:bg-[#1E2530]'
+          }`}
+        >
+          <Calendar className="w-4 h-4" />
+          2. Review Kehadiran &amp; PDF
+        </button>
+      </div>
+
+      {activeTab === 'review' ? (
+        <LeaveAttendanceReviewPanel
+          employees={employees}
+          attendanceLogs={attendanceLogs}
+          leaveRequests={leaveRequests}
+          signerName={signerName}
+          onSyncToSheet={onSyncLeaveToSheet}
+        />
+      ) : (
+        <>
+          {/* Filter & Action Toolbar */}
+          <div className="bg-white dark:bg-[#161B22] border-2 border-[#111113] dark:border-[#3B4659] shadow-[6px_6px_0px_#111113] dark:shadow-[6px_6px_0px_#000000] p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 flex-1">
           <div className="relative">
             <Search className="w-4 h-4 text-[#111113]/50 dark:text-[#F3F1EC]/50 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -920,6 +978,8 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
             </div>
           </form>
         </div>
+      )}
+        </>
       )}
     </div>
   );

@@ -15,6 +15,7 @@ import {
   Menu,
   Moon,
   RefreshCw,
+  Send,
   Sun,
   UserCheck,
   Users,
@@ -23,10 +24,12 @@ import {
 import { AssessmentView, SavedAssessmentSession } from './components/AssessmentView';
 import { CareerMappingView } from './components/CareerMappingView';
 import { DashboardView } from './components/DashboardView';
+import { DiscordLeaveModal } from './components/DiscordLeaveModal';
 import { EmployeesView } from './components/EmployeesView';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { GoogleSheetsDatabaseView } from './components/GoogleSheetsDatabaseView';
 import { HandbookReferenceView } from './components/HandbookReferenceView';
+import { LeaveRequestsView } from './components/LeaveRequestsView';
 import { SelfAssessmentModal } from './components/SelfAssessmentModal';
 import { TapIdAttendanceView } from './components/TapIdAttendanceView';
 import { WeeklyDutyRecapPanel } from './components/WeeklyDutyRecapPanel';
@@ -44,6 +47,7 @@ import {
   EmployeeRecord,
   FitAndProperStatus,
   HrAccountCredential,
+  LeaveRequestRecord,
   RankId,
   WorkspaceSheetConfig,
 } from './types/hr';
@@ -53,6 +57,7 @@ import { getIndonesiaDateString } from './utils/indonesiaTime';
 type ActiveSection =
   | 'dashboard'
   | 'attendance'
+  | 'leave_requests'
   | 'assessment'
   | 'career'
   | 'employees'
@@ -88,6 +93,12 @@ const ALL_NAV_ITEMS: {
     label: 'Absensi Goverment',
     breadcrumb: 'Absensi Goverment & Presensi Pegawai',
     icon: CreditCard,
+  },
+  {
+    id: 'leave_requests',
+    label: 'Izin & Dinas Luar',
+    breadcrumb: 'Tinjauan Pengajuan Izin & Dinas Luar (Discord)',
+    icon: Send,
   },
   {
     id: 'assessment',
@@ -312,6 +323,16 @@ function PortalShell() {
     updatedAt: null,
   });
   const [selfAssessmentEmployeeId, setSelfAssessmentEmployeeId] = useState<string | null>(null);
+  const [discordModalOpen, setDiscordModalOpen] = useState(false);
+  const [discordModalEmployeeId, setDiscordModalEmployeeId] = useState<string | null>(null);
+  const [leaveRequests, setLeaveRequests] = useState<LeaveRequestRecord[]>([]);
+  const [leaveRequestsLoading, setLeaveRequestsLoading] = useState(false);
+  const [discordBotConfigured, setDiscordBotConfigured] = useState(false);
+  const [discordBotUsername, setDiscordBotUsername] = useState<string | undefined>(undefined);
+  const [discordBotInviteUrl, setDiscordBotInviteUrl] = useState<string | undefined>(undefined);
+  const [discordSynced, setDiscordSynced] = useState(false);
+  const [discordMissingContentCount, setDiscordMissingContentCount] = useState(0);
+  const [discordSyncWarning, setDiscordSyncWarning] = useState<string | undefined>(undefined);
   const [employeeLoginNip, setEmployeeLoginNip] = useState('');
   const [employeeLoginMatchedId, setEmployeeLoginMatchedId] = useState<string | null>(null);
   const [employeeLoginError, setEmployeeLoginError] = useState<string | null>(null);
@@ -336,6 +357,16 @@ function PortalShell() {
     if (!employeeDutyRecapId) return null;
     return employees.find((e) => e.id === employeeDutyRecapId) ?? null;
   }, [employees, employeeDutyRecapId]);
+
+  const activeDiscordEmployee = useMemo(() => {
+    if (!discordModalEmployeeId) return null;
+    return employees.find((e) => e.id === discordModalEmployeeId) ?? null;
+  }, [employees, discordModalEmployeeId]);
+
+  const pendingLeaveCount = useMemo(
+    () => leaveRequests.filter((r) => r.status === 'pending').length,
+    [leaveRequests]
+  );
 
   const pendingAssessmentCount = useMemo(() => {
     return employees.filter((e) => {
@@ -501,6 +532,7 @@ function PortalShell() {
   }, [sessionToken, getAuthHeaders, clearPortalSession, persistPortalSession]);
 
   const isAdminSession = sessionUser?.role === 'admin';
+  const isApproverSession = sessionUser?.role === 'approver';
 
   const onDutyCount = useMemo(() => {
     const activeIds = new Set<string>();
@@ -513,15 +545,30 @@ function PortalShell() {
   }, [attendanceLogs]);
 
   const navItems = useMemo(() => {
+    if (isApproverSession) {
+      return ALL_NAV_ITEMS.filter(
+        (item) =>
+          item.id === 'leave_requests' ||
+          item.id === 'attendance' ||
+          item.id === 'handbook'
+      );
+    }
     return ALL_NAV_ITEMS.filter((item) => !item.adminOnly || isAdminSession);
-  }, [isAdminSession]);
+  }, [isAdminSession, isApproverSession]);
 
-  // Prevent HR user from ever staying on drive_db
+  // Prevent HR/Approver users from accessing unauthorized sections
   useEffect(() => {
     if (!isAdminSession && activeSection === 'drive_db') {
-      setActiveSection('dashboard');
+      setActiveSection(isApproverSession ? 'leave_requests' : 'dashboard');
+    } else if (
+      isApproverSession &&
+      activeSection !== 'leave_requests' &&
+      activeSection !== 'attendance' &&
+      activeSection !== 'handbook'
+    ) {
+      setActiveSection('leave_requests');
     }
-  }, [isAdminSession, activeSection]);
+  }, [isAdminSession, isApproverSession, activeSection]);
 
   const loadPublicTerminalData = useCallback(async () => {
     const res = await safeFetchJson<{
@@ -578,6 +625,49 @@ function PortalShell() {
   const loadWorkspaceData = useCallback(
     async (showLoader = false, forceRefresh = false) => {
       if (!sessionUser) return;
+      if (sessionUser.role === 'approver') {
+        if (showLoader && !initialLoadDoneRef.current) {
+          setDataLoading(true);
+        }
+        try {
+          await loadPublicTerminalData();
+          const headers = getAuthHeaders(false);
+          const lrRes = await safeFetchJson<{
+            leaveRequests?: LeaveRequestRecord[];
+            botTokenConfigured?: boolean;
+            botUsername?: string;
+            botInviteUrl?: string;
+            discordSynced?: boolean;
+            missingMessageContentCount?: number;
+            discordSyncWarning?: string;
+          }>('/api/hr/leave-requests', { headers });
+          if (lrRes.status === 401) {
+            clearPortalSession();
+            return;
+          }
+          if (lrRes.ok && lrRes.json) {
+            setLeaveRequests(
+              Array.isArray(lrRes.json.leaveRequests) ? lrRes.json.leaveRequests : []
+            );
+            setDiscordBotConfigured(Boolean(lrRes.json.botTokenConfigured));
+            setDiscordBotUsername(lrRes.json.botUsername);
+            setDiscordBotInviteUrl(lrRes.json.botInviteUrl);
+            setDiscordSynced(Boolean(lrRes.json.discordSynced));
+            setDiscordMissingContentCount(
+              typeof lrRes.json.missingMessageContentCount === 'number'
+                ? lrRes.json.missingMessageContentCount
+                : 0
+            );
+            setDiscordSyncWarning(lrRes.json.discordSyncWarning);
+          }
+          initialLoadDoneRef.current = true;
+          setActionError(null);
+        } finally {
+          setDataLoading(false);
+          setSheetSyncing(false);
+        }
+        return;
+      }
       if (showLoader && !initialLoadDoneRef.current) {
         setDataLoading(true);
       }
@@ -623,6 +713,32 @@ function PortalShell() {
           }
           initialLoadDoneRef.current = true;
           setActionError(null);
+          void (async () => {
+            const lrRes = await safeFetchJson<{
+              leaveRequests?: LeaveRequestRecord[];
+              botTokenConfigured?: boolean;
+              botUsername?: string;
+              botInviteUrl?: string;
+              discordSynced?: boolean;
+              missingMessageContentCount?: number;
+              discordSyncWarning?: string;
+            }>('/api/hr/leave-requests', { headers });
+            if (lrRes.ok && lrRes.json) {
+              setLeaveRequests(
+                Array.isArray(lrRes.json.leaveRequests) ? lrRes.json.leaveRequests : []
+              );
+              setDiscordBotConfigured(Boolean(lrRes.json.botTokenConfigured));
+              setDiscordBotUsername(lrRes.json.botUsername);
+              setDiscordBotInviteUrl(lrRes.json.botInviteUrl);
+              setDiscordSynced(Boolean(lrRes.json.discordSynced));
+              setDiscordMissingContentCount(
+                typeof lrRes.json.missingMessageContentCount === 'number'
+                  ? lrRes.json.missingMessageContentCount
+                  : 0
+              );
+              setDiscordSyncWarning(lrRes.json.discordSyncWarning);
+            }
+          })();
         } else if (res.json?.error) {
           setActionError(res.json.error);
         }
@@ -631,8 +747,114 @@ function PortalShell() {
         setSheetSyncing(false);
       }
     },
-    [sessionUser, getAuthHeaders, clearPortalSession, sheetScriptUrl, saveLocalScriptUrl]
+    [sessionUser, getAuthHeaders, clearPortalSession, sheetScriptUrl, saveLocalScriptUrl, loadPublicTerminalData]
   );
+
+  const loadLeaveRequests = useCallback(async () => {
+    if (!sessionUser) return;
+    setLeaveRequestsLoading(true);
+    try {
+      const headers = getAuthHeaders(false);
+      const res = await safeFetchJson<{
+        leaveRequests?: LeaveRequestRecord[];
+        botTokenConfigured?: boolean;
+        botUsername?: string;
+        botInviteUrl?: string;
+        discordSynced?: boolean;
+        missingMessageContentCount?: number;
+        discordSyncWarning?: string;
+      }>('/api/hr/leave-requests', { headers });
+      if (res.status === 401) {
+        clearPortalSession();
+        return;
+      }
+      if (res.ok && res.json) {
+        setLeaveRequests(
+          Array.isArray(res.json.leaveRequests) ? res.json.leaveRequests : []
+        );
+        setDiscordBotConfigured(Boolean(res.json.botTokenConfigured));
+        setDiscordBotUsername(res.json.botUsername);
+        setDiscordBotInviteUrl(res.json.botInviteUrl);
+        setDiscordSynced(Boolean(res.json.discordSynced));
+        setDiscordMissingContentCount(
+          typeof res.json.missingMessageContentCount === 'number'
+            ? res.json.missingMessageContentCount
+            : 0
+        );
+        setDiscordSyncWarning(res.json.discordSyncWarning);
+      }
+    } finally {
+      setLeaveRequestsLoading(false);
+    }
+  }, [sessionUser, getAuthHeaders, clearPortalSession]);
+
+  const handleLeaveDecision = useCallback(
+    async (
+      id: string,
+      decision: 'approved' | 'rejected',
+      note: string,
+      fallbackRecord?: LeaveRequestRecord
+    ): Promise<{
+      ok: boolean;
+      discordSyncMode?: 'reaction' | 'message_edit' | 'none';
+      discordWarning?: string;
+    }> => {
+      const headers = getAuthHeaders(true);
+      const res = await safeFetchJson<{
+        ok?: boolean;
+        leaveRequest?: LeaveRequestRecord;
+        discordSyncMode?: 'reaction' | 'message_edit' | 'none';
+        discordWarning?: string;
+        error?: string;
+      }>(`/api/hr/leave-requests/${encodeURIComponent(id)}/decision`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ decision, note, fallbackRecord }),
+      });
+      if (!res.ok || !res.json?.ok) {
+        throw new Error(res.json?.error || 'Gagal memperbarui keputusan pengajuan.');
+      }
+      if (res.json.leaveRequest) {
+        const updated = res.json.leaveRequest;
+        setLeaveRequests((prev) =>
+          prev.map((item) => (item.id === updated.id ? updated : item))
+        );
+      }
+      return {
+        ok: true,
+        discordSyncMode: res.json.discordSyncMode,
+        discordWarning: res.json.discordWarning,
+      };
+    },
+    [getAuthHeaders]
+  );
+
+  const handleSyncLeaveRequestsToSheet = useCallback(async () => {
+    const headers = getAuthHeaders(true);
+    const res = await safeFetchJson<{
+      ok?: boolean;
+      tabSynced?: boolean;
+      count?: number;
+      tabWarning?: string;
+      error?: string;
+    }>('/api/hr/leave-requests/sync-to-sheet', {
+      method: 'POST',
+      headers,
+    });
+    if (!res.ok || !res.json) {
+      return {
+        ok: false,
+        error: res.json?.error || 'Gagal menyinkronkan ke Google Sheet.',
+      };
+    }
+    return {
+      ok: Boolean(res.json.ok),
+      tabSynced: res.json.tabSynced,
+      count: res.json.count,
+      tabWarning: res.json.tabWarning,
+      error: res.json.error,
+    };
+  }, [getAuthHeaders]);
 
   const loadAdminBootstrap = useCallback(async () => {
     if (!isAdminSession) return;
@@ -1362,12 +1584,22 @@ function PortalShell() {
       setEmployeeAssessmentModalOpen(false);
       setAdminLoginModalOpen(false);
       setTerminalLockedMode(false);
-      setActiveSection('dashboard');
-      setAutoLoginNotice(
-        noticePrefix
-          ? `${noticePrefix} · Anda otomatis masuk ke Portal HR sebagai ${user.displayName}.`
-          : `Anda otomatis masuk ke Portal HR sebagai ${user.displayName}.`
-      );
+      if (user.role === 'approver') {
+        setActiveSection('leave_requests');
+        const label = user.approverTitle ? ` (${user.approverTitle})` : '';
+        setAutoLoginNotice(
+          noticePrefix
+            ? `${noticePrefix} · Akses Persetujuan Izin & Dinas Luar (✅) aktif otomatis untuk ${user.displayName}${label}.`
+            : `Akses Persetujuan Izin & Dinas Luar (✅) aktif otomatis untuk ${user.displayName}${label}.`
+        );
+      } else {
+        setActiveSection('dashboard');
+        setAutoLoginNotice(
+          noticePrefix
+            ? `${noticePrefix} · Anda otomatis masuk ke Portal HR sebagai ${user.displayName}.`
+            : `Anda otomatis masuk ke Portal HR sebagai ${user.displayName}.`
+        );
+      }
     },
     [persistPortalSession]
   );
@@ -1634,6 +1866,18 @@ function PortalShell() {
 
               <button
                 type="button"
+                onClick={() => {
+                  setDiscordModalEmployeeId(null);
+                  setDiscordModalOpen(true);
+                }}
+                className="min-h-[44px] inline-flex items-center gap-2 px-3.5 py-2 bg-[#5865F2] text-white border border-[#111113] dark:border-indigo-400 font-display uppercase tracking-wider text-xs font-bold hover:bg-[#4752C4] transition-colors cursor-pointer"
+              >
+                <Send className="w-4 h-4 shrink-0" />
+                <span>Izin / Dinas Luar</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={toggleTheme}
                 aria-label={theme === 'dark' ? 'Aktifkan Mode Terang' : 'Aktifkan Mode Malam'}
                 className="min-h-[44px] min-w-[44px] px-3 inline-flex items-center justify-center gap-1.5 border border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#1E2530] text-[#111113] dark:text-[#F3F1EC] hover:bg-[#111113] hover:text-[#F8F7F4] dark:hover:bg-[#ea6c1f] dark:hover:text-white transition-colors cursor-pointer"
@@ -1710,6 +1954,10 @@ function PortalShell() {
               setAdminLoginModalOpen(true);
             }}
             onStartSelfAssessment={(emp) => setSelfAssessmentEmployeeId(emp.id)}
+            onOpenDiscordForm={(emp) => {
+              setDiscordModalEmployeeId(emp.id);
+              setDiscordModalOpen(true);
+            }}
           />
         </div>
 
@@ -2035,7 +2283,7 @@ function PortalShell() {
               <div className="space-y-4">
                 <form onSubmit={handleEmployeeLoginLookup} className="space-y-3">
                   <p className="text-xs text-[#111113]/75 dark:text-[#F3F1EC]/75 leading-relaxed">
-                    Masukkan <strong>Citizen ID / NIP</strong> atau nama lengkap Anda. Pegawai biasa langsung melihat status asesmen wajib; pegawai yang terdaftar sebagai <strong>HR</strong> akan otomatis masuk ke Portal HR.
+                    Masukkan <strong>Citizen ID / NIP</strong> atau nama lengkap Anda. Pegawai terdaftar sebagai <strong>HR</strong> atau jabatan pengesah (<strong>Head of Ministry</strong>, <strong>Head of Oversight / Inspector General</strong>, <strong>Secretary</strong>) akan otomatis mendapatkan akses persetujuan (✅).
                   </p>
 
                   {employeeLoginError && (
@@ -2215,6 +2463,16 @@ function PortalShell() {
             onSubmitSelfAssessment={handleSubmitSelfAssessment}
           />
         )}
+
+        <DiscordLeaveModal
+          open={discordModalOpen}
+          onClose={() => {
+            setDiscordModalOpen(false);
+            setDiscordModalEmployeeId(null);
+          }}
+          employees={employees}
+          initialEmployee={activeDiscordEmployee}
+        />
       </div>
     );
   }
@@ -2222,7 +2480,9 @@ function PortalShell() {
   const currentNav =
     navItems.find((n) => n.id === activeSection) ?? navItems[0];
 
-  const mobilePrimaryTabs: ActiveSection[] = ['dashboard', 'attendance', 'assessment', 'employees'];
+  const mobilePrimaryTabs: ActiveSection[] = isApproverSession
+    ? ['leave_requests', 'attendance', 'handbook']
+    : ['dashboard', 'attendance', 'assessment', 'employees'];
 
   return (
     <div className="min-h-screen bg-[#F8F7F4] dark:bg-[#0D1117] text-[#111113] dark:text-[#F3F1EC] flex flex-col lg:flex-row">
@@ -2239,7 +2499,11 @@ function PortalShell() {
               Portal SDM San Andreas
             </div>
             <div className="font-mono text-[10px] uppercase tracking-[0.12em] text-[#d35400] dark:text-[#fb923c] truncate">
-              {isAdminSession ? 'Administrator' : 'Staf HR'}
+              {isAdminSession
+                ? 'Administrator'
+                : isApproverSession
+                ? sessionUser?.approverTitle || 'Approver'
+                : 'Staf HR'}
             </div>
           </div>
         </div>
@@ -2268,6 +2532,11 @@ function PortalShell() {
                 {item.id === 'drive_db' && !sheetConnected && (
                   <span className="px-1.5 py-0.5 font-mono text-[10px] font-bold shrink-0 bg-[#d35400] text-white">
                     !
+                  </span>
+                )}
+                {item.id === 'leave_requests' && pendingLeaveCount > 0 && (
+                  <span className="px-1.5 py-0.5 font-mono text-[10px] font-bold shrink-0 bg-[#d35400] text-white tabular-nums">
+                    {pendingLeaveCount}
                   </span>
                 )}
               </button>
@@ -2626,6 +2895,26 @@ function PortalShell() {
                   onClockIn={handleClockIn}
                   onClockOut={handleClockOut}
                   onStartSelfAssessment={(emp) => setSelfAssessmentEmployeeId(emp.id)}
+                  onOpenDiscordForm={(emp) => {
+                    setDiscordModalEmployeeId(emp.id);
+                    setDiscordModalOpen(true);
+                  }}
+                />
+              )}
+
+              {activeSection === 'leave_requests' && (
+                <LeaveRequestsView
+                  leaveRequests={leaveRequests}
+                  botTokenConfigured={discordBotConfigured}
+                  botUsername={discordBotUsername}
+                  botInviteUrl={discordBotInviteUrl}
+                  discordSynced={discordSynced}
+                  missingMessageContentCount={discordMissingContentCount}
+                  discordSyncWarning={discordSyncWarning}
+                  loading={leaveRequestsLoading}
+                  onRefresh={loadLeaveRequests}
+                  onSyncToSheet={handleSyncLeaveRequestsToSheet}
+                  onDecide={handleLeaveDecision}
                 />
               )}
 
@@ -2659,6 +2948,10 @@ function PortalShell() {
               {activeSection === 'employees' && (
                 <EmployeesView
                   employees={employees}
+                  attendanceLogs={attendanceLogs}
+                  leaveRequests={leaveRequests}
+                  signerName={sessionUser?.displayName || 'HR Pemerintah San Andreas'}
+                  onSyncLeaveToSheet={handleSyncLeaveRequestsToSheet}
                   onCreateEmployee={handleCreateEmployee}
                   onUpdateEmployee={handleUpdateEmployee}
                   onDeleteEmployee={handleDeleteEmployee}
@@ -2705,7 +2998,9 @@ function PortalShell() {
       {/* Mobile Bottom Navigation Bar */}
       <nav
         aria-label="Navigasi Cepat Seluler"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-14 bg-white dark:bg-[#161B22] border-t-2 border-[#111113] dark:border-[#3B4659] grid grid-cols-5 pb-[env(safe-area-inset-bottom)]"
+        className={`lg:hidden fixed bottom-0 left-0 right-0 z-40 h-14 bg-white dark:bg-[#161B22] border-t-2 border-[#111113] dark:border-[#3B4659] grid ${
+          isApproverSession ? 'grid-cols-4' : 'grid-cols-5'
+        } pb-[env(safe-area-inset-bottom)]`}
       >
         {mobilePrimaryTabs.map((tabId) => {
           const item = navItems.find((n) => n.id === tabId);
@@ -2717,6 +3012,10 @@ function PortalShell() {
               ? 'Ringkas'
               : tabId === 'attendance'
               ? 'Absensi'
+              : tabId === 'leave_requests'
+              ? 'Izin'
+              : tabId === 'handbook'
+              ? 'Panduan'
               : tabId === 'assessment'
               ? 'Asesmen'
               : 'Pegawai';
@@ -2764,6 +3063,16 @@ function PortalShell() {
           onSubmitSelfAssessment={handleSubmitSelfAssessment}
         />
       )}
+
+      <DiscordLeaveModal
+        open={discordModalOpen}
+        onClose={() => {
+          setDiscordModalOpen(false);
+          setDiscordModalEmployeeId(null);
+        }}
+        employees={employees}
+        initialEmployee={activeDiscordEmployee}
+      />
     </div>
   );
 }

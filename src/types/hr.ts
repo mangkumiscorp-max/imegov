@@ -244,13 +244,13 @@ export interface WorkspaceSheetConfig {
   updatedAt?: unknown;
 }
 
-export type PortalUserRole = 'admin' | 'hr';
+export type PortalUserRole = 'admin' | 'hr' | 'approver';
 
 export interface HrAccountCredential {
   id: string;
   username: string;
   displayName: string;
-  role: PortalUserRole;
+  role: 'admin' | 'hr';
   passwordHash: string;
   active: boolean;
   ownerUid: string;
@@ -263,6 +263,39 @@ export interface AuthSessionUser {
   username: string;
   displayName: string;
   role: PortalUserRole;
+  approverTitle?: string;
+}
+
+export type LeaveRequestType = 'izin' | 'dinas_luar';
+
+export type LeaveRequestStatus = 'pending' | 'approved' | 'rejected';
+
+export interface LeaveRequestRecord {
+  id: string;
+  type: LeaveRequestType;
+  employeeName: string;
+  jobTitle: string;
+  startDate: string;
+  endDate?: string;
+  reasonIc: string;
+  reasonOoc?: string;
+  location?: string;
+  notes?: string;
+  discordUserId: string;
+  discordUsername: string;
+  discordDisplayName: string;
+  discordAvatarUrl?: string | null;
+  discordMessageId?: string | null;
+  discordChannelId?: string | null;
+  status: LeaveRequestStatus;
+  decisionBy?: string | null;
+  decisionAt?: string | null;
+  decisionNote?: string | null;
+  discordSyncMode?: 'reaction' | 'message_edit' | 'none';
+  source?: 'web' | 'discord';
+  dateLabel?: string;
+  rawContent?: string;
+  submittedAt: string;
 }
 
 

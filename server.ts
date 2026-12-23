@@ -2,9 +2,39 @@ import 'dotenv/config';
 import crypto from 'crypto';
 import { EventEmitter } from 'events';
 import express from 'express';
+import cookieParser from 'cookie-parser';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import {
+  applyDiscordDecisionReaction,
+  buildDiscordAvatarUrl,
+  buildDiscordBotInviteUrl,
+  buildDiscordWebhookBody,
+  consumeOAuthState,
+  createOAuthState,
+  deleteDiscordSession,
+  DISCORD_AUTHORIZE_URL,
+  DISCORD_OAUTH_SCOPE,
+  DISCORD_TOKEN_URL,
+  DISCORD_USER_ME_URL,
+  editDiscordWebhookMessage,
+  fetchDiscordChannelLeaveMessages,
+  formatDiscordMessageCodeBlock,
+  getDiscordBotInfo,
+  getDiscordSession,
+  getRedirectUri,
+  getWebhookChannelId,
+  isAllowedRequestOrigin,
+  isValidDiscordSnowflake,
+  renderOAuthCallbackHtml,
+  resolveDinasLuarApproverMentionLine,
+  saveDiscordSession,
+  SESSION_COOKIE_NAME,
+  STATE_COOKIE_NAME,
+  validateDiscordWebhookUrl,
+  type DiscordLeaveFormPayload,
+} from './src/services/discordOAuth.ts';
 import type { SavedAssessmentSession } from './src/components/AssessmentView.tsx';
 import {
   batchImportEmployees,
@@ -17,24 +47,28 @@ import {
   deleteHrAccountRecord,
   disconnectSheetScriptUrl,
   DomainError,
-  findActiveHrForEmployee,
   findHrAccountByUsername,
+  findPortalAccessForEmployee,
   getAssessmentQuestionBank,
   getConnectorStatus,
   getPublicTerminalSnapshot,
   getSessionEpoch,
   getWorkspaceSnapshot,
   listHrAccounts,
+  listLeaveRequests,
   replaceAllSheetData,
-  resolveHrAutoLoginFromClockAction,
+  resolvePortalAutoLoginFromClockAction,
   rotateSessionEpoch,
   saveAssessmentQuestionBank,
   saveAssessmentTransactional,
+  saveLeaveRequestRecord,
   setEmployeeAssessmentRetakePermission,
   setHrAccountActiveStatus,
   submitSelfAssessmentTransactional,
+  syncAllLeaveRequestsToSheet,
   toggleEmployeeHrAccess,
   updateEmployeeRecord,
+  updateLeaveRequestDecisionRecord,
   updateWorkspaceAutoPull,
   upsertHrAccountRecord,
 } from './src/services/googleSheetBackend.ts';
@@ -43,6 +77,7 @@ import {
   extractSheetScriptUrlHeader,
   requireAdmin,
   requireAuth,
+  requireHrOrAdmin,
   signSessionToken,
 } from './src/middleware/auth.ts';
 import type {
@@ -54,6 +89,7 @@ import type {
   EmployeeRecord,
   FitAndProperStatus,
   HrAccountCredential,
+  LeaveRequestRecord,
 } from './src/types/hr.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -134,7 +170,787 @@ function handleRouteError(res: express.Response, error: unknown, fallbackMsg: st
 
 async function startServer() {
   const app = express();
+  // CRITICAL: Nginx terminates TLS and forwards X-Forwarded-Proto: https.
+  // Without trust proxy, Express silently drops Secure cookies inside the iframe.
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '25mb' }));
+  app.use(cookieParser());
+
+  const DISCORD_BASE_COOKIE_OPTIONS = {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none' as const,
+    path: '/',
+  };
+
+  const DISCORD_STATE_COOKIE_BASE = {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none' as const,
+    path: '/auth/callback',
+  };
+
+  // --- Discord OAuth 2.0 (Popup Flow for Izin & Dinas Luar) ---
+  app.get('/api/discord/status', (req, res) => {
+    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+    const session = getDiscordSession(sid);
+    const clientId = (process.env['DISCORD_CLIENT_ID'] || '').trim();
+    const clientSecret = (process.env['DISCORD_CLIENT_SECRET'] || '').trim();
+    const izinWebhook = validateDiscordWebhookUrl(process.env['DISCORD_WEBHOOK_IZIN']);
+    const dinasLuarWebhook = validateDiscordWebhookUrl(
+      process.env['DISCORD_WEBHOOK_DINAS_LUAR']
+    );
+    const botTokenConfigured = Boolean((process.env['DISCORD_BOT_TOKEN'] || '').trim());
+
+    res.json({
+      connected: Boolean(session),
+      oauthConfigured: Boolean(clientId && clientSecret),
+      botTokenConfigured,
+      webhooksConfigured: {
+        izin: Boolean(izinWebhook),
+        dinasLuar: Boolean(dinasLuarWebhook),
+      },
+      user: session ? session.user : null,
+    });
+  });
+
+  app.get('/api/discord/url', (_req, res) => {
+    const clientId = (process.env['DISCORD_CLIENT_ID'] || '').trim();
+    const clientSecret = (process.env['DISCORD_CLIENT_SECRET'] || '').trim();
+    if (!clientId || !clientSecret) {
+      res.status(500).json({
+        error:
+          'DISCORD_CLIENT_ID / DISCORD_CLIENT_SECRET belum diisi di Settings > Secrets.',
+      });
+      return;
+    }
+
+    const { state, nonce } = createOAuthState();
+    res.cookie(STATE_COOKIE_NAME, nonce, {
+      ...DISCORD_STATE_COOKIE_BASE,
+      maxAge: 10 * 60 * 1000,
+    });
+
+    const params = new URLSearchParams({
+      client_id: clientId,
+      redirect_uri: getRedirectUri('/auth/callback'),
+      response_type: 'code',
+      scope: DISCORD_OAUTH_SCOPE,
+      state,
+      prompt: 'consent',
+    });
+
+    res.json({ url: `${DISCORD_AUTHORIZE_URL}?${params.toString()}` });
+  });
+
+  app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
+    const error = typeof req.query['error'] === 'string' ? req.query['error'] : undefined;
+    const code = typeof req.query['code'] === 'string' ? req.query['code'] : undefined;
+    const state = typeof req.query['state'] === 'string' ? req.query['state'] : undefined;
+    const stateNonce = req.cookies?.[STATE_COOKIE_NAME] as string | undefined;
+
+    res.clearCookie(STATE_COOKIE_NAME, DISCORD_STATE_COOKIE_BASE);
+
+    if (error || !code || !consumeOAuthState(state, stateNonce)) {
+      res
+        .status(400)
+        .type('html')
+        .send(
+          renderOAuthCallbackHtml(
+            false,
+            error || 'Sesi login Discord tidak valid atau kedaluwarsa.'
+          )
+        );
+      return;
+    }
+
+    try {
+      const tokenResp = await fetch(DISCORD_TOKEN_URL, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          client_id: (process.env['DISCORD_CLIENT_ID'] || '').trim(),
+          client_secret: (process.env['DISCORD_CLIENT_SECRET'] || '').trim(),
+          code,
+          redirect_uri: getRedirectUri('/auth/callback'),
+        }),
+      });
+
+      const tokenData = (await tokenResp.json().catch(() => ({}))) as {
+        access_token?: string;
+        error_description?: string;
+        error?: string;
+      };
+
+      if (!tokenResp.ok || !tokenData.access_token) {
+        throw new Error(
+          tokenData.error_description || tokenData.error || 'Gagal menukar kode OAuth Discord.'
+        );
+      }
+
+      const profileResp = await fetch(DISCORD_USER_ME_URL, {
+        headers: {
+          Authorization: `Bearer ${tokenData.access_token}`,
+        },
+      });
+      const profile = (await profileResp.json().catch(() => ({}))) as {
+        id?: string;
+        username?: string;
+        global_name?: string | null;
+        avatar?: string | null;
+        discriminator?: string | null;
+      };
+
+      if (!profileResp.ok || !profile.id || !profile.username) {
+        throw new Error('Gagal mengambil profil akun Discord.');
+      }
+
+      const sessionId = crypto.randomBytes(32).toString('hex');
+      saveDiscordSession(sessionId, tokenData.access_token, {
+        id: profile.id,
+        username: profile.username,
+        globalName: profile.global_name ?? null,
+        avatarUrl: buildDiscordAvatarUrl(
+          profile.id,
+          profile.avatar,
+          profile.discriminator
+        ),
+      });
+
+      res.cookie(SESSION_COOKIE_NAME, sessionId, {
+        ...DISCORD_BASE_COOKIE_OPTIONS,
+        maxAge: 7 * 24 * 60 * 60 * 1000,
+      });
+      res.type('html').send(renderOAuthCallbackHtml(true));
+    } catch (err) {
+      console.error('Discord OAuth callback error:', err);
+      // Avoid 502/503/504: AI Studio's Nginx proxy intercepts them with warmup.html.
+      res
+        .status(500)
+        .type('html')
+        .send(
+          renderOAuthCallbackHtml(
+            false,
+            'Gagal menghubungkan akun Discord. Silakan coba kembali.'
+          )
+        );
+    }
+  });
+
+  app.post('/api/discord/logout', (req, res) => {
+    if (!isAllowedRequestOrigin(req.headers.origin)) {
+      res.status(403).json({ error: 'Origin permintaan tidak diizinkan.' });
+      return;
+    }
+    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+    deleteDiscordSession(sid);
+    res.clearCookie(SESSION_COOKIE_NAME, DISCORD_BASE_COOKIE_OPTIONS);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/discord/submit-form', async (req, res) => {
+    if (!isAllowedRequestOrigin(req.headers.origin)) {
+      res.status(403).json({ error: 'Origin permintaan tidak diizinkan.' });
+      return;
+    }
+    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+    const session = getDiscordSession(sid);
+    if (!session) {
+      res.status(401).json({
+        error: 'Silakan login dengan Discord terlebih dahulu sebelum mengirim formulir.',
+      });
+      return;
+    }
+
+    const body = req.body as Partial<DiscordLeaveFormPayload> | undefined;
+    const formType = body?.type;
+    if (formType !== 'izin' && formType !== 'dinas_luar') {
+      res.status(400).json({ error: 'Jenis formulir tidak valid.' });
+      return;
+    }
+
+    const employeeName = String(body?.employeeName || '').trim();
+    const jobTitle = String(body?.jobTitle || '').trim();
+    const todayYmd = new Date(Date.now() + 7 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    const startDateRaw = String(body?.startDate || '').trim();
+    const startDate =
+      formType === 'dinas_luar' && !startDateRaw ? todayYmd : startDateRaw;
+    const endDate = String(body?.endDate || '').trim();
+    const reasonIc = String(body?.reasonIc || '').trim();
+    const reasonOoc = String(body?.reasonOoc || '').trim();
+    const location = String(body?.location || '').trim();
+    const notes = String(body?.notes || '').trim();
+    const effectiveJobTitle =
+      formType === 'dinas_luar' ? jobTitle || 'Dinas Luar' : jobTitle;
+
+    if (employeeName.length < 2 || employeeName.length > 200) {
+      res.status(400).json({ error: 'Nama wajib diisi (2–200 karakter).' });
+      return;
+    }
+    if (formType === 'izin' && (jobTitle.length < 2 || jobTitle.length > 140)) {
+      res.status(400).json({ error: 'Jabatan wajib diisi (2–140 karakter).' });
+      return;
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate)) {
+      res.status(400).json({ error: 'Tanggal mulai tidak valid.' });
+      return;
+    }
+    if (endDate && !/^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
+      res.status(400).json({ error: 'Tanggal selesai tidak valid.' });
+      return;
+    }
+    if (endDate && endDate < startDate) {
+      res
+        .status(400)
+        .json({ error: 'Tanggal selesai tidak boleh sebelum tanggal mulai.' });
+      return;
+    }
+    if (reasonIc.length < 2 || reasonIc.length > 400) {
+      res.status(400).json({
+        error:
+          formType === 'izin'
+            ? 'Alasan IC wajib diisi (2–400 karakter).'
+            : 'Tujuan kunjungan wajib diisi (2–400 karakter).',
+      });
+      return;
+    }
+    if (formType === 'izin' && reasonOoc.length < 2) {
+      res.status(400).json({ error: 'Alasan OOC wajib diisi.' });
+      return;
+    }
+    if (formType === 'dinas_luar' && location.length < 2) {
+      res.status(400).json({ error: 'Tujuan lokasi dinas luar wajib diisi.' });
+      return;
+    }
+
+    const rawWebhookUrl =
+      formType === 'izin'
+        ? process.env['DISCORD_WEBHOOK_IZIN']
+        : process.env['DISCORD_WEBHOOK_DINAS_LUAR'];
+    const webhookUrl = validateDiscordWebhookUrl(rawWebhookUrl);
+
+    if (!webhookUrl) {
+      const missingName =
+        formType === 'izin' ? 'DISCORD_WEBHOOK_IZIN' : 'DISCORD_WEBHOOK_DINAS_LUAR';
+      res.status(400).json({
+        error: `Webhook channel Discord belum dikonfigurasi (${missingName} di Settings > Secrets).`,
+      });
+      return;
+    }
+
+    try {
+      const mentionOptions =
+        formType === 'dinas_luar'
+          ? await resolveDinasLuarApproverMentionLine({
+              webhookUrl,
+              botToken: process.env['DISCORD_BOT_TOKEN'],
+            })
+          : undefined;
+
+      const payload = buildDiscordWebhookBody(
+        {
+          type: formType,
+          employeeName,
+          jobTitle: effectiveJobTitle,
+          startDate,
+          endDate: endDate || undefined,
+          reasonIc,
+          reasonOoc: reasonOoc || undefined,
+          location: location || undefined,
+          notes: notes || undefined,
+        },
+        session.user,
+        mentionOptions
+      );
+
+      const targetUrl = new URL(webhookUrl);
+      targetUrl.searchParams.set('wait', 'true');
+
+      const webhookResp = await fetch(targetUrl.toString(), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+      });
+
+      if (!webhookResp.ok) {
+        const errBody = await webhookResp.text().catch(() => '');
+        console.error('Discord webhook error:', webhookResp.status, errBody);
+        res.status(400).json({
+          error: `Discord menolak pengiriman pesan (HTTP ${webhookResp.status}). Periksa kembali Webhook URL di Settings > Secrets.`,
+        });
+        return;
+      }
+
+      const webhookMsg = (await webhookResp.json().catch(() => ({}))) as {
+        id?: string;
+        channel_id?: string;
+      };
+
+      const submittedAt = new Date().toISOString();
+      const leaveRecord: LeaveRequestRecord = {
+        id: `lr_${crypto.randomBytes(6).toString('hex')}`,
+        type: formType,
+        employeeName,
+        jobTitle: effectiveJobTitle,
+        startDate,
+        endDate: endDate || undefined,
+        reasonIc,
+        reasonOoc: reasonOoc || undefined,
+        location: location || undefined,
+        notes: notes || undefined,
+        discordUserId: session.user.id,
+        discordUsername: session.user.username,
+        discordDisplayName: session.user.globalName || session.user.username,
+        discordAvatarUrl: session.user.avatarUrl,
+        discordMessageId: isValidDiscordSnowflake(webhookMsg.id) ? webhookMsg.id : null,
+        discordChannelId: isValidDiscordSnowflake(webhookMsg.channel_id)
+          ? webhookMsg.channel_id
+          : null,
+        status: 'pending',
+        discordSyncMode: 'none',
+        submittedAt,
+      };
+
+      const headerUrl = extractSheetScriptUrlHeader(req.headers);
+      let savedToSheet = false;
+      try {
+        const saveRes = await saveLeaveRequestRecord(leaveRecord, headerUrl);
+        savedToSheet = saveRes.saved;
+        if (savedToSheet) {
+          broadcastChange('all');
+        }
+      } catch (saveErr) {
+        console.error('Failed to persist leave request to Google Sheet:', saveErr);
+      }
+
+      res.json({
+        ok: true,
+        channelType: formType,
+        sentAt: submittedAt,
+        sentBy: session.user.globalName || session.user.username,
+        savedToSheet,
+        leaveRequest: leaveRecord,
+      });
+    } catch (err) {
+      console.error('Discord webhook submission failed:', err);
+      res.status(500).json({
+        error: 'Gagal mengirim formulir ke server Discord. Coba beberapa saat lagi.',
+      });
+    }
+  });
+
+  // HR/Admin Leave & Dinas Luar Request Review & Approval (Live Discord Channel Sync + Google Sheet)
+  app.get('/api/hr/leave-requests', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const headerUrl = extractSheetScriptUrlHeader(req.headers);
+      const sheetRecords = await listLeaveRequests(headerUrl);
+      const botToken = (process.env['DISCORD_BOT_TOKEN'] || '').trim();
+      const botTokenConfigured = Boolean(botToken);
+
+      const mergedByMessageId = new Map<string, LeaveRequestRecord>();
+      const mergedList: LeaveRequestRecord[] = [];
+
+      for (const rec of sheetRecords) {
+        const enriched: LeaveRequestRecord = {
+          ...rec,
+          source: rec.source ?? 'web',
+        };
+        mergedList.push(enriched);
+        if (enriched.discordMessageId) {
+          mergedByMessageId.set(enriched.discordMessageId, enriched);
+        }
+      }
+
+      let discordSynced = false;
+      let missingMessageContentCount = 0;
+      const syncWarnings: string[] = [];
+      let botUsername: string | undefined;
+      let botInviteUrl: string | undefined =
+        buildDiscordBotInviteUrl(process.env['DISCORD_CLIENT_ID']) || undefined;
+
+      if (botToken) {
+        const [botInfo, izinChannelId, dinasChannelId] = await Promise.all([
+          getDiscordBotInfo(botToken),
+          getWebhookChannelId(process.env['DISCORD_WEBHOOK_IZIN']),
+          getWebhookChannelId(process.env['DISCORD_WEBHOOK_DINAS_LUAR']),
+        ]);
+        if (botInfo) {
+          botUsername = botInfo.username;
+          botInviteUrl = buildDiscordBotInviteUrl(botInfo.id) || botInviteUrl;
+        }
+
+        const syncTasks: Promise<{
+          label: string;
+          res: Awaited<ReturnType<typeof fetchDiscordChannelLeaveMessages>>;
+        }>[] = [];
+
+        if (izinChannelId) {
+          syncTasks.push(
+            fetchDiscordChannelLeaveMessages({
+              channelId: izinChannelId,
+              type: 'izin',
+              botToken,
+              limit: 50,
+            }).then((r) => ({ label: '#surat-izin', res: r }))
+          );
+        }
+        if (dinasChannelId) {
+          syncTasks.push(
+            fetchDiscordChannelLeaveMessages({
+              channelId: dinasChannelId,
+              type: 'dinas_luar',
+              botToken,
+              limit: 50,
+            }).then((r) => ({ label: '#form-dinas-luar', res: r }))
+          );
+        }
+
+        const results = await Promise.all(syncTasks);
+        for (const { label, res: chRes } of results) {
+          if (!chRes.ok) {
+            if (chRes.error) syncWarnings.push(`${label}: ${chRes.error}`);
+            continue;
+          }
+          discordSynced = true;
+          missingMessageContentCount += chRes.missingContentCount;
+
+          for (const msg of chRes.messages) {
+            const existing = mergedByMessageId.get(msg.messageId);
+            if (existing) {
+              // Keep Sheet record metadata, but reflect live Discord emoji reaction status
+              if (existing.status === 'pending' && msg.reactionStatus !== 'pending') {
+                existing.status = msg.reactionStatus;
+                existing.discordSyncMode = 'reaction';
+              }
+              if (!existing.discordChannelId && msg.channelId) {
+                existing.discordChannelId = msg.channelId;
+              }
+              if (!existing.dateLabel && msg.dateLabel && msg.dateLabel !== '-') {
+                existing.dateLabel = msg.dateLabel;
+              }
+              continue;
+            }
+
+            // Include messages posted manually directly inside Discord!
+            const synthetic: LeaveRequestRecord = {
+              id: `dc_${msg.messageId}`,
+              type: msg.type,
+              employeeName: msg.employeeName,
+              jobTitle: msg.jobTitle,
+              startDate: '',
+              dateLabel: msg.dateLabel,
+              reasonIc: msg.reasonIc,
+              reasonOoc: msg.reasonOoc,
+              location: msg.location,
+              notes: msg.notes,
+              rawContent: msg.rawContent,
+              discordUserId: msg.discordUserId,
+              discordUsername: msg.discordUsername,
+              discordDisplayName: msg.discordDisplayName,
+              discordAvatarUrl: msg.discordAvatarUrl,
+              discordMessageId: msg.messageId,
+              discordChannelId: msg.channelId,
+              status: msg.reactionStatus,
+              discordSyncMode: msg.reactionStatus !== 'pending' ? 'reaction' : 'none',
+              source: msg.isWebhook ? 'web' : 'discord',
+              submittedAt: msg.submittedAt,
+            };
+            mergedList.push(synthetic);
+            mergedByMessageId.set(msg.messageId, synthetic);
+          }
+        }
+      }
+
+      mergedList.sort((a, b) =>
+        (b.submittedAt || '').localeCompare(a.submittedAt || '')
+      );
+
+      res.json({
+        leaveRequests: mergedList,
+        botTokenConfigured,
+        botUsername,
+        botInviteUrl,
+        discordSynced,
+        missingMessageContentCount,
+        discordSyncWarning: syncWarnings.length > 0 ? syncWarnings.join(' · ') : undefined,
+      });
+    } catch (error) {
+      handleRouteError(res, error, 'Gagal memuat daftar pengajuan izin / dinas luar.');
+    }
+  });
+
+  app.post('/api/hr/leave-requests/sync-to-sheet', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const headerUrl = extractSheetScriptUrlHeader(req.headers);
+      const sheetRecords = await listLeaveRequests(headerUrl, true);
+      const botToken = (process.env['DISCORD_BOT_TOKEN'] || '').trim();
+      const mergedByMessageId = new Map<string, LeaveRequestRecord>();
+      const mergedList: LeaveRequestRecord[] = [];
+
+      for (const rec of sheetRecords) {
+        const enriched: LeaveRequestRecord = { ...rec, source: rec.source ?? 'web' };
+        mergedList.push(enriched);
+        if (enriched.discordMessageId) {
+          mergedByMessageId.set(enriched.discordMessageId, enriched);
+        }
+      }
+
+      if (botToken) {
+        const [izinChannelId, dinasChannelId] = await Promise.all([
+          getWebhookChannelId(process.env['DISCORD_WEBHOOK_IZIN']),
+          getWebhookChannelId(process.env['DISCORD_WEBHOOK_DINAS_LUAR']),
+        ]);
+        const syncTasks = [
+          izinChannelId
+            ? fetchDiscordChannelLeaveMessages({
+                channelId: izinChannelId,
+                type: 'izin',
+                botToken,
+                limit: 100,
+              })
+            : Promise.resolve(null),
+          dinasChannelId
+            ? fetchDiscordChannelLeaveMessages({
+                channelId: dinasChannelId,
+                type: 'dinas_luar',
+                botToken,
+                limit: 100,
+              })
+            : Promise.resolve(null),
+        ];
+        const results = await Promise.all(syncTasks);
+        for (const chRes of results) {
+          if (!chRes || !chRes.ok) continue;
+          for (const msg of chRes.messages) {
+            const existing = mergedByMessageId.get(msg.messageId);
+            if (existing) {
+              if (existing.status === 'pending' && msg.reactionStatus !== 'pending') {
+                existing.status = msg.reactionStatus;
+                existing.discordSyncMode = 'reaction';
+              }
+              if (!existing.dateLabel && msg.dateLabel && msg.dateLabel !== '-') {
+                existing.dateLabel = msg.dateLabel;
+              }
+              continue;
+            }
+            const synthetic: LeaveRequestRecord = {
+              id: `dc_${msg.messageId}`,
+              type: msg.type,
+              employeeName: msg.employeeName,
+              jobTitle: msg.jobTitle,
+              startDate: '',
+              dateLabel: msg.dateLabel,
+              reasonIc: msg.reasonIc,
+              reasonOoc: msg.reasonOoc,
+              location: msg.location,
+              notes: msg.notes,
+              discordUserId: msg.discordUserId,
+              discordUsername: msg.discordUsername,
+              discordDisplayName: msg.discordDisplayName,
+              discordAvatarUrl: msg.discordAvatarUrl,
+              discordMessageId: msg.messageId,
+              discordChannelId: msg.channelId,
+              status: msg.reactionStatus,
+              discordSyncMode: msg.reactionStatus !== 'pending' ? 'reaction' : 'none',
+              source: msg.isWebhook ? 'web' : 'discord',
+              submittedAt: msg.submittedAt,
+            };
+            mergedList.push(synthetic);
+            mergedByMessageId.set(msg.messageId, synthetic);
+          }
+        }
+      }
+
+      const syncRes = await syncAllLeaveRequestsToSheet(mergedList, headerUrl);
+      broadcastChange('all');
+      res.json({ ok: syncRes.saved, ...syncRes });
+    } catch (error) {
+      handleRouteError(res, error, 'Gagal menyinkronkan data izin & dinas luar ke Google Sheet.');
+    }
+  });
+
+  app.patch(
+    '/api/hr/leave-requests/:id/decision',
+    requireAuth,
+    async (req: AuthRequest, res) => {
+      try {
+        const requestId = String(req.params.id || '').trim();
+        const body = req.body as
+          | {
+              decision?: string;
+              note?: string;
+              fallbackRecord?: Partial<LeaveRequestRecord>;
+            }
+          | undefined;
+        const decision = body?.decision;
+        if (!requestId || (decision !== 'approved' && decision !== 'rejected')) {
+          res.status(400).json({ error: 'Keputusan HR harus approved atau rejected.' });
+          return;
+        }
+        const decisionNote = String(body?.note || '').trim().slice(0, 200);
+        const decisionBy =
+          req.session?.displayName || req.session?.username || 'HR Government';
+        const headerUrl = extractSheetScriptUrlHeader(req.headers);
+
+        const existingList = await listLeaveRequests(headerUrl, true);
+        let target = existingList.find((r) => r.id === requestId);
+        let isNewFromDiscord = false;
+
+        if (!target && requestId.startsWith('dc_')) {
+          const fb = body?.fallbackRecord;
+          const msgId = requestId.slice(3);
+          if (
+            isValidDiscordSnowflake(msgId) &&
+            isValidDiscordSnowflake(fb?.discordChannelId) &&
+            (fb?.type === 'izin' || fb?.type === 'dinas_luar')
+          ) {
+            isNewFromDiscord = true;
+            target = {
+              id: requestId,
+              type: fb.type,
+              employeeName: String(fb.employeeName || 'Pegawai Discord').slice(0, 100),
+              jobTitle: String(fb.jobTitle || '-').slice(0, 140),
+              startDate: String(fb.startDate || '').slice(0, 20),
+              dateLabel: fb.dateLabel ? String(fb.dateLabel).slice(0, 80) : undefined,
+              reasonIc: String(fb.reasonIc || '-').slice(0, 400),
+              reasonOoc: fb.reasonOoc ? String(fb.reasonOoc).slice(0, 400) : undefined,
+              location: fb.location ? String(fb.location).slice(0, 200) : undefined,
+              notes: fb.notes ? String(fb.notes).slice(0, 400) : undefined,
+              discordUserId: String(fb.discordUserId || ''),
+              discordUsername: String(fb.discordUsername || 'discord_user'),
+              discordDisplayName: String(fb.discordDisplayName || fb.employeeName || 'Pegawai Discord'),
+              discordAvatarUrl: fb.discordAvatarUrl || null,
+              discordMessageId: msgId,
+              discordChannelId: fb.discordChannelId,
+              status:
+                fb.status === 'approved' || fb.status === 'rejected'
+                  ? fb.status
+                  : 'pending',
+              source: fb.source === 'web' ? 'web' : 'discord',
+              discordSyncMode: 'none',
+              submittedAt: fb.submittedAt || new Date().toISOString(),
+            };
+          }
+        }
+
+        if (!target) {
+          res.status(404).json({ error: 'Pengajuan izin / dinas luar tidak ditemukan.' });
+          return;
+        }
+
+        let discordSyncMode: 'reaction' | 'message_edit' | 'none' = 'none';
+        let discordWarning: string | undefined;
+
+        const botToken = (process.env['DISCORD_BOT_TOKEN'] || '').trim();
+        if (
+          botToken &&
+          isValidDiscordSnowflake(target.discordChannelId) &&
+          isValidDiscordSnowflake(target.discordMessageId)
+        ) {
+          const rxRes = await applyDiscordDecisionReaction({
+            channelId: target.discordChannelId,
+            messageId: target.discordMessageId,
+            decision,
+            previousStatus: target.status,
+            botToken,
+          });
+          if (rxRes.ok) {
+            discordSyncMode = 'reaction';
+          } else {
+            discordWarning = rxRes.error;
+          }
+        }
+
+        // Fallback to editing webhook message ONLY for web-originated webhook messages
+        if (
+          discordSyncMode === 'none' &&
+          target.source !== 'discord' &&
+          isValidDiscordSnowflake(target.discordMessageId) &&
+          target.startDate
+        ) {
+          const rawWebhook =
+            target.type === 'izin'
+              ? process.env['DISCORD_WEBHOOK_IZIN']
+              : process.env['DISCORD_WEBHOOK_DINAS_LUAR'];
+          const safeWebhook = validateDiscordWebhookUrl(rawWebhook);
+          if (safeWebhook) {
+            const editedContent = formatDiscordMessageCodeBlock(
+              {
+                type: target.type,
+                employeeName: target.employeeName,
+                jobTitle: target.jobTitle,
+                startDate: target.startDate,
+                endDate: target.endDate,
+                reasonIc: target.reasonIc,
+                reasonOoc: target.reasonOoc,
+                location: target.location,
+                notes: target.notes,
+              },
+              {
+                decision,
+                decisionBy,
+                decisionNote: decisionNote || null,
+              }
+            );
+            const editRes = await editDiscordWebhookMessage({
+              webhookUrl: safeWebhook,
+              messageId: target.discordMessageId,
+              content: editedContent,
+            });
+            if (editRes.ok) {
+              discordSyncMode = 'message_edit';
+            } else if (!discordWarning) {
+              discordWarning = editRes.error;
+            }
+          }
+        }
+
+        const decisionAt = new Date().toISOString();
+        let updated: LeaveRequestRecord;
+        if (isNewFromDiscord) {
+          updated = {
+            ...target,
+            status: decision,
+            decisionBy,
+            decisionAt,
+            decisionNote: decisionNote || null,
+            discordSyncMode,
+          };
+          await saveLeaveRequestRecord(updated, headerUrl).catch((err) => {
+            console.error('Failed to store synced Discord decision:', err);
+          });
+        } else {
+          updated = await updateLeaveRequestDecisionRecord(
+            requestId,
+            {
+              status: decision,
+              decisionBy,
+              decisionAt,
+              decisionNote: decisionNote || null,
+              discordSyncMode,
+            },
+            headerUrl
+          );
+        }
+
+        broadcastChange('all');
+        res.json({
+          ok: true,
+          leaveRequest: updated,
+          discordSyncMode,
+          discordWarning,
+        });
+      } catch (error) {
+        handleRouteError(res, error, 'Gagal memperbarui status pengajuan izin.');
+      }
+    }
+  );
 
   app.get('/api/health', async (req, res) => {
     const headerUrl = extractSheetScriptUrlHeader(req.headers);
@@ -265,6 +1081,7 @@ async function startServer() {
           username: session.username,
           displayName: session.displayName,
           role: session.role,
+          ...(session.approverTitle ? { approverTitle: session.approverTitle } : {}),
         },
       });
     } catch (error) {
@@ -775,32 +1592,44 @@ async function startServer() {
 
       let hrAutoLogin: {
         token: string;
-        user: { id: string; username: string; displayName: string; role: 'hr' };
+        user: {
+          id: string;
+          username: string;
+          displayName: string;
+          role: 'hr' | 'approver';
+          approverTitle?: string;
+        };
       } | null = null;
       try {
-        const matchedHr = await resolveHrAutoLoginFromClockAction(
+        const matchedAccess = await resolvePortalAutoLoginFromClockAction(
           employeeId,
           clockResult.snapshot,
           headerUrl
         );
-        if (matchedHr) {
+        if (matchedAccess) {
           const user = {
-            id: matchedHr.hrAccount.id,
-            username: matchedHr.hrAccount.username,
-            displayName: matchedHr.hrAccount.displayName || matchedHr.employee.fullName,
-            role: 'hr' as const,
+            id: matchedAccess.accountId,
+            username: matchedAccess.username,
+            displayName: matchedAccess.displayName,
+            role: matchedAccess.role,
+            ...(matchedAccess.approverTitle
+              ? { approverTitle: matchedAccess.approverTitle }
+              : {}),
           };
           const token = signSessionToken({
             sub: user.id,
             username: user.username,
             displayName: user.displayName,
-            role: 'hr',
-            ver: matchedHr.sessionEpoch,
+            role: user.role,
+            ...(matchedAccess.approverTitle
+              ? { approverTitle: matchedAccess.approverTitle }
+              : {}),
+            ver: matchedAccess.sessionEpoch,
           });
           hrAutoLogin = { token, user };
         }
       } catch {
-        // Never block attendance confirmation if HR lookup fails
+        // Never block attendance confirmation if HR/approver lookup fails
       }
 
       broadcastChange('attendance');
@@ -830,32 +1659,44 @@ async function startServer() {
 
       let hrAutoLogin: {
         token: string;
-        user: { id: string; username: string; displayName: string; role: 'hr' };
+        user: {
+          id: string;
+          username: string;
+          displayName: string;
+          role: 'hr' | 'approver';
+          approverTitle?: string;
+        };
       } | null = null;
       try {
-        const matchedHr = await resolveHrAutoLoginFromClockAction(
+        const matchedAccess = await resolvePortalAutoLoginFromClockAction(
           employeeId,
           result.snapshot,
           headerUrl
         );
-        if (matchedHr) {
+        if (matchedAccess) {
           const user = {
-            id: matchedHr.hrAccount.id,
-            username: matchedHr.hrAccount.username,
-            displayName: matchedHr.hrAccount.displayName || matchedHr.employee.fullName,
-            role: 'hr' as const,
+            id: matchedAccess.accountId,
+            username: matchedAccess.username,
+            displayName: matchedAccess.displayName,
+            role: matchedAccess.role,
+            ...(matchedAccess.approverTitle
+              ? { approverTitle: matchedAccess.approverTitle }
+              : {}),
           };
           const token = signSessionToken({
             sub: user.id,
             username: user.username,
             displayName: user.displayName,
-            role: 'hr',
-            ver: matchedHr.sessionEpoch,
+            role: user.role,
+            ...(matchedAccess.approverTitle
+              ? { approverTitle: matchedAccess.approverTitle }
+              : {}),
+            ver: matchedAccess.sessionEpoch,
           });
           hrAutoLogin = { token, user };
         }
       } catch {
-        // Never block attendance confirmation if HR lookup fails
+        // Never block attendance confirmation if HR/approver lookup fails
       }
 
       broadcastChange('attendance');
@@ -934,23 +1775,25 @@ async function startServer() {
         return;
       }
 
-      const matched = await findActiveHrForEmployee(employeeId, nip, headerUrl);
+      const matched = await findPortalAccessForEmployee(employeeId, nip, headerUrl);
       if (!matched) {
         res.json({ ok: true, isHr: false });
         return;
       }
 
       const user = {
-        id: matched.hrAccount.id,
-        username: matched.hrAccount.username,
-        displayName: matched.hrAccount.displayName || matched.employee.fullName,
-        role: 'hr' as const,
+        id: matched.accountId,
+        username: matched.username,
+        displayName: matched.displayName,
+        role: matched.role,
+        ...(matched.approverTitle ? { approverTitle: matched.approverTitle } : {}),
       };
       const token = signSessionToken({
         sub: user.id,
         username: user.username,
         displayName: user.displayName,
-        role: 'hr',
+        role: user.role,
+        ...(matched.approverTitle ? { approverTitle: matched.approverTitle } : {}),
         ver: matched.sessionEpoch,
       });
       res.json({ ok: true, isHr: true, token, user });
@@ -960,7 +1803,7 @@ async function startServer() {
   });
 
   // Authenticated HR & Admin Operational Data Endpoints (Google Sheet)
-  app.get('/api/hr/workspace-data', requireAuth, async (req: AuthRequest, res) => {
+  app.get('/api/hr/workspace-data', requireHrOrAdmin, async (req: AuthRequest, res) => {
     try {
       const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
       if (forceRefresh) {
@@ -973,7 +1816,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/hr/employee', requireAuth, async (req: AuthRequest, res) => {
+  app.post('/api/hr/employee', requireHrOrAdmin, async (req: AuthRequest, res) => {
     try {
       const body = req.body as { mode?: 'create' | 'update'; employee?: EmployeeRecord };
       const emp = body?.employee;
@@ -993,7 +1836,7 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/hr/employee/:id', requireAuth, async (req: AuthRequest, res) => {
+  app.delete('/api/hr/employee/:id', requireHrOrAdmin, async (req: AuthRequest, res) => {
     try {
       await deleteEmployeeRecord(req.params.id, req.sheetScriptUrlHeader);
       broadcastChange('employees');
@@ -1018,7 +1861,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/hr/assessment', requireAuth, async (req: AuthRequest, res) => {
+  app.post('/api/hr/assessment', requireHrOrAdmin, async (req: AuthRequest, res) => {
     try {
       const body = req.body as {
         mode: 'existing' | 'new';
@@ -1054,7 +1897,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/hr/assessment-bank', requireAuth, async (req: AuthRequest, res) => {
+  app.post('/api/hr/assessment-bank', requireHrOrAdmin, async (req: AuthRequest, res) => {
     try {
       const body = req.body as {
         competencyQuestions?: unknown;
@@ -1076,7 +1919,7 @@ async function startServer() {
     }
   });
 
-  app.patch('/api/hr/employee/:id/assessment-retake', requireAuth, async (req: AuthRequest, res) => {
+  app.patch('/api/hr/employee/:id/assessment-retake', requireHrOrAdmin, async (req: AuthRequest, res) => {
     try {
       const body = req.body as { allowed?: boolean };
       const updated = await setEmployeeAssessmentRetakePermission(
@@ -1091,7 +1934,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/hr/clock-in', requireAuth, async (req: AuthRequest, res) => {
+  app.post('/api/hr/clock-in', requireHrOrAdmin, async (req: AuthRequest, res) => {
     try {
       const body = req.body as {
         logId?: string;
@@ -1129,7 +1972,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/hr/clock-out', requireAuth, async (req: AuthRequest, res) => {
+  app.post('/api/hr/clock-out', requireHrOrAdmin, async (req: AuthRequest, res) => {
     try {
       const body = req.body as { employeeId?: string; logId?: string };
       if (!body?.employeeId) {
