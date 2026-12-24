@@ -49,6 +49,10 @@ export interface AppsScriptSnapshotPayload {
   absensiRows: string[][];
   asesmenRows: string[][];
   akunRows: string[][];
+  suratIzinRows: string[][];
+  dinasLuarRows: string[][];
+  izinRows: string[][];
+  supportsSplitLeaveTabs: boolean;
   settings: Record<string, string>;
   fetchedAt: string;
 }
@@ -162,6 +166,11 @@ function assertSnapshotValid(json: unknown): AppsScriptSnapshotPayload {
     absensiRows: Array.isArray(data.absensiRows) ? data.absensiRows : [],
     asesmenRows: Array.isArray(data.asesmenRows) ? data.asesmenRows : [],
     akunRows: Array.isArray(data.akunRows) ? data.akunRows : [],
+    suratIzinRows: Array.isArray(data.suratIzinRows) ? data.suratIzinRows : [],
+    dinasLuarRows: Array.isArray(data.dinasLuarRows) ? data.dinasLuarRows : [],
+    izinRows: Array.isArray(data.izinRows) ? data.izinRows : [],
+    supportsSplitLeaveTabs:
+      Array.isArray(data.suratIzinRows) && Array.isArray(data.dinasLuarRows),
     settings: data.settings && typeof data.settings === 'object' ? data.settings : {},
     fetchedAt: String(data.fetchedAt || new Date().toISOString()),
   };
@@ -352,6 +361,7 @@ export async function getConnectorStatus(headerScriptUrl?: string): Promise<{
         scriptUrl: resolved.scriptUrl,
         source: resolved.source,
         autoPullEnabled: snap.settings?.auto_pull_enabled !== 'false',
+        supportsSplitLeaveTabs: snap.supportsSplitLeaveTabs,
         lastSyncedAt: snap.fetchedAt,
         ownerUid: 'admin_primary',
       },
@@ -830,6 +840,7 @@ export async function updateWorkspaceAutoPull(
     scriptUrl,
     source: resolved.source,
     autoPullEnabled: snap.settings?.auto_pull_enabled !== 'false',
+    supportsSplitLeaveTabs: snap.supportsSplitLeaveTabs,
     lastSyncedAt: snap.fetchedAt,
     ownerUid: 'admin_primary',
   };
@@ -1010,12 +1021,23 @@ export async function getWorkspaceSnapshot(
         spreadsheetId: snap.spreadsheetId,
         spreadsheetTitle: snap.spreadsheetTitle,
         spreadsheetUrl: snap.spreadsheetUrl,
-        sheetTitles: ['Pegawai', 'Absensi_Harian', 'Asesmen_DISC', 'Akun_HR'],
+        sheetTitles: [
+          'Pegawai',
+          'Absensi_Harian',
+          'Asesmen_DISC',
+          'Surat_Izin',
+          'Dinas_Luar',
+          'Akun_HR',
+          'Pengaturan',
+        ],
       },
       pegawaiRows: snap.pegawaiRows,
       absensiRows: snap.absensiRows,
       asesmenRows: snap.asesmenRows,
       akunRows: snap.akunRows,
+      suratIzinRows: snap.suratIzinRows,
+      dinasLuarRows: snap.dinasLuarRows,
+      izinRows: snap.izinRows,
       settings: snap.settings,
       fetchedAt: snap.fetchedAt,
     },
@@ -1373,17 +1395,30 @@ export async function replaceAllSheetData(
     attendanceLogs: AttendanceRecord[];
     assessments: SavedAssessmentSession[];
     hrAccounts: HrAccountCredential[];
+    leaveRequests?: LeaveRequestRecord[];
   },
   headerScriptUrl?: string
 ) {
   const scriptUrl = requireScriptUrl(headerScriptUrl);
-  const res = await callSheetAction(scriptUrl, {
+  const payload: Record<string, unknown> = {
     action: 'replaceAll',
     pegawaiRows: params.employees.map(employeeToSheetRow),
     absensiRows: params.attendanceLogs.map(attendanceToSheetRow),
     asesmenRows: params.assessments.map(assessmentToSheetRow),
     akunRows: params.hrAccounts.map(hrAccountToSheetRow),
-  });
+  };
+  if (Array.isArray(params.leaveRequests)) {
+    const sorted = [...params.leaveRequests].sort((a, b) =>
+      (b.submittedAt || '').localeCompare(a.submittedAt || '')
+    );
+    payload.suratIzinRows = sorted
+      .filter((r) => r.type === 'izin')
+      .map(suratIzinToSheetRow);
+    payload.dinasLuarRows = sorted
+      .filter((r) => r.type === 'dinas_luar')
+      .map(dinasLuarToSheetRow);
+  }
+  const res = await callSheetAction(scriptUrl, payload);
   return res.snapshot ?? (await fetchSheetSnapshot(scriptUrl, true));
 }
 
@@ -1410,6 +1445,173 @@ function parseLeaveRequestsJson(raw: string | undefined): LeaveRequestRecord[] {
   }
 }
 
+export function parseIzinRowsToLeaveRequests(izinRows: string[][]): LeaveRequestRecord[] {
+  if (!Array.isArray(izinRows) || izinRows.length <= 1) return [];
+  const out: LeaveRequestRecord[] = [];
+  for (let i = 1; i < izinRows.length; i++) {
+    const row = izinRows[i];
+    if (!Array.isArray(row)) continue;
+    const id = String(row[0] || '').trim();
+    const employeeName = String(row[3] || '').trim();
+    if (!id || !employeeName) continue;
+
+    const rawType = String(row[1] || '').trim().toUpperCase();
+    const type: 'izin' | 'dinas_luar' = rawType.includes('DINAS') ? 'dinas_luar' : 'izin';
+    const rawSource = String(row[2] || '').trim().toUpperCase();
+    const source: 'web' | 'discord' = rawSource === 'DISCORD' ? 'discord' : 'web';
+    const jobTitle = String(row[4] || '').trim() || '-';
+    const dateCell = String(row[5] || '').trim();
+
+    let startDate = '';
+    let endDate: string | undefined;
+    let dateLabel: string | undefined;
+    const isoRange = dateCell.match(/^(\d{4}-\d{2}-\d{2})\s*s\/d\s*(\d{4}-\d{2}-\d{2})$/i);
+    if (isoRange) {
+      startDate = isoRange[1];
+      endDate = isoRange[2];
+    } else if (/^\d{4}-\d{2}-\d{2}$/.test(dateCell)) {
+      startDate = dateCell;
+    } else if (dateCell && dateCell !== '-') {
+      dateLabel = dateCell;
+    }
+
+    const reasonIc = String(row[6] || '').trim() || '-';
+    const col7 = String(row[7] || '').trim();
+    const reasonOoc = type === 'izin' && col7 && col7 !== '-' ? col7 : undefined;
+    const location = type === 'dinas_luar' && col7 && col7 !== '-' ? col7 : undefined;
+    const notes = String(row[8] || '').trim() || undefined;
+    const rawDiscordUser = String(row[9] || '').trim();
+    const discordUsername =
+      rawDiscordUser && rawDiscordUser !== '-' ? rawDiscordUser.replace(/^@+/, '') : '';
+
+    const rawStatus = String(row[10] || '').trim().toUpperCase();
+    const status: 'approved' | 'rejected' | 'pending' = rawStatus.includes('SETUJU')
+      ? 'approved'
+      : rawStatus.includes('TOLAK')
+      ? 'rejected'
+      : 'pending';
+
+    const decisionBy = String(row[11] || '').trim() || undefined;
+    const decisionAt = String(row[12] || '').trim() || undefined;
+    const decisionNote = String(row[13] || '').trim() || null;
+    const discordMessageId = String(row[14] || '').trim() || null;
+    const submittedAt = String(row[15] || '').trim() || '';
+
+    out.push({
+      id,
+      type,
+      source,
+      employeeName,
+      jobTitle,
+      startDate,
+      endDate,
+      dateLabel,
+      reasonIc,
+      reasonOoc,
+      location,
+      notes,
+      discordUserId: '',
+      discordUsername,
+      discordDisplayName: discordUsername || employeeName,
+      discordMessageId,
+      status,
+      decisionBy,
+      decisionAt,
+      decisionNote,
+      submittedAt,
+    });
+  }
+  return out;
+}
+
+function parseDateCell(dateCell: string): {
+  startDate: string;
+  endDate?: string;
+  dateLabel?: string;
+} {
+  let startDate = '';
+  let endDate: string | undefined;
+  let dateLabel: string | undefined;
+  const isoRange = dateCell.match(/^(\d{4}-\d{2}-\d{2})\s*s\/d\s*(\d{4}-\d{2}-\d{2})$/i);
+  if (isoRange) {
+    startDate = isoRange[1];
+    endDate = isoRange[2];
+  } else if (/^\d{4}-\d{2}-\d{2}$/.test(dateCell)) {
+    startDate = dateCell;
+  } else if (dateCell && dateCell !== '-') {
+    dateLabel = dateCell;
+  }
+  return { startDate, endDate, dateLabel };
+}
+
+function parseSplitLeaveTabRows(
+  rows: string[][],
+  type: 'izin' | 'dinas_luar'
+): LeaveRequestRecord[] {
+  if (!Array.isArray(rows) || rows.length <= 1) return [];
+  const out: LeaveRequestRecord[] = [];
+  for (let i = 1; i < rows.length; i++) {
+    const row = rows[i];
+    if (!Array.isArray(row)) continue;
+    const id = String(row[0] || '').trim();
+    const employeeName = String(row[2] || '').trim();
+    if (!id || !employeeName) continue;
+
+    const rawSource = String(row[1] || '').trim().toUpperCase();
+    const source: 'web' | 'discord' = rawSource === 'DISCORD' ? 'discord' : 'web';
+    const jobTitle = String(row[3] || '').trim() || '-';
+    const { startDate, endDate, dateLabel } = parseDateCell(String(row[4] || '').trim());
+
+    const col5 = String(row[5] || '').trim();
+    const col6 = String(row[6] || '').trim();
+    const reasonIc = type === 'izin' ? col5 || '-' : col6 || '-';
+    const reasonOoc = type === 'izin' && col6 && col6 !== '-' ? col6 : undefined;
+    const location = type === 'dinas_luar' && col5 && col5 !== '-' ? col5 : undefined;
+    const notes = String(row[7] || '').trim() || undefined;
+    const rawDiscordUser = String(row[8] || '').trim();
+    const discordUsername =
+      rawDiscordUser && rawDiscordUser !== '-' ? rawDiscordUser.replace(/^@+/, '') : '';
+
+    const rawStatus = String(row[9] || '').trim().toUpperCase();
+    const status: 'approved' | 'rejected' | 'pending' = rawStatus.includes('SETUJU')
+      ? 'approved'
+      : rawStatus.includes('TOLAK')
+      ? 'rejected'
+      : 'pending';
+
+    const decisionBy = String(row[10] || '').trim() || undefined;
+    const decisionAt = String(row[11] || '').trim() || undefined;
+    const decisionNote = String(row[12] || '').trim() || null;
+    const discordMessageId = String(row[13] || '').trim() || null;
+    const submittedAt = String(row[14] || '').trim() || '';
+
+    out.push({
+      id,
+      type,
+      source,
+      employeeName,
+      jobTitle,
+      startDate,
+      endDate,
+      dateLabel,
+      reasonIc,
+      reasonOoc,
+      location,
+      notes,
+      discordUserId: '',
+      discordUsername,
+      discordDisplayName: discordUsername || employeeName,
+      discordMessageId,
+      status,
+      decisionBy,
+      decisionAt,
+      decisionNote,
+      submittedAt,
+    });
+  }
+  return out;
+}
+
 export async function listLeaveRequests(
   headerScriptUrl?: string,
   bypassCache = false
@@ -1419,7 +1621,70 @@ export async function listLeaveRequests(
     return [];
   }
   const snap = await fetchSheetSnapshot(resolved.scriptUrl, bypassCache);
-  return parseLeaveRequestsJson(snap.settings?.[LEAVE_REQUESTS_SETTING_KEY]);
+  const fromJson = parseLeaveRequestsJson(snap.settings?.[LEAVE_REQUESTS_SETTING_KEY]);
+  const fromSuratIzin = parseSplitLeaveTabRows(snap.suratIzinRows, 'izin');
+  const fromDinasLuar = parseSplitLeaveTabRows(snap.dinasLuarRows, 'dinas_luar');
+  const fromLegacy = parseIzinRowsToLeaveRequests(snap.izinRows);
+
+  const fromTabs = [...fromSuratIzin, ...fromDinasLuar];
+  const primaryRows = fromTabs.length > 0 ? fromTabs : fromLegacy;
+
+  if (primaryRows.length === 0) return fromJson;
+
+  // Merge: JSON provides rich metadata (avatars, channel IDs, exact ISO dates),
+  // while the Surat_Izin & Dinas_Luar tabs act as the unlimited database source of truth.
+  const jsonById = new Map<string, LeaveRequestRecord>();
+  const jsonByMsgId = new Map<string, LeaveRequestRecord>();
+  for (const j of fromJson) {
+    jsonById.set(j.id, j);
+    if (j.discordMessageId) jsonByMsgId.set(j.discordMessageId, j);
+  }
+
+  const merged: LeaveRequestRecord[] = [];
+  const seenIds = new Set<string>();
+  const seenMsgIds = new Set<string>();
+
+  for (const row of primaryRows) {
+    if (seenIds.has(row.id)) continue;
+    if (row.discordMessageId && seenMsgIds.has(row.discordMessageId)) continue;
+    const rich =
+      jsonById.get(row.id) ?? (row.discordMessageId ? jsonByMsgId.get(row.discordMessageId) : undefined);
+    const combined: LeaveRequestRecord = rich
+      ? {
+          ...rich,
+          status: row.status,
+          decisionBy: row.decisionBy ?? rich.decisionBy,
+          decisionAt: row.decisionAt ?? rich.decisionAt,
+          decisionNote: row.decisionNote ?? rich.decisionNote,
+          dateLabel: rich.dateLabel || row.dateLabel,
+          startDate: rich.startDate || row.startDate,
+          endDate: rich.endDate || row.endDate,
+          notes: row.notes ?? rich.notes,
+        }
+      : row;
+    merged.push(combined);
+    seenIds.add(combined.id);
+    if (combined.discordMessageId) seenMsgIds.add(combined.discordMessageId);
+  }
+
+  // Include any legacy rows not yet migrated into Surat_Izin / Dinas_Luar
+  if (fromTabs.length > 0 && fromLegacy.length > 0) {
+    for (const old of fromLegacy) {
+      if (seenIds.has(old.id)) continue;
+      if (old.discordMessageId && seenMsgIds.has(old.discordMessageId)) continue;
+      merged.push(old);
+      seenIds.add(old.id);
+      if (old.discordMessageId) seenMsgIds.add(old.discordMessageId);
+    }
+  }
+
+  for (const j of fromJson) {
+    if (seenIds.has(j.id)) continue;
+    if (j.discordMessageId && seenMsgIds.has(j.discordMessageId)) continue;
+    merged.push(j);
+  }
+
+  return merged.sort((a, b) => (b.submittedAt || '').localeCompare(a.submittedAt || ''));
 }
 
 function serializeBoundedLeaveRequests(records: LeaveRequestRecord[]): string {
@@ -1446,23 +1711,46 @@ function formatLeaveDateCell(rec: LeaveRequestRecord): string {
   return rec.startDate || '-';
 }
 
-export function leaveRequestToSheetRow(rec: LeaveRequestRecord): string[] {
+function formatStatusLabel(status: LeaveRequestRecord['status']): string {
+  return status === 'approved'
+    ? 'DISETUJUI'
+    : status === 'rejected'
+    ? 'DITOLAK'
+    : 'MENUNGGU';
+}
+
+export function suratIzinToSheetRow(rec: LeaveRequestRecord): string[] {
   return [
     rec.id,
-    rec.type === 'izin' ? 'IZIN' : 'DINAS LUAR',
     rec.source === 'discord' ? 'DISCORD' : 'WEB',
     rec.employeeName || '-',
     rec.jobTitle || '-',
     formatLeaveDateCell(rec),
     rec.reasonIc || '-',
-    rec.type === 'izin' ? rec.reasonOoc || '-' : rec.location || '-',
+    rec.reasonOoc || '-',
     rec.notes || '',
     rec.discordUsername ? `@${rec.discordUsername}` : '-',
-    rec.status === 'approved'
-      ? 'DISETUJUI'
-      : rec.status === 'rejected'
-      ? 'DITOLAK'
-      : 'MENUNGGU',
+    formatStatusLabel(rec.status),
+    rec.decisionBy || '',
+    rec.decisionAt || '',
+    rec.decisionNote || '',
+    rec.discordMessageId || '',
+    rec.submittedAt || '',
+  ];
+}
+
+export function dinasLuarToSheetRow(rec: LeaveRequestRecord): string[] {
+  return [
+    rec.id,
+    rec.source === 'discord' ? 'DISCORD' : 'WEB',
+    rec.employeeName || '-',
+    rec.jobTitle || '-',
+    formatLeaveDateCell(rec),
+    rec.location || '-',
+    rec.reasonIc || '-',
+    rec.notes || '',
+    rec.discordUsername ? `@${rec.discordUsername}` : '-',
+    formatStatusLabel(rec.status),
     rec.decisionBy || '',
     rec.decisionAt || '',
     rec.decisionNote || '',
@@ -1478,6 +1766,8 @@ export async function syncAllLeaveRequestsToSheet(
   saved: boolean;
   tabSynced: boolean;
   count: number;
+  suratIzinCount?: number;
+  dinasLuarCount?: number;
   tabWarning?: string;
 }> {
   const resolved = resolveSheetScriptConnection(headerScriptUrl);
@@ -1492,6 +1782,12 @@ export async function syncAllLeaveRequestsToSheet(
   const sorted = [...records].sort((a, b) =>
     (b.submittedAt || '').localeCompare(a.submittedAt || '')
   );
+  const suratIzinRows = sorted
+    .filter((r) => r.type === 'izin')
+    .map(suratIzinToSheetRow);
+  const dinasLuarRows = sorted
+    .filter((r) => r.type === 'dinas_luar')
+    .map(dinasLuarToSheetRow);
 
   // Always update Pengaturan JSON backup first (works on older Apps Script versions too)
   await callSheetAction(resolved.scriptUrl, {
@@ -1500,24 +1796,44 @@ export async function syncAllLeaveRequestsToSheet(
     value: serializeBoundedLeaveRequests(sorted),
   });
 
-  // Also write every record cleanly to the dedicated Izin_Dinas_Luar tab
+  // Write cleanly to the two separate database tabs: Surat_Izin and Dinas_Luar
   try {
-    await callSheetAction(resolved.scriptUrl, {
+    const tabRes = await callSheetAction(resolved.scriptUrl, {
       action: 'replaceLeaveRequests',
-      rows: sorted.map(leaveRequestToSheetRow),
+      suratIzinRows,
+      dinasLuarRows,
     });
-    return { saved: true, tabSynced: true, count: sorted.length };
+    if (tabRes.snapshot && !tabRes.snapshot.supportsSplitLeaveTabs) {
+      return {
+        saved: true,
+        tabSynced: false,
+        count: sorted.length,
+        suratIzinCount: suratIzinRows.length,
+        dinasLuarCount: dinasLuarRows.length,
+        tabWarning:
+          'Data sudah tersimpan di tab Pengaturan (leave_requests_json), namun Apps Script Anda masih versi lama. Buka Script Code.gs → salin → tempel di Ekstensi → Apps Script → Simpan → Terapkan → Kelola deployment → Edit (ikon pensil) → Versi: "Versi baru" → Terapkan, lalu klik Sinkron lagi.',
+      };
+    }
+    return {
+      saved: true,
+      tabSynced: true,
+      count: sorted.length,
+      suratIzinCount: suratIzinRows.length,
+      dinasLuarCount: dinasLuarRows.length,
+    };
   } catch (err) {
     return {
       saved: true,
       tabSynced: false,
       count: sorted.length,
+      suratIzinCount: suratIzinRows.length,
+      dinasLuarCount: dinasLuarRows.length,
       tabWarning:
         err instanceof Error && err.message.includes('Aksi tidak dikenal')
-          ? 'Data tersimpan ke cadangan Pengaturan. Perbarui & Deploy ulang Apps Script dari tab Database Google Sheet agar tab khusus "Izin_Dinas_Luar" otomatis terbuat.'
+          ? 'Data sudah tersimpan sementara di tab Pengaturan (leave_requests_json), TETAPI tab "Surat_Izin" dan "Dinas_Luar" belum terbuat karena Apps Script di Google Sheet Anda masih versi lama. Buka Database Google Sheet → Script Code.gs → salin kode → tempel di Ekstensi → Apps Script → Simpan → Terapkan → Kelola deployment → Edit (ikon pensil) → Versi: "Versi baru" → Terapkan, lalu klik Sinkron lagi.'
           : err instanceof Error
           ? err.message
-          : 'Gagal menulis ke tab Izin_Dinas_Luar.',
+          : 'Gagal menulis ke tab Surat_Izin & Dinas_Luar.',
     };
   }
 }
@@ -1537,10 +1853,14 @@ export async function saveLeaveRequestRecord(
     key: LEAVE_REQUESTS_SETTING_KEY,
     value: serializeBoundedLeaveRequests(next),
   });
-  // Best-effort sync to dedicated Izin_Dinas_Luar tab (does not fail if Apps Script not yet upgraded)
+  // Sync directly to the matching separate tab (Surat_Izin or Dinas_Luar)
   await callSheetAction(resolved.scriptUrl, {
     action: 'upsertLeaveRequest',
-    row: leaveRequestToSheetRow(record),
+    targetTab: record.type === 'dinas_luar' ? 'Dinas_Luar' : 'Surat_Izin',
+    row:
+      record.type === 'dinas_luar'
+        ? dinasLuarToSheetRow(record)
+        : suratIzinToSheetRow(record),
   }).catch(() => {});
   return { saved: true, records: next };
 }
@@ -1576,10 +1896,14 @@ export async function updateLeaveRequestDecisionRecord(
     key: LEAVE_REQUESTS_SETTING_KEY,
     value: serializeBoundedLeaveRequests(next),
   });
-  // Best-effort sync to dedicated Izin_Dinas_Luar tab
+  // Sync directly to the matching separate tab (Surat_Izin or Dinas_Luar)
   await callSheetAction(scriptUrl, {
     action: 'upsertLeaveRequest',
-    row: leaveRequestToSheetRow(updated),
+    targetTab: updated.type === 'dinas_luar' ? 'Dinas_Luar' : 'Surat_Izin',
+    row:
+      updated.type === 'dinas_luar'
+        ? dinasLuarToSheetRow(updated)
+        : suratIzinToSheetRow(updated),
   }).catch(() => {});
   return updated;
 }

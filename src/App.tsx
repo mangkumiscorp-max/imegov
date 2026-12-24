@@ -835,6 +835,8 @@ function PortalShell() {
       ok?: boolean;
       tabSynced?: boolean;
       count?: number;
+      suratIzinCount?: number;
+      dinasLuarCount?: number;
       tabWarning?: string;
       error?: string;
     }>('/api/hr/leave-requests/sync-to-sheet', {
@@ -851,6 +853,8 @@ function PortalShell() {
       ok: Boolean(res.json.ok),
       tabSynced: res.json.tabSynced,
       count: res.json.count,
+      suratIzinCount: res.json.suratIzinCount,
+      dinasLuarCount: res.json.dinasLuarCount,
       tabWarning: res.json.tabWarning,
       error: res.json.error,
     };
@@ -1081,28 +1085,38 @@ function PortalShell() {
     ]);
   };
 
-  const handlePushReplaceAllToSheet = async () => {
-    if (!isAdminSession) return;
+  const handlePushReplaceAllToSheet = async (): Promise<{
+    warning?: string;
+    supportsSplitLeaveTabs?: boolean;
+  }> => {
+    if (!isAdminSession) return {};
     setSheetSyncing(true);
     try {
       const headers = getAuthHeaders(true);
-      const res = await safeFetchJson<{ ok?: boolean; error?: string }>(
-        '/api/admin/replace-all-sheet',
-        {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            employees,
-            attendanceLogs,
-            assessments,
-            hrAccounts,
-          }),
-        }
-      );
+      const res = await safeFetchJson<{
+        ok?: boolean;
+        error?: string;
+        warning?: string;
+        supportsSplitLeaveTabs?: boolean;
+      }>('/api/admin/replace-all-sheet', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          employees,
+          attendanceLogs,
+          assessments,
+          hrAccounts,
+          leaveRequests,
+        }),
+      });
       if (!res.ok) {
         throw new Error(res.json?.error || 'Gagal menulis ulang Google Sheet.');
       }
       await loadWorkspaceData(false, true);
+      return {
+        warning: res.json?.warning,
+        supportsSplitLeaveTabs: res.json?.supportsSplitLeaveTabs,
+      };
     } finally {
       setSheetSyncing(false);
     }
@@ -2972,8 +2986,10 @@ function PortalShell() {
                   attendanceLogs={attendanceLogs}
                   assessments={assessments}
                   hrAccounts={hrAccounts}
+                  leaveRequests={leaveRequests}
                   syncing={sheetSyncing}
                   hasEnvAdminPasscode={authStatus.hasEnvAdminPasscode}
+                  onSyncLeaveRequestsToSheet={handleSyncLeaveRequestsToSheet}
                   onConnectScriptUrl={handleConnectScriptUrl}
                   onDisconnectScriptUrl={handleDisconnectScriptUrl}
                   onRefreshFromSheet={handleRefreshFromSheet}

@@ -546,6 +546,7 @@ async function startServer() {
   });
 
   // HR/Admin Leave & Dinas Luar Request Review & Approval (Live Discord Channel Sync + Google Sheet)
+  const autoLeaveSyncTimestamps = new Map<string, number>();
   app.get('/api/hr/leave-requests', requireAuth, async (req: AuthRequest, res) => {
     try {
       const headerUrl = extractSheetScriptUrlHeader(req.headers);
@@ -569,6 +570,7 @@ async function startServer() {
 
       let discordSynced = false;
       let missingMessageContentCount = 0;
+      let hasNewDiscordChanges = false;
       const syncWarnings: string[] = [];
       let botUsername: string | undefined;
       let botInviteUrl: string | undefined =
@@ -627,12 +629,14 @@ async function startServer() {
               if (existing.status === 'pending' && msg.reactionStatus !== 'pending') {
                 existing.status = msg.reactionStatus;
                 existing.discordSyncMode = 'reaction';
+                hasNewDiscordChanges = true;
               }
               if (!existing.discordChannelId && msg.channelId) {
                 existing.discordChannelId = msg.channelId;
               }
               if (!existing.dateLabel && msg.dateLabel && msg.dateLabel !== '-') {
                 existing.dateLabel = msg.dateLabel;
+                hasNewDiscordChanges = true;
               }
               continue;
             }
@@ -663,6 +667,7 @@ async function startServer() {
             };
             mergedList.push(synthetic);
             mergedByMessageId.set(msg.messageId, synthetic);
+            hasNewDiscordChanges = true;
           }
         }
       }
@@ -670,6 +675,19 @@ async function startServer() {
       mergedList.sort((a, b) =>
         (b.submittedAt || '').localeCompare(a.submittedAt || '')
       );
+
+      // Auto-persist new Discord Surat Izin & Dinas Luar records to Google Sheet (throttled)
+      if (hasNewDiscordChanges && mergedList.length > 0) {
+        const now = Date.now();
+        const key = headerUrl || '__default__';
+        const lastAutoSync = autoLeaveSyncTimestamps.get(key) || 0;
+        if (now - lastAutoSync > 20_000) {
+          autoLeaveSyncTimestamps.set(key, now);
+          void syncAllLeaveRequestsToSheet(mergedList, headerUrl).catch((err) => {
+            console.warn('Auto-sync leave requests to Google Sheet failed:', err);
+          });
+        }
+      }
 
       res.json({
         leaveRequests: mergedList,
@@ -1517,18 +1535,35 @@ async function startServer() {
         attendanceLogs?: AttendanceRecord[];
         assessments?: SavedAssessmentSession[];
         hrAccounts?: HrAccountCredential[];
+        leaveRequests?: LeaveRequestRecord[];
       };
-      await replaceAllSheetData(
+      const existingLeave = await listLeaveRequests(req.sheetScriptUrlHeader, true).catch(() => []);
+      const clientLeave = Array.isArray(body?.leaveRequests) ? body.leaveRequests : [];
+      const mergedLeaveMap = new Map<string, LeaveRequestRecord>();
+      for (const r of existingLeave) mergedLeaveMap.set(r.id, r);
+      for (const r of clientLeave) {
+        if (r && typeof r.id === 'string') mergedLeaveMap.set(r.id, r);
+      }
+      const mergedLeave = Array.from(mergedLeaveMap.values());
+
+      const snap = await replaceAllSheetData(
         {
           employees: Array.isArray(body?.employees) ? body.employees : [],
           attendanceLogs: Array.isArray(body?.attendanceLogs) ? body.attendanceLogs : [],
           assessments: Array.isArray(body?.assessments) ? body.assessments : [],
           hrAccounts: Array.isArray(body?.hrAccounts) ? body.hrAccounts : [],
+          leaveRequests: mergedLeave,
         },
         req.sheetScriptUrlHeader
       );
       broadcastChange('all');
-      res.json({ ok: true });
+      res.json({
+        ok: true,
+        supportsSplitLeaveTabs: snap.supportsSplitLeaveTabs,
+        warning: snap.supportsSplitLeaveTabs
+          ? undefined
+          : 'Pegawai, Absensi, Asesmen, dan Akun HR berhasil disinkronkan. Namun tab "Surat_Izin" dan "Dinas_Luar" belum terbuat karena Apps Script di Google Sheet Anda masih versi lama. Salin Script Code.gs terbaru → tempel di Ekstensi → Apps Script → Simpan → Terapkan → Kelola deployment → Edit (ikon pensil) → pilih "Versi baru" → Terapkan.',
+      });
     } catch (error) {
       handleRouteError(res, error, 'Gagal menyinkronkan ulang seluruh data ke Google Sheet.');
     }

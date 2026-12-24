@@ -27,7 +27,10 @@ import {
   TAB_ABSENSI,
   TAB_AKUN_HR,
   TAB_ASESMEN,
+  TAB_DINAS_LUAR,
   TAB_PEGAWAI,
+  TAB_PENGATURAN,
+  TAB_SURAT_IZIN,
 } from '../services/sheetScriptClient';
 import { SavedAssessmentSession } from './AssessmentView';
 import {
@@ -40,6 +43,7 @@ import {
   DepartmentId,
   EmployeeRecord,
   HrAccountCredential,
+  LeaveRequestRecord,
   WorkspaceSheetConfig,
 } from '../types/hr';
 
@@ -52,12 +56,25 @@ interface GoogleSheetsDatabaseViewProps {
   attendanceLogs: AttendanceRecord[];
   assessments: SavedAssessmentSession[];
   hrAccounts: HrAccountCredential[];
+  leaveRequests: LeaveRequestRecord[];
   syncing: boolean;
+  onSyncLeaveRequestsToSheet?: () => Promise<{
+    ok: boolean;
+    tabSynced?: boolean;
+    count?: number;
+    suratIzinCount?: number;
+    dinasLuarCount?: number;
+    tabWarning?: string;
+    error?: string;
+  }>;
   hasEnvAdminPasscode: boolean;
   onConnectScriptUrl: (scriptUrl: string) => Promise<void>;
   onDisconnectScriptUrl: () => Promise<void>;
   onRefreshFromSheet: () => Promise<void>;
-  onPushReplaceAllToSheet: () => Promise<void>;
+  onPushReplaceAllToSheet: () => Promise<{
+    warning?: string;
+    supportsSplitLeaveTabs?: boolean;
+  } | void>;
   onToggleAutoPull: (enabled: boolean) => Promise<void>;
   onSaveInlineEmployee: (updated: EmployeeRecord) => Promise<void>;
   onCreateHrAccount: (payload: {
@@ -90,7 +107,9 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
   attendanceLogs,
   assessments,
   hrAccounts,
+  leaveRequests,
   syncing,
+  onSyncLeaveRequestsToSheet,
   hasEnvAdminPasscode,
   onConnectScriptUrl,
   onDisconnectScriptUrl,
@@ -106,8 +125,18 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
   onResetAllSessions,
 }) => {
   const [activeSheetTab, setActiveSheetTab] = useState<
-    'pegawai' | 'absensi' | 'asesmen' | 'akun_hr'
+    'pegawai' | 'absensi' | 'asesmen' | 'surat_izin' | 'dinas_luar' | 'akun_hr' | 'pengaturan'
   >('pegawai');
+  const [syncingLeaveTab, setSyncingLeaveTab] = useState(false);
+
+  const suratIzinList = useMemo(
+    () => leaveRequests.filter((lr) => lr.type === 'izin'),
+    [leaveRequests]
+  );
+  const dinasLuarList = useMemo(
+    () => leaveRequests.filter((lr) => lr.type === 'dinas_luar'),
+    [leaveRequests]
+  );
   const [editingRowId, setEditingRowId] = useState<string | null>(null);
   const [draftEmployee, setDraftEmployee] = useState<EmployeeRecord | null>(null);
   const [savingRow, setSavingRow] = useState(false);
@@ -461,6 +490,15 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                   Tarik Terbaru
                 </button>
 
+                <button
+                  type="button"
+                  onClick={() => setShowScriptCode((prev) => !prev)}
+                  className="min-h-[42px] inline-flex items-center gap-1.5 px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#1E2530] font-mono text-[11px] font-bold uppercase tracking-wider text-[#111113] dark:text-[#F3F1EC] hover:bg-[#111113] hover:text-white dark:hover:bg-[#3B4659] cursor-pointer"
+                >
+                  <Code2 className="w-3.5 h-3.5" />
+                  {showScriptCode ? 'Tutup Script' : 'Script Code.gs'}
+                </button>
+
                 {connectorSource !== 'env' && (
                   <button
                     type="button"
@@ -506,6 +544,41 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                     className="min-h-[38px] px-3 py-1.5 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#161B22] font-display uppercase tracking-wider text-[11px] font-bold text-[#111113] dark:text-[#F3F1EC] cursor-pointer"
                   >
                     Batal
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {workspaceConfig.supportsSplitLeaveTabs === false && (
+              <div className="p-3.5 bg-[#fff7ed] dark:bg-amber-950/40 border-2 border-[#d35400] dark:border-amber-600 text-xs space-y-2">
+                <div className="font-bold text-[#d35400] dark:text-[#fb923c]">
+                  Apps Script Google Sheet Masih Versi Lama — Tab Surat_Izin &amp; Dinas_Luar Belum Aktif
+                </div>
+                <p className="text-[#111113]/85 dark:text-[#F3F1EC]/85 leading-relaxed">
+                  Saat ini data Surat Izin &amp; Dinas Luar baru tersimpan sementara di tab <strong>Pengaturan</strong> (baris <code className="font-mono">leave_requests_json</code>). Untuk memunculkan tab terpisah <strong>Surat_Izin</strong> dan <strong>Dinas_Luar</strong>:
+                </p>
+                <ol className="list-decimal pl-4 space-y-1 text-[#111113]/85 dark:text-[#F3F1EC]/85">
+                  <li>Klik <strong>Salin Script Terbaru</strong> di bawah, lalu buka Google Sheet Anda → <strong>Ekstensi → Apps Script</strong>.</li>
+                  <li>Hapus semua kode lama, <strong>Tempel</strong> kode baru, lalu tekan <strong>Simpan (Ctrl+S)</strong>.</li>
+                  <li>Klik <strong>Terapkan → Kelola deployment → ikon pensil (Edit) → Versi: &ldquo;Versi baru&rdquo; → Terapkan</strong> (agar link <code className="font-mono">/exec</code> tetap sama).</li>
+                  <li>Kembali ke sini lalu klik <strong>Sinkron Surat Izin &amp; Dinas Luar</strong>.</li>
+                </ol>
+                <div className="flex flex-wrap gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={handleCopyScript}
+                    className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#d35400] text-white font-mono text-[10px] font-bold uppercase tracking-wider hover:bg-[#111113] cursor-pointer"
+                  >
+                    {copiedScript ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    {copiedScript ? 'Script Terbaru Tersalin!' : 'Salin Script Terbaru (Code.gs)'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowScriptCode(true)}
+                    className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#161B22] font-mono text-[10px] font-bold uppercase tracking-wider text-[#111113] dark:text-[#F3F1EC] cursor-pointer"
+                  >
+                    <Code2 className="w-3.5 h-3.5" />
+                    Lihat Kode Script
                   </button>
                 </div>
               </div>
@@ -604,7 +677,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                   Langkah 2 · Tempel Link Web App (/exec) di Sini
                 </div>
                 <p className="text-[#111113]/75 dark:text-[#F3F1EC]/75 leading-relaxed">
-                  Tidak perlu login akun Google di website ini. Cukup tempel link Web App dari Langkah 1, lalu sistem akan otomatis membuat 5 tab database (<code className="font-mono">{TAB_PEGAWAI}</code>, <code className="font-mono">{TAB_ABSENSI}</code>, <code className="font-mono">{TAB_ASESMEN}</code>, <code className="font-mono">{TAB_AKUN_HR}</code>, <code className="font-mono">Pengaturan</code>).
+                  Tidak perlu login akun Google di website ini. Cukup tempel link Web App dari Langkah 1, lalu sistem akan otomatis membuat 7 tab database (<code className="font-mono">{TAB_PEGAWAI}</code>, <code className="font-mono">{TAB_ABSENSI}</code>, <code className="font-mono">{TAB_ASESMEN}</code>, <code className="font-mono">{TAB_SURAT_IZIN}</code>, <code className="font-mono">{TAB_DINAS_LUAR}</code>, <code className="font-mono">{TAB_AKUN_HR}</code>, <code className="font-mono">{TAB_PENGATURAN}</code>).
                 </p>
                 <div>
                   <label className="block v1-label mb-1">
@@ -1160,6 +1233,28 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
             </button>
             <button
               type="button"
+              onClick={() => setActiveSheetTab('surat_izin')}
+              className={`min-h-[44px] sm:min-h-[38px] px-3 py-1.5 font-mono text-[11px] font-bold uppercase tracking-wider border cursor-pointer ${
+                activeSheetTab === 'surat_izin'
+                  ? 'bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white border-[#111113] dark:border-[#ea6c1f]'
+                  : 'bg-white dark:bg-[#1E2530] text-[#111113] dark:text-[#F3F1EC] border-[#111113] dark:border-[#3B4659] hover:bg-[#F8F7F4] dark:hover:bg-[#0D1117]'
+              }`}
+            >
+              Tab: {TAB_SURAT_IZIN} ({suratIzinList.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveSheetTab('dinas_luar')}
+              className={`min-h-[44px] sm:min-h-[38px] px-3 py-1.5 font-mono text-[11px] font-bold uppercase tracking-wider border cursor-pointer ${
+                activeSheetTab === 'dinas_luar'
+                  ? 'bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white border-[#111113] dark:border-[#ea6c1f]'
+                  : 'bg-white dark:bg-[#1E2530] text-[#111113] dark:text-[#F3F1EC] border-[#111113] dark:border-[#3B4659] hover:bg-[#F8F7F4] dark:hover:bg-[#0D1117]'
+              }`}
+            >
+              Tab: {TAB_DINAS_LUAR} ({dinasLuarList.length})
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveSheetTab('akun_hr')}
               className={`min-h-[44px] sm:min-h-[38px] px-3 py-1.5 font-mono text-[11px] font-bold uppercase tracking-wider border cursor-pointer ${
                 activeSheetTab === 'akun_hr'
@@ -1169,18 +1264,66 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
             >
               Tab: {TAB_AKUN_HR} ({hrAccounts.length})
             </button>
+            <button
+              type="button"
+              onClick={() => setActiveSheetTab('pengaturan')}
+              className={`min-h-[44px] sm:min-h-[38px] px-3 py-1.5 font-mono text-[11px] font-bold uppercase tracking-wider border cursor-pointer ${
+                activeSheetTab === 'pengaturan'
+                  ? 'bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white border-[#111113] dark:border-[#ea6c1f]'
+                  : 'bg-white dark:bg-[#1E2530] text-[#111113] dark:text-[#F3F1EC] border-[#111113] dark:border-[#3B4659] hover:bg-[#F8F7F4] dark:hover:bg-[#0D1117]'
+              }`}
+            >
+              Tab: {TAB_PENGATURAN}
+            </button>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {sheetConnected && onSyncLeaveRequestsToSheet && (
+              <button
+                type="button"
+                disabled={syncingLeaveTab || syncing}
+                onClick={async () => {
+                  setConnectError(null);
+                  setConnectNotice(null);
+                  setSyncingLeaveTab(true);
+                  try {
+                    const res = await onSyncLeaveRequestsToSheet();
+                    if (!res.ok) {
+                      setConnectError(res.error || 'Gagal menyinkronkan Surat Izin & Dinas Luar ke Google Sheet.');
+                    } else if (res.tabWarning) {
+                      setConnectError(res.tabWarning);
+                    } else {
+                      setConnectNotice(
+                        `Berhasil! ${res.suratIzinCount ?? 0} data tersimpan ke tab ${TAB_SURAT_IZIN} dan ${res.dinasLuarCount ?? 0} data tersimpan ke tab ${TAB_DINAS_LUAR} di Google Sheet.`
+                      );
+                    }
+                  } catch (err) {
+                    setConnectError(
+                      err instanceof Error ? err.message : 'Gagal menyinkronkan Surat Izin & Dinas Luar.'
+                    );
+                  } finally {
+                    setSyncingLeaveTab(false);
+                  }
+                }}
+                className="min-h-[36px] px-3 py-1 border border-[#d35400] bg-[#fff7ed] dark:bg-amber-950/40 font-mono text-[10px] font-bold uppercase tracking-wider text-[#d35400] dark:text-[#fb923c] hover:bg-[#d35400] hover:text-white cursor-pointer disabled:opacity-50"
+              >
+                {syncingLeaveTab ? 'Menyimpan...' : 'Sinkron Surat Izin & Dinas Luar'}
+              </button>
+            )}
             {sheetConnected && (
               <button
                 type="button"
                 disabled={syncing}
                 onClick={async () => {
                   setConnectError(null);
+                  setConnectNotice(null);
                   try {
-                    await onPushReplaceAllToSheet();
-                    setConnectNotice('Seluruh tabel berhasil disinkronkan ulang ke Google Sheet.');
+                    const result = await onPushReplaceAllToSheet();
+                    if (result && result.warning) {
+                      setConnectError(result.warning);
+                    } else {
+                      setConnectNotice('Seluruh 7 tab database (termasuk Surat_Izin & Dinas_Luar terpisah) berhasil disinkronkan ulang ke Google Sheet.');
+                    }
                   } catch (err) {
                     setConnectError(
                       err instanceof Error ? err.message : 'Gagal menulis ulang Google Sheet.'
@@ -1189,7 +1332,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                 }}
                 className="min-h-[36px] px-3 py-1 border border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#1E2530] font-mono text-[10px] font-bold uppercase tracking-wider text-[#111113] dark:text-[#F3F1EC] hover:bg-[#111113] hover:text-white cursor-pointer disabled:opacity-50"
               >
-                Tulis Ulang Header &amp; Data Sheet
+                Tulis Ulang Semua Tab Sheet
               </button>
             )}
           </div>
@@ -1542,6 +1685,205 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                 )}
               </tbody>
             </table>
+          </div>
+        )}
+
+        {activeSheetTab === 'surat_izin' && (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b-2 border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#1E2530] font-mono text-[10px] font-bold uppercase tracking-[0.12em] text-[#111113]/75 dark:text-[#F3F1EC]/75">
+                  <th className="py-2.5 px-3">Sumber</th>
+                  <th className="py-2.5 px-3">Nama Pegawai</th>
+                  <th className="py-2.5 px-3">Jabatan</th>
+                  <th className="py-2.5 px-3">Tanggal / Periode</th>
+                  <th className="py-2.5 px-3">Alasan IC</th>
+                  <th className="py-2.5 px-3">Alasan OOC</th>
+                  <th className="py-2.5 px-3">Discord</th>
+                  <th className="py-2.5 px-3 text-center">Status</th>
+                  <th className="py-2.5 px-3">Diputuskan Oleh</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#111113]/20 dark:divide-[#3B4659]">
+                {suratIzinList.length === 0 ? (
+                  <tr>
+                    <td colSpan={9} className="py-8 text-center text-[#111113]/60 dark:text-[#F3F1EC]/60">
+                      Belum ada data pada tab {TAB_SURAT_IZIN}.
+                    </td>
+                  </tr>
+                ) : (
+                  suratIzinList.map((lr) => (
+                    <tr key={lr.id} className="hover:bg-[#F8F7F4]/70 dark:hover:bg-[#1E2530]/60">
+                      <td className="py-2 px-3 font-mono uppercase text-[10px] text-[#111113]/70 dark:text-[#F3F1EC]/70 whitespace-nowrap">
+                        {lr.source === 'discord' ? 'DISCORD' : 'WEB'}
+                      </td>
+                      <td className="py-2 px-3 font-semibold text-[#111113] dark:text-[#F3F1EC] whitespace-nowrap">
+                        {lr.employeeName}
+                      </td>
+                      <td className="py-2 px-3 text-[#111113]/80 dark:text-[#F3F1EC]/80">
+                        {lr.jobTitle || '-'}
+                      </td>
+                      <td className="py-2 px-3 font-mono whitespace-nowrap text-[#111113] dark:text-[#F3F1EC]">
+                        {lr.dateLabel && lr.dateLabel !== '-'
+                          ? lr.dateLabel
+                          : lr.startDate && lr.endDate && lr.endDate !== lr.startDate
+                          ? `${lr.startDate} s/d ${lr.endDate}`
+                          : lr.startDate || '-'}
+                      </td>
+                      <td className="py-2 px-3 text-[#111113]/85 dark:text-[#F3F1EC]/85 max-w-[220px]">
+                        {lr.reasonIc || '-'}
+                      </td>
+                      <td className="py-2 px-3 text-[#111113]/85 dark:text-[#F3F1EC]/85 max-w-[200px]">
+                        {lr.reasonOoc || '-'}
+                      </td>
+                      <td className="py-2 px-3 font-mono text-[11px] text-[#111113]/70 dark:text-[#F3F1EC]/70 whitespace-nowrap">
+                        {lr.discordUsername ? `@${lr.discordUsername}` : '-'}
+                      </td>
+                      <td className="py-2 px-3 text-center whitespace-nowrap">
+                        <span
+                          className={`inline-block px-2 py-0.5 border font-mono text-[10px] font-bold ${
+                            lr.status === 'approved'
+                              ? 'border-[#15803d] bg-emerald-50 dark:bg-emerald-950/50 text-[#15803d] dark:text-emerald-300'
+                              : lr.status === 'rejected'
+                              ? 'border-[#b91c1c] bg-red-50 dark:bg-red-950/50 text-[#b91c1c] dark:text-red-300'
+                              : 'border-[#d35400] bg-[#fff7ed] dark:bg-amber-950/50 text-[#d35400] dark:text-amber-300'
+                          }`}
+                        >
+                          {lr.status === 'approved'
+                            ? 'DISETUJUI'
+                            : lr.status === 'rejected'
+                            ? 'DITOLAK'
+                            : 'MENUNGGU'}
+                        </span>
+                      </td>
+                      <td className="py-2 px-3 font-mono text-[11px] text-[#111113]/75 dark:text-[#F3F1EC]/75 whitespace-nowrap">
+                        {lr.decisionBy || '-'}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {activeSheetTab === 'dinas_luar' && (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b-2 border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#1E2530] font-mono text-[10px] font-bold uppercase tracking-[0.12em] text-[#111113]/75 dark:text-[#F3F1EC]/75">
+                  <th className="py-2.5 px-3">Sumber</th>
+                  <th className="py-2.5 px-3">Nama Pegawai</th>
+                  <th className="py-2.5 px-3">Tanggal / Periode</th>
+                  <th className="py-2.5 px-3">Tujuan Lokasi</th>
+                  <th className="py-2.5 px-3">Tujuan Kunjungan</th>
+                  <th className="py-2.5 px-3">Discord</th>
+                  <th className="py-2.5 px-3 text-center">Status</th>
+                  <th className="py-2.5 px-3">Diputuskan Oleh</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#111113]/20 dark:divide-[#3B4659]">
+                {dinasLuarList.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="py-8 text-center text-[#111113]/60 dark:text-[#F3F1EC]/60">
+                      Belum ada data pada tab {TAB_DINAS_LUAR}.
+                    </td>
+                  </tr>
+                ) : (
+                  dinasLuarList.map((lr) => (
+                    <tr key={lr.id} className="hover:bg-[#F8F7F4]/70 dark:hover:bg-[#1E2530]/60">
+                      <td className="py-2 px-3 font-mono uppercase text-[10px] text-[#111113]/70 dark:text-[#F3F1EC]/70 whitespace-nowrap">
+                        {lr.source === 'discord' ? 'DISCORD' : 'WEB'}
+                      </td>
+                      <td className="py-2 px-3 font-semibold text-[#111113] dark:text-[#F3F1EC]">
+                        {lr.employeeName}
+                      </td>
+                      <td className="py-2 px-3 font-mono whitespace-nowrap text-[#111113] dark:text-[#F3F1EC]">
+                        {lr.dateLabel && lr.dateLabel !== '-'
+                          ? lr.dateLabel
+                          : lr.startDate && lr.endDate && lr.endDate !== lr.startDate
+                          ? `${lr.startDate} s/d ${lr.endDate}`
+                          : lr.startDate || '-'}
+                      </td>
+                      <td className="py-2 px-3 text-[#111113]/85 dark:text-[#F3F1EC]/85 max-w-[180px]">
+                        {lr.location || '-'}
+                      </td>
+                      <td className="py-2 px-3 text-[#111113]/85 dark:text-[#F3F1EC]/85 max-w-[260px]">
+                        {lr.reasonIc || '-'}
+                      </td>
+                      <td className="py-2 px-3 font-mono text-[11px] text-[#111113]/70 dark:text-[#F3F1EC]/70 whitespace-nowrap">
+                        {lr.discordUsername ? `@${lr.discordUsername}` : '-'}
+                      </td>
+                      <td className="py-2 px-3 text-center whitespace-nowrap">
+                        <span
+                          className={`inline-block px-2 py-0.5 border font-mono text-[10px] font-bold ${
+                            lr.status === 'approved'
+                              ? 'border-[#15803d] bg-emerald-50 dark:bg-emerald-950/50 text-[#15803d] dark:text-emerald-300'
+                              : lr.status === 'rejected'
+                              ? 'border-[#b91c1c] bg-red-50 dark:bg-red-950/50 text-[#b91c1c] dark:text-red-300'
+                              : 'border-[#d35400] bg-[#fff7ed] dark:bg-amber-950/50 text-[#d35400] dark:text-amber-300'
+                          }`}
+                        >
+                          {lr.status === 'approved'
+                            ? 'DISETUJUI'
+                            : lr.status === 'rejected'
+                            ? 'DITOLAK'
+                            : 'MENUNGGU'}
+                        </span>
+                      </td>
+                      <td className="py-2 px-3 font-mono text-[11px] text-[#111113]/75 dark:text-[#F3F1EC]/75 whitespace-nowrap">
+                        {lr.decisionBy || '-'}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {activeSheetTab === 'pengaturan' && (
+          <div className="p-4 sm:p-5 space-y-3 text-xs">
+            <div className="font-mono text-[11px] font-bold uppercase tracking-wider text-[#111113]/70 dark:text-[#F3F1EC]/70">
+              Ringkasan Penyimpanan Pengaturan &amp; Bank Soal di Tab {TAB_PENGATURAN}
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="p-3 border border-[#111113]/25 dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#0D1117]">
+                <div className="font-mono text-[10px] uppercase text-[#111113]/60 dark:text-[#F3F1EC]/60">
+                  Auto-Refresh
+                </div>
+                <div className="font-mono font-bold mt-0.5">
+                  {workspaceConfig?.autoPullEnabled ? 'AKTIF' : 'NONAKTIF'}
+                </div>
+              </div>
+              <div className="p-3 border border-[#111113]/25 dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#0D1117]">
+                <div className="font-mono text-[10px] uppercase text-[#111113]/60 dark:text-[#F3F1EC]/60">
+                  Bank Soal &amp; DISC
+                </div>
+                <div className="font-mono font-bold mt-0.5">
+                  Tersimpan di Google Sheet
+                </div>
+              </div>
+              <div className="p-3 border border-[#111113]/25 dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#0D1117]">
+                <div className="font-mono text-[10px] uppercase text-[#111113]/60 dark:text-[#F3F1EC]/60">
+                  Cadangan Izin &amp; Dinas
+                </div>
+                <div className="font-mono font-bold mt-0.5">
+                  {leaveRequests.length} data tersinkron
+                </div>
+              </div>
+              <div className="p-3 border border-[#111113]/25 dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#0D1117]">
+                <div className="font-mono text-[10px] uppercase text-[#111113]/60 dark:text-[#F3F1EC]/60">
+                  Total Tab Database
+                </div>
+                <div className="font-mono font-bold mt-0.5 text-[#15803d] dark:text-emerald-400">
+                  7 Tab Terpisah
+                </div>
+              </div>
+            </div>
+            <p className="text-[#111113]/75 dark:text-[#F3F1EC]/75 leading-relaxed">
+              Seluruh data portal tersimpan di Google Sheet Anda dalam 7 tab terpisah: <strong>{TAB_PEGAWAI}</strong>, <strong>{TAB_ABSENSI}</strong>, <strong>{TAB_ASESMEN}</strong>, <strong>{TAB_SURAT_IZIN}</strong>, <strong>{TAB_DINAS_LUAR}</strong>, <strong>{TAB_AKUN_HR}</strong>, dan <strong>{TAB_PENGATURAN}</strong> (termasuk Bank Soal Kompetensi, Blok DISC, sesi keamanan, dan pengaturan sinkronisasi).
+            </p>
           </div>
         )}
 

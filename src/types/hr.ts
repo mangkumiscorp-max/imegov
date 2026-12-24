@@ -238,6 +238,7 @@ export interface WorkspaceSheetConfig {
   scriptUrl?: string;
   source?: 'env' | 'server' | 'client' | 'none';
   autoPullEnabled: boolean;
+  supportsSplitLeaveTabs?: boolean;
   lastSyncedAt: string;
   ownerUid: string;
   createdAt?: unknown;

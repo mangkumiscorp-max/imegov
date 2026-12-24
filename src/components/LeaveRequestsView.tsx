@@ -196,7 +196,7 @@ export const LeaveRequestsView: React.FC<LeaveRequestsViewProps> = ({
       } else {
         setBanner({
           type: 'success',
-          message: `Berhasil! Seluruh ${res.count ?? 0} data Surat Izin & Dinas Luar (Web & Discord) tersimpan ke tab "Izin_Dinas_Luar" di Google Sheet.`,
+          message: `Berhasil! Seluruh ${res.count ?? 0} data (Web & Discord) tersimpan ke tab "Surat_Izin" dan "Dinas_Luar" di Google Sheet.`,
         });
       }
     } catch (err) {

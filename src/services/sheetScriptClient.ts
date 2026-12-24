@@ -27,6 +27,9 @@ export const TAB_ABSENSI = 'Absensi_Harian';
 export const TAB_ASESMEN = 'Asesmen_DISC';
 export const TAB_AKUN_HR = 'Akun_HR';
 export const TAB_PENGATURAN = 'Pengaturan';
+export const TAB_SURAT_IZIN = 'Surat_Izin';
+export const TAB_DINAS_LUAR = 'Dinas_Luar';
+export const TAB_IZIN_DINAS = 'Izin_Dinas_Luar';
 
 export interface SpreadsheetInfo {
   spreadsheetId: string;
@@ -41,6 +44,9 @@ export interface LiveSheetSnapshot {
   absensiRows: string[][];
   asesmenRows: string[][];
   akunRows: string[][];
+  suratIzinRows?: string[][];
+  dinasLuarRows?: string[][];
+  izinRows?: string[][];
   settings?: Record<string, string>;
   fetchedAt: string;
 }
@@ -112,6 +118,61 @@ export const AKUN_HR_HEADERS = [
   'Hash Password (scrypt)',
   'Status Aktif (YA/TIDAK)',
   'Terakhir Diubah',
+];
+
+export const SURAT_IZIN_HEADERS = [
+  'ID Pengajuan',
+  'Sumber',
+  'Nama Pegawai',
+  'Jabatan',
+  'Tanggal / Periode',
+  'Alasan IC',
+  'Alasan OOC',
+  'Catatan',
+  'Akun Discord',
+  'Status',
+  'Diputuskan Oleh',
+  'Waktu Keputusan',
+  'Catatan Keputusan',
+  'ID Pesan Discord',
+  'Waktu Kirim (ISO)',
+];
+
+export const DINAS_LUAR_HEADERS = [
+  'ID Pengajuan',
+  'Sumber',
+  'Nama Pegawai',
+  'Jabatan',
+  'Tanggal / Periode',
+  'Tujuan Lokasi',
+  'Tujuan Kunjungan',
+  'Catatan',
+  'Akun Discord',
+  'Status',
+  'Diputuskan Oleh',
+  'Waktu Keputusan',
+  'Catatan Keputusan',
+  'ID Pesan Discord',
+  'Waktu Kirim (ISO)',
+];
+
+export const IZIN_DINAS_HEADERS = [
+  'ID Pengajuan',
+  'Jenis',
+  'Sumber',
+  'Nama Pegawai',
+  'Jabatan',
+  'Tanggal / Periode',
+  'Alasan IC / Tujuan Kunjungan',
+  'Alasan OOC / Tujuan Lokasi',
+  'Catatan',
+  'Akun Discord',
+  'Status',
+  'Diputuskan Oleh',
+  'Waktu Keputusan',
+  'Catatan Keputusan',
+  'ID Pesan Discord',
+  'Waktu Kirim (ISO)',
 ];
 
 const VALID_RANKS = new Set<string>(RANKS.map((r) => r.id));

@@ -21,7 +21,9 @@ var TAB_ABSENSI = 'Absensi_Harian';
 var TAB_ASESMEN = 'Asesmen_DISC';
 var TAB_AKUN_HR = 'Akun_HR';
 var TAB_PENGATURAN = 'Pengaturan';
-var TAB_IZIN_DINAS = 'Izin_Dinas_Luar';
+var TAB_SURAT_IZIN = 'Surat_Izin';
+var TAB_DINAS_LUAR = 'Dinas_Luar';
+var TAB_LEGACY_IZIN_DINAS = 'Izin_Dinas_Luar';
 
 var HEADERS = {
   Pegawai: [
@@ -94,15 +96,31 @@ var HEADERS = {
     'Nilai',
     'Diperbarui'
   ],
-  Izin_Dinas_Luar: [
+  Surat_Izin: [
     'ID Pengajuan',
-    'Jenis',
     'Sumber',
     'Nama Pegawai',
     'Jabatan',
     'Tanggal / Periode',
-    'Alasan IC / Tujuan Kunjungan',
-    'Alasan OOC / Tujuan Lokasi',
+    'Alasan IC',
+    'Alasan OOC',
+    'Catatan',
+    'Akun Discord',
+    'Status',
+    'Diputuskan Oleh',
+    'Waktu Keputusan',
+    'Catatan Keputusan',
+    'ID Pesan Discord',
+    'Waktu Kirim (ISO)'
+  ],
+  Dinas_Luar: [
+    'ID Pengajuan',
+    'Sumber',
+    'Nama Pegawai',
+    'Jabatan',
+    'Tanggal / Periode',
+    'Tujuan Lokasi',
+    'Tujuan Kunjungan',
     'Catatan',
     'Akun Discord',
     'Status',
@@ -140,7 +158,8 @@ function ensureWorkbookTabs_(ss) {
   ensureTab_(ss, TAB_ABSENSI, HEADERS.Absensi_Harian);
   ensureTab_(ss, TAB_ASESMEN, HEADERS.Asesmen_DISC);
   ensureTab_(ss, TAB_AKUN_HR, HEADERS.Akun_HR);
-  ensureTab_(ss, TAB_IZIN_DINAS, HEADERS.Izin_Dinas_Luar);
+  ensureTab_(ss, TAB_SURAT_IZIN, HEADERS.Surat_Izin);
+  ensureTab_(ss, TAB_DINAS_LUAR, HEADERS.Dinas_Luar);
   var settingsSheet = ensureTab_(ss, TAB_PENGATURAN, HEADERS.Pengaturan);
   var settingsMap = readSettingsMap_(settingsSheet);
   if (!settingsMap.session_epoch) {
@@ -215,7 +234,9 @@ function buildSnapshot_(ss) {
   var asesmenSheet = ss.getSheetByName(TAB_ASESMEN);
   var akunSheet = ss.getSheetByName(TAB_AKUN_HR);
   var settingSheet = ss.getSheetByName(TAB_PENGATURAN);
-  var izinSheet = ss.getSheetByName(TAB_IZIN_DINAS);
+  var suratIzinSheet = ss.getSheetByName(TAB_SURAT_IZIN);
+  var dinasLuarSheet = ss.getSheetByName(TAB_DINAS_LUAR);
+  var legacyIzinSheet = ss.getSheetByName(TAB_LEGACY_IZIN_DINAS);
 
   return {
     ok: true,
@@ -226,7 +247,9 @@ function buildSnapshot_(ss) {
     absensiRows: readSheetRows_(absensiSheet),
     asesmenRows: readSheetRows_(asesmenSheet),
     akunRows: readSheetRows_(akunSheet),
-    izinRows: izinSheet ? readSheetRows_(izinSheet) : [],
+    suratIzinRows: suratIzinSheet ? readSheetRows_(suratIzinSheet) : [],
+    dinasLuarRows: dinasLuarSheet ? readSheetRows_(dinasLuarSheet) : [],
+    izinRows: legacyIzinSheet ? readSheetRows_(legacyIzinSheet) : [],
     settings: readSettingsMap_(settingSheet),
     fetchedAt: new Date().toISOString()
   };
@@ -561,55 +584,72 @@ function doPost(e) {
 
     if (action === 'upsertLeaveRequest') {
       var lrRow = payload.row;
-      if (!Array.isArray(lrRow) || lrRow.length < 16) {
+      if (!Array.isArray(lrRow) || lrRow.length < 15) {
         return jsonOut_({ ok: false, statusCode: 400, error: 'Data izin/dinas luar tidak valid.' });
       }
-      var lrSheet = ensureTab_(ss, TAB_IZIN_DINAS, HEADERS.Izin_Dinas_Luar);
+      var targetTab = payload.targetTab === TAB_DINAS_LUAR ? TAB_DINAS_LUAR : TAB_SURAT_IZIN;
+      var targetHdr = targetTab === TAB_DINAS_LUAR ? HEADERS.Dinas_Luar : HEADERS.Surat_Izin;
+      var lrSheet = ensureTab_(ss, targetTab, targetHdr);
       var lrId = String(lrRow[0] || '').trim();
-      var lrMsgId = String(lrRow[14] || '').trim();
+      var lrMsgId = String(lrRow[13] || '').trim();
       var lrRows = readSheetRows_(lrSheet);
       var lrMatchIdx = -1;
       for (var li = 1; li < lrRows.length; li++) {
         var rId = String(lrRows[li][0] || '').trim();
-        var rMsg = String(lrRows[li][14] || '').trim();
+        var rMsg = String(lrRows[li][13] || '').trim();
         if (rId === lrId || (lrMsgId && rMsg === lrMsgId)) {
           lrMatchIdx = li + 1;
           break;
         }
       }
       if (lrMatchIdx !== -1) {
-        writeTextRow_(lrSheet, lrMatchIdx, lrRow);
+        writeTextRow_(lrSheet, lrMatchIdx, lrRow.slice(0, targetHdr.length));
       } else {
         lrSheet.insertRowAfter(1);
-        writeTextRow_(lrSheet, 2, lrRow);
+        writeTextRow_(lrSheet, 2, lrRow.slice(0, targetHdr.length));
       }
-      return jsonOut_({ ok: true, snapshot: buildSnapshot_(ss) });
+      return jsonOut_({ ok: true, targetTab: targetTab, snapshot: buildSnapshot_(ss) });
     }
 
     if (action === 'replaceLeaveRequests') {
-      var lrList = Array.isArray(payload.rows) ? payload.rows : [];
-      var lrSheetAll = ensureTab_(ss, TAB_IZIN_DINAS, HEADERS.Izin_Dinas_Luar);
-      lrSheetAll.clearContents();
-      var lrValues = [HEADERS.Izin_Dinas_Luar];
-      for (var lj = 0; lj < lrList.length; lj++) {
-        var lrItem = lrList[lj];
-        if (!Array.isArray(lrItem)) continue;
-        var lrPad = [];
-        for (var lc = 0; lc < HEADERS.Izin_Dinas_Luar.length; lc++) {
-          var lCell = lrItem[lc];
-          lrPad.push(lCell === null || lCell === undefined ? '' : String(lCell));
+      var writeOneTable_ = function(tabName, header, rowList) {
+        var sh = ensureTab_(ss, tabName, header);
+        sh.clearContents();
+        var values = [header];
+        for (var j = 0; j < rowList.length; j++) {
+          var item = rowList[j];
+          if (!Array.isArray(item)) continue;
+          var pad = [];
+          for (var c = 0; c < header.length; c++) {
+            var cell = item[c];
+            pad.push(cell === null || cell === undefined ? '' : String(cell));
+          }
+          values.push(pad);
         }
-        lrValues.push(lrPad);
+        var rg = sh.getRange(1, 1, values.length, header.length);
+        rg.setNumberFormat('@');
+        rg.setValues(values);
+        var hd = sh.getRange(1, 1, 1, header.length);
+        hd.setFontWeight('bold');
+        hd.setBackground('#111113');
+        hd.setFontColor('#F8F7F4');
+        sh.setFrozenRows(1);
+      };
+
+      var izinArr = Array.isArray(payload.suratIzinRows) ? payload.suratIzinRows : null;
+      var dinasArr = Array.isArray(payload.dinasLuarRows) ? payload.dinasLuarRows : null;
+      var totalCount = 0;
+
+      if (izinArr !== null) {
+        writeOneTable_(TAB_SURAT_IZIN, HEADERS.Surat_Izin, izinArr);
+        totalCount += izinArr.length;
       }
-      var lrRange = lrSheetAll.getRange(1, 1, lrValues.length, HEADERS.Izin_Dinas_Luar.length);
-      lrRange.setNumberFormat('@');
-      lrRange.setValues(lrValues);
-      var lrHdr = lrSheetAll.getRange(1, 1, 1, HEADERS.Izin_Dinas_Luar.length);
-      lrHdr.setFontWeight('bold');
-      lrHdr.setBackground('#111113');
-      lrHdr.setFontColor('#F8F7F4');
-      lrSheetAll.setFrozenRows(1);
-      return jsonOut_({ ok: true, count: lrList.length, snapshot: buildSnapshot_(ss) });
+      if (dinasArr !== null) {
+        writeOneTable_(TAB_DINAS_LUAR, HEADERS.Dinas_Luar, dinasArr);
+        totalCount += dinasArr.length;
+      }
+
+      return jsonOut_({ ok: true, count: totalCount, snapshot: buildSnapshot_(ss) });
     }
 
     if (action === 'rotateSessionEpoch') {
@@ -627,6 +667,8 @@ function doPost(e) {
         { name: TAB_PEGAWAI, header: HEADERS.Pegawai, rows: payload.pegawaiRows },
         { name: TAB_ABSENSI, header: HEADERS.Absensi_Harian, rows: payload.absensiRows },
         { name: TAB_ASESMEN, header: HEADERS.Asesmen_DISC, rows: payload.asesmenRows },
+        { name: TAB_SURAT_IZIN, header: HEADERS.Surat_Izin, rows: payload.suratIzinRows },
+        { name: TAB_DINAS_LUAR, header: HEADERS.Dinas_Luar, rows: payload.dinasLuarRows },
         { name: TAB_AKUN_HR, header: HEADERS.Akun_HR, rows: payload.akunRows }
       ];
       for (var t = 0; t < tables.length; t++) {
