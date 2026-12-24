@@ -229,7 +229,7 @@ export const CareerMappingView: React.FC<CareerMappingViewProps> = ({
               <GitBranch className="w-4 h-4 text-[#d35400] dark:text-[#fb923c] shrink-0" />
             </div>
             <div className="divide-y divide-[#111113]/15 dark:divide-[#3B4659] max-h-80 overflow-y-auto">
-              {[...RANKS].reverse().map((r) => {
+              {RANKS.map((r) => {
                 const isCurrent = r.id === currentRank.id;
                 const isNext = readiness.nextRank?.id === r.id;
                 const isPassed = r.level > currentRank.level;

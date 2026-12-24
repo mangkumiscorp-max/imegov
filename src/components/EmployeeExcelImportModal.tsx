@@ -716,7 +716,7 @@ export const EmployeeExcelImportModal: React.FC<EmployeeExcelImportModalProps> =
                                     : 'border-[#111113]/40 dark:border-[#3B4659]'
                                 }`}
                               >
-                                {[...RANKS].reverse().map((r) => (
+                                {RANKS.map((r) => (
                                   <option key={r.id} value={r.id}>
                                     {r.title}
                                   </option>

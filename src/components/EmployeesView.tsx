@@ -11,7 +11,13 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { DEPARTMENTS, DEPARTMENT_MAP, RANKS, RANK_MAP } from '../data/handbookData';
+import {
+  compareEmployeesByHierarchy,
+  DEPARTMENTS,
+  DEPARTMENT_MAP,
+  RANKS,
+  RANK_MAP,
+} from '../data/handbookData';
 import {
   AttendanceRecord,
   DepartmentId,
@@ -74,6 +80,7 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
   const [search, setSearch] = useState('');
   const [deptFilter, setDeptFilter] = useState<string>('all');
   const [rankFilter, setRankFilter] = useState<string>('all');
+  const [sortMode, setSortMode] = useState<'division_rank' | 'rank_global'>('division_rank');
 
   const [showAddModal, setShowAddModal] = useState(false);
   const [showExcelImportModal, setShowExcelImportModal] = useState(false);
@@ -100,24 +107,26 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
 
   const filteredEmployees = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return employees.filter((emp) => {
-      if (deptFilter === 'none') {
-        if (emp.departmentId !== null) return false;
-      } else if (deptFilter !== 'all' && emp.departmentId !== deptFilter) {
-        return false;
-      }
-      if (rankFilter !== 'all' && emp.rankId !== rankFilter) return false;
-      if (
-        q &&
-        !emp.fullName.toLowerCase().includes(q) &&
-        !emp.nip.toLowerCase().includes(q) &&
-        !(emp.citizenId || '').toLowerCase().includes(q)
-      ) {
-        return false;
-      }
-      return true;
-    });
-  }, [employees, search, deptFilter, rankFilter]);
+    return employees
+      .filter((emp) => {
+        if (deptFilter === 'none') {
+          if (emp.departmentId !== null) return false;
+        } else if (deptFilter !== 'all' && emp.departmentId !== deptFilter) {
+          return false;
+        }
+        if (rankFilter !== 'all' && emp.rankId !== rankFilter) return false;
+        if (
+          q &&
+          !emp.fullName.toLowerCase().includes(q) &&
+          !emp.nip.toLowerCase().includes(q) &&
+          !(emp.citizenId || '').toLowerCase().includes(q)
+        ) {
+          return false;
+        }
+        return true;
+      })
+      .sort((a, b) => compareEmployeesByHierarchy(a, b, sortMode));
+  }, [employees, search, deptFilter, rankFilter, sortMode]);
 
   const handleGovIdExtracted = (ocr: GovIdOcrPayload) => {
     if (ocr.fullName) setNewName(ocr.fullName);
@@ -307,7 +316,7 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
         <>
           {/* Filter & Action Toolbar */}
           <div className="bg-white dark:bg-[#161B22] border-2 border-[#111113] dark:border-[#3B4659] shadow-[6px_6px_0px_#111113] dark:shadow-[6px_6px_0px_#000000] p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 flex-1">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 flex-1">
           <div className="relative">
             <Search className="w-4 h-4 text-[#111113]/50 dark:text-[#F3F1EC]/50 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
@@ -325,12 +334,12 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
             className="w-full min-h-[44px] px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-xs text-[#111113] dark:text-[#F3F1EC]"
           >
             <option value="all">Semua Divisi (7)</option>
-            <option value="none">Tanpa Divisi (Kosong)</option>
             {DEPARTMENTS.map((d) => (
               <option key={d.id} value={d.id}>
                 {d.shortName}
               </option>
             ))}
+            <option value="none">General / Tanpa Divisi</option>
           </select>
 
           <select
@@ -344,6 +353,17 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
                 {r.title}
               </option>
             ))}
+          </select>
+
+          <select
+            value={sortMode}
+            onChange={(e) =>
+              setSortMode(e.target.value as 'division_rank' | 'rank_global')
+            }
+            className="w-full min-h-[44px] px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-xs text-[#111113] dark:text-[#F3F1EC]"
+          >
+            <option value="division_rank">Urut: Divisi &amp; Jabatan</option>
+            <option value="rank_global">Urut: Jabatan Tertinggi</option>
           </select>
         </div>
 
@@ -694,7 +714,7 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
                   onChange={(e) => setNewRankId(e.target.value as RankId)}
                   className="w-full min-h-[44px] p-2.5 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] text-sm text-[#111113] dark:text-[#F3F1EC]"
                 >
-                  {[...RANKS].reverse().map((r) => (
+                  {RANKS.map((r) => (
                     <option key={r.id} value={r.id}>
                       {r.title}
                     </option>
@@ -858,7 +878,7 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
                   }
                   className="w-full min-h-[44px] p-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] text-xs text-[#111113] dark:text-[#F3F1EC]"
                 >
-                  {[...RANKS].reverse().map((r) => (
+                  {RANKS.map((r) => (
                     <option key={r.id} value={r.id}>
                       {r.title}
                     </option>

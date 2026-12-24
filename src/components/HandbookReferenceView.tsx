@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { Calculator, Radio, ShieldAlert, Shirt } from 'lucide-react';
+import { Calculator, Loader2, Presentation, Radio, ShieldAlert, Shirt } from 'lucide-react';
 import { DEPARTMENTS, RANKS, RANK_MAP, SOP_REFERENCE } from '../data/handbookData';
 import { RankId } from '../types/hr';
+import { generateAndDownloadPortalPpt } from '../utils/generatePresentationPpt';
 
 type RefTab = 'ranks' | 'departments' | 'sop' | 'resign';
 
@@ -12,6 +13,8 @@ export const HandbookReferenceView: React.FC = () => {
   const [calcRankId, setCalcRankId] = useState<RankId>('staff_office');
   const [tenureMonths, setTenureMonths] = useState<number>(3);
   const [baseSalary, setBaseSalary] = useState<number>(20000);
+  const [downloadingPpt, setDownloadingPpt] = useState(false);
+  const [pptError, setPptError] = useState<string | null>(null);
 
   const selectedRank = RANK_MAP[calcRankId];
   const isEarlyResign = tenureMonths < 2;
@@ -19,29 +22,59 @@ export const HandbookReferenceView: React.FC = () => {
   const severanceEstimate = completedThreeMonthBlocks * Math.round(baseSalary * 1.5);
   const vehicleEligible = tenureMonths >= 6;
 
+  const handleDownloadPpt = async () => {
+    setPptError(null);
+    setDownloadingPpt(true);
+    try {
+      await generateAndDownloadPortalPpt();
+    } catch (err) {
+      setPptError(err instanceof Error ? err.message : 'Gagal membuat file PPT.');
+    } finally {
+      setDownloadingPpt(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
-      <div className="bg-white dark:bg-[#161B22] border-2 border-[#111113] dark:border-[#3B4659] shadow-[6px_6px_0px_#111113] dark:shadow-[6px_6px_0px_#000000] px-4 sm:px-5 py-3.5 flex flex-wrap items-center gap-2">
-        {[
-          { id: 'ranks', label: '15 Jabatan & Dasi' },
-          { id: 'departments', label: '7 Divisi & DISC Ideal' },
-          { id: 'sop', label: 'SOP Radio, Panic Button & Etika' },
-          { id: 'resign', label: 'Kalkulator Resign & Pesangon (§5.4)' },
-        ].map((item) => (
-          <button
-            key={item.id}
-            type="button"
-            onClick={() => setTab(item.id as RefTab)}
-            className={`min-h-[44px] px-3.5 py-2 font-mono text-[11px] font-bold uppercase tracking-wider border transition-colors cursor-pointer ${
-              tab === item.id
-                ? 'bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white border-[#111113] dark:border-[#ea6c1f]'
-                : 'bg-white dark:bg-[#1E2530] text-[#111113] dark:text-[#F3F1EC] border-[#111113] dark:border-[#3B4659] hover:bg-[#F8F7F4] dark:hover:bg-[#0D1117]'
-            }`}
-          >
-            {item.label}
-          </button>
-        ))}
+      <div className="bg-white dark:bg-[#161B22] border-2 border-[#111113] dark:border-[#3B4659] shadow-[6px_6px_0px_#111113] dark:shadow-[6px_6px_0px_#000000] px-4 sm:px-5 py-3.5 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {[
+            { id: 'ranks', label: '15 Jabatan & Dasi' },
+            { id: 'departments', label: '7 Divisi & DISC Ideal' },
+            { id: 'sop', label: 'SOP Radio, Panic Button & Etika' },
+            { id: 'resign', label: 'Kalkulator Resign & Pesangon (§5.4)' },
+          ].map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setTab(item.id as RefTab)}
+              className={`min-h-[44px] px-3.5 py-2 font-mono text-[11px] font-bold uppercase tracking-wider border transition-colors cursor-pointer ${
+                tab === item.id
+                  ? 'bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white border-[#111113] dark:border-[#ea6c1f]'
+                  : 'bg-white dark:bg-[#1E2530] text-[#111113] dark:text-[#F3F1EC] border-[#111113] dark:border-[#3B4659] hover:bg-[#F8F7F4] dark:hover:bg-[#0D1117]'
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+
+        <button
+          type="button"
+          onClick={handleDownloadPpt}
+          disabled={downloadingPpt}
+          className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 bg-[#d35400] text-white border-2 border-[#111113] dark:border-[#3B4659] font-display uppercase tracking-wider text-xs font-bold hover:bg-[#111113] transition-colors cursor-pointer disabled:opacity-60 shrink-0"
+        >
+          {downloadingPpt ? <Loader2 className="w-4 h-4 animate-spin" /> : <Presentation className="w-4 h-4" />}
+          {downloadingPpt ? 'Menyusun PPT...' : 'Unduh PPT Presentasi (.pptx)'}
+        </button>
       </div>
+
+      {pptError && (
+        <div className="p-3 bg-red-50 dark:bg-red-950/50 border-2 border-[#b91c1c] dark:border-red-700 font-mono text-xs text-[#991b1b] dark:text-red-300">
+          {pptError}
+        </div>
+      )}
 
       {tab === 'ranks' && (
         <div className="bg-white dark:bg-[#161B22] border-2 border-[#111113] dark:border-[#3B4659] shadow-[6px_6px_0px_#111113] dark:shadow-[6px_6px_0px_#000000]">
@@ -276,7 +309,7 @@ export const HandbookReferenceView: React.FC = () => {
                 onChange={(e) => setCalcRankId(e.target.value as RankId)}
                 className="w-full min-h-[44px] px-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-xs text-[#111113] dark:text-[#F3F1EC]"
               >
-                {[...RANKS].reverse().map((r) => (
+                {RANKS.map((r) => (
                   <option key={r.id} value={r.id}>
                     {r.title}
                   </option>

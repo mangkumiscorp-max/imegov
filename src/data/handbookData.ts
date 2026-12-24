@@ -275,100 +275,28 @@ export const RANKS: RankDefinition[] = [
 
 export const DEPARTMENTS: DepartmentDefinition[] = [
   {
-    id: 'public_safety',
-    name: 'Division of Public Safety (DPS)',
-    shortName: 'Public Safety (DPS)',
-    indonesianTitle: 'Divisi Keamanan & Pertahanan Publik',
-    plateCode: 'GOV-PS',
+    id: 'executive_secretary',
+    name: 'Executive Secretary',
+    shortName: 'Executive Secretary',
+    indonesianTitle: 'Sekretariat Eksekutif & Koordinasi Pimpinan',
+    plateCode: 'GOV-ES',
     mandate:
-      'Menjaga pertahanan nasional, melindungi aset dan personel pemerintahan, mengoperasikan Federal Rapid Response Unit, serta mengelola izin senjata dan verifikasi Panic Button.',
+      'Menjadi penghubung resmi antar-departemen dan instansi eksternal, mengelola agenda pimpinan tertinggi, serta menghimpun laporan operasional seluruh Secretary Department.',
     coreDuties: [
-      'Perlindungan aset vital negara, pejabat pemerintahan, serta fasilitas strategis.',
-      'Respon cepat darurat (Federal Rapid Response Unit) dan verifikasi insiden Panic Button (Code RED/YELLOW/GREEN).',
-      'Koordinasi operasional dengan kepolisian/penegak hukum serta penerbitan/pencabutan Weapon License.',
+      'Pengaturan agenda resmi Presiden, Wakil Presiden, dan forum lintas kementerian.',
+      'Konsolidasi laporan operasional dan kinerja dari setiap Secretary Department.',
+      'Penjagaan alur komunikasi protokol eksternal pemerintah dengan pihak luar.',
     ],
     keyCompetencies: [
-      'Ketegasan pengambilan keputusan di bawah tekanan tinggi',
-      'Kepatuhan ketat pada protokol keamanan & rantai komando',
-      'Kesiapsiagaan taktis dan ketelitian verifikasi izin',
+      'Komunikasi eksekutif lintas pemangku kepentingan yang lugas dan diplomatis',
+      'Kemampuan sintesis laporan strategis dan ketepatan waktu tinggi',
+      'Kematangan koordinasi di bawah dinamika pimpinan puncak',
     ],
-    idealDISC: { D: 88, I: 38, S: 42, C: 78 },
-    preferredCodes: ['DC', 'CD', 'D', 'DI'],
+    idealDISC: { D: 76, I: 78, S: 54, C: 76 },
+    preferredCodes: ['DI', 'ID', 'DC', 'IC'],
     discFitRationale:
-      'Profil dominan (D) dan analitis-patuh (C) unggul dalam respon krisis berisiko tinggi, penegakan protokol senjata, dan tindakan cepat yang tetap taat aturan.',
-    primaryPillar: 'etika_disiplin',
-  },
-  {
-    id: 'finance',
-    name: 'Division of Finance',
-    shortName: 'Division of Finance',
-    indonesianTitle: 'Divisi Keuangan, Perbendaharaan & Ekonomi',
-    plateCode: 'GOV-FN',
-    mandate:
-      'Mengelola anggaran internal pemerintah, melaksanakan audit keuangan lintas departemen, menjamin transparansi fiskal, serta mengembangkan pendapatan negara dan investasi.',
-    coreDuties: [
-      'Penyusunan anggaran operasional serta audit laporan keuangan setiap departemen.',
-      'Pengawasan akuntabilitas belanja negara, pajak, ekspor-impor, dan investasi.',
-      'Perumusan program ekonomi produktif guna memperkuat pendapatan daerah.',
-    ],
-    keyCompetencies: [
-      'Akurasi numerik, audit prosedural, dan ketelitian dokumen',
-      'Integritas fiskal serta objektivitas evaluasi angka',
-      'Konsistensi kerja sistematis dan kepatuhan regulasi',
-    ],
-    idealDISC: { D: 45, I: 30, S: 68, C: 94 },
-    preferredCodes: ['C', 'CS', 'SC', 'CD'],
-    discFitRationale:
-      'Profil Conscientiousness (C) tinggi berpasangan dengan Steadiness (S) menjamin ketelitian audit, minim kesalahan data anggaran, dan konsistensi kontrol internal.',
+      'Profil dinamis Dominance (D) dan Influence (I) yang ditopang ketertiban Conscientiousness (C) ideal untuk mengarahkan koordinasi lintas kementerian dan menjaga protokol pimpinan.',
     primaryPillar: 'pemahaman_dasar',
-  },
-  {
-    id: 'civil_affairs',
-    name: 'Division of Civil Affairs (DCA)',
-    shortName: 'Civil Affairs (DCA)',
-    indonesianTitle: 'Divisi Administrasi Kependudukan & Urusan Sipil',
-    plateCode: 'GOV-CA',
-    mandate:
-      'Menyelenggarakan administrasi kependudukan dan layanan dokumen resmi negara (ID Card, SKB, Akta Nikah & Perceraian, SIU, HGB) serta menampung aduan warga.',
-    coreDuties: [
-      'Pelayanan penerbitan dan pembaruan ID Card, Ganti Foto, SKB, Akta Nikah/Perceraian, SIU, dan HGB.',
-      'Pengelolaan loket pelayanan publik, antrean administrasi, dan kanal pengaduan masyarakat.',
-      'Verifikasi keabsahan data sipil sebelum pengesahan dokumen resmi.',
-    ],
-    keyCompetencies: [
-      'Penguasaan SOP layanan dokumen & prosedur verifikasi identitas',
-      'Kesabaran, keramahan profesional, dan ketelitian administratif',
-      'Ketahanan melayani volume warga yang tinggi secara konsisten',
-    ],
-    idealDISC: { D: 34, I: 66, S: 86, C: 80 },
-    preferredCodes: ['SC', 'CS', 'SI', 'IS'],
-    discFitRationale:
-      'Kombinasi Steadiness (S) dan Conscientiousness (C) dengan sentuhan Influence (I) menciptakan pelayanan loket yang ramah, sabar, namun akurat memverifikasi dokumen resmi.',
-    primaryPillar: 'sop_pelayanan',
-  },
-  {
-    id: 'social_affair',
-    name: 'Division of Social Affair',
-    shortName: 'Social Affair',
-    indonesianTitle: 'Divisi Urusan Sosial & Komunikasi Publik',
-    plateCode: 'GOV-SA',
-    mandate:
-      'Mengelola kesejahteraan sosial dan penyaluran bansos, menyelenggarakan acara internal/eksternal pemerintah, mengelola media sosial resmi, serta memediasi aspirasi publik.',
-    coreDuties: [
-      'Perencanaan dan penyaluran bantuan sosial (bansos) serta program kesejahteraan masyarakat.',
-      'Penyelenggaraan acara resmi pemerintah, edukasi publik, dan pengelolaan media sosial.',
-      'Mediasi dialog terbuka maupun demonstrasi masyarakat secara persuasif dan damai.',
-    ],
-    keyCompetencies: [
-      'Komunikasi persuasif, empati sosial, dan kecakapan public speaking',
-      'Koordinasi acara lintas pihak dan manajemen opini publik',
-      'Kemampuan meredam konflik sosial secara diplomatis',
-    ],
-    idealDISC: { D: 48, I: 92, S: 80, C: 42 },
-    preferredCodes: ['IS', 'SI', 'I', 'ID'],
-    discFitRationale:
-      'Profil Influence (I) yang ekspresif dan persuasif didukung Steadiness (S) yang empatik sangat efektif untuk edukasi publik, penyelenggaraan acara, dan mediasi masyarakat.',
-    primaryPillar: 'pengetahuan_divisi',
   },
   {
     id: 'human_resources',
@@ -395,6 +323,102 @@ export const DEPARTMENTS: DepartmentDefinition[] = [
     primaryPillar: 'etika_disiplin',
   },
   {
+    id: 'social_affair',
+    name: 'Division of Social Affair',
+    shortName: 'Social Affair',
+    indonesianTitle: 'Divisi Urusan Sosial & Komunikasi Publik',
+    plateCode: 'GOV-SA',
+    mandate:
+      'Mengelola kesejahteraan sosial dan penyaluran bansos, menyelenggarakan acara internal/eksternal pemerintah, mengelola media sosial resmi, serta memediasi aspirasi publik.',
+    coreDuties: [
+      'Perencanaan dan penyaluran bantuan sosial (bansos) serta program kesejahteraan masyarakat.',
+      'Penyelenggaraan acara resmi pemerintah, edukasi publik, dan pengelolaan media sosial.',
+      'Mediasi dialog terbuka maupun demonstrasi masyarakat secara persuasif dan damai.',
+    ],
+    keyCompetencies: [
+      'Komunikasi persuasif, empati sosial, dan kecakapan public speaking',
+      'Koordinasi acara lintas pihak dan manajemen opini publik',
+      'Kemampuan meredam konflik sosial secara diplomatis',
+    ],
+    idealDISC: { D: 48, I: 92, S: 80, C: 42 },
+    preferredCodes: ['IS', 'SI', 'I', 'ID'],
+    discFitRationale:
+      'Profil Influence (I) yang ekspresif dan persuasif didukung Steadiness (S) yang empatik sangat efektif untuk edukasi publik, penyelenggaraan acara, dan mediasi masyarakat.',
+    primaryPillar: 'pengetahuan_divisi',
+  },
+  {
+    id: 'finance',
+    name: 'Division of Finance',
+    shortName: 'Division of Finance',
+    indonesianTitle: 'Divisi Keuangan, Perbendaharaan & Ekonomi',
+    plateCode: 'GOV-FN',
+    mandate:
+      'Mengelola anggaran internal pemerintah, melaksanakan audit keuangan lintas departemen, menjamin transparansi fiskal, serta mengembangkan pendapatan negara dan investasi.',
+    coreDuties: [
+      'Penyusunan anggaran operasional serta audit laporan keuangan setiap departemen.',
+      'Pengawasan akuntabilitas belanja negara, pajak, ekspor-impor, dan investasi.',
+      'Perumusan program ekonomi produktif guna memperkuat pendapatan daerah.',
+    ],
+    keyCompetencies: [
+      'Akurasi numerik, audit prosedural, dan ketelitian dokumen',
+      'Integritas fiskal serta objektivitas evaluasi angka',
+      'Konsistensi kerja sistematis dan kepatuhan regulasi',
+    ],
+    idealDISC: { D: 45, I: 30, S: 68, C: 94 },
+    preferredCodes: ['C', 'CS', 'SC', 'CD'],
+    discFitRationale:
+      'Profil Conscientiousness (C) tinggi berpasangan dengan Steadiness (S) menjamin ketelitian audit, minim kesalahan data anggaran, dan konsistensi kontrol internal.',
+    primaryPillar: 'pemahaman_dasar',
+  },
+  {
+    id: 'public_safety',
+    name: 'Division of Public Safety (DPS)',
+    shortName: 'Public Safety (DPS)',
+    indonesianTitle: 'Divisi Keamanan & Pertahanan Publik',
+    plateCode: 'GOV-PS',
+    mandate:
+      'Menjaga pertahanan nasional, melindungi aset dan personel pemerintahan, mengoperasikan Federal Rapid Response Unit, serta mengelola izin senjata dan verifikasi Panic Button.',
+    coreDuties: [
+      'Perlindungan aset vital negara, pejabat pemerintahan, serta fasilitas strategis.',
+      'Respon cepat darurat (Federal Rapid Response Unit) dan verifikasi insiden Panic Button (Code RED/YELLOW/GREEN).',
+      'Koordinasi operasional dengan kepolisian/penegak hukum serta penerbitan/pencabutan Weapon License.',
+    ],
+    keyCompetencies: [
+      'Ketegasan pengambilan keputusan di bawah tekanan tinggi',
+      'Kepatuhan ketat pada protokol keamanan & rantai komando',
+      'Kesiapsiagaan taktis dan ketelitian verifikasi izin',
+    ],
+    idealDISC: { D: 88, I: 38, S: 42, C: 78 },
+    preferredCodes: ['DC', 'CD', 'D', 'DI'],
+    discFitRationale:
+      'Profil dominan (D) dan analitis-patuh (C) unggul dalam respon krisis berisiko tinggi, penegakan protokol senjata, dan tindakan cepat yang tetap taat aturan.',
+    primaryPillar: 'etika_disiplin',
+  },
+  {
+    id: 'civil_affairs',
+    name: 'Division of Civil Affairs (DCA)',
+    shortName: 'Civil Affairs (DCA)',
+    indonesianTitle: 'Divisi Administrasi Kependudukan & Urusan Sipil',
+    plateCode: 'GOV-CA',
+    mandate:
+      'Menyelenggarakan administrasi kependudukan dan layanan dokumen resmi negara (ID Card, SKB, Akta Nikah & Perceraian, SIU, HGB) serta menampung aduan warga.',
+    coreDuties: [
+      'Pelayanan penerbitan dan pembaruan ID Card, Ganti Foto, SKB, Akta Nikah/Perceraian, SIU, dan HGB.',
+      'Pengelolaan loket pelayanan publik, antrean administrasi, dan kanal pengaduan masyarakat.',
+      'Verifikasi keabsahan data sipil sebelum pengesahan dokumen resmi.',
+    ],
+    keyCompetencies: [
+      'Penguasaan SOP layanan dokumen & prosedur verifikasi identitas',
+      'Kesabaran, keramahan profesional, dan ketelitian administratif',
+      'Ketahanan melayani volume warga yang tinggi secara konsisten',
+    ],
+    idealDISC: { D: 34, I: 66, S: 86, C: 80 },
+    preferredCodes: ['SC', 'CS', 'SI', 'IS'],
+    discFitRationale:
+      'Kombinasi Steadiness (S) dan Conscientiousness (C) dengan sentuhan Influence (I) menciptakan pelayanan loket yang ramah, sabar, namun akurat memverifikasi dokumen resmi.',
+    primaryPillar: 'sop_pelayanan',
+  },
+  {
     id: 'health_service',
     name: 'Division of Health Service',
     shortName: 'Health Service',
@@ -418,30 +442,6 @@ export const DEPARTMENTS: DepartmentDefinition[] = [
       'Sinergi Conscientiousness (C) yang presisi dalam investigasi/standar K3 dan Steadiness (S) yang tenang dalam pelayanan kesehatan menjamin keandalan regulasi medis.',
     primaryPillar: 'sop_pelayanan',
   },
-  {
-    id: 'executive_secretary',
-    name: 'Executive Secretary',
-    shortName: 'Executive Secretary',
-    indonesianTitle: 'Sekretariat Eksekutif & Koordinasi Pimpinan',
-    plateCode: 'GOV-ES',
-    mandate:
-      'Menjadi penghubung resmi antar-departemen dan instansi eksternal, mengelola agenda pimpinan tertinggi, serta menghimpun laporan operasional seluruh Secretary Department.',
-    coreDuties: [
-      'Pengaturan agenda resmi Presiden, Wakil Presiden, dan forum lintas kementerian.',
-      'Konsolidasi laporan operasional dan kinerja dari setiap Secretary Department.',
-      'Penjagaan alur komunikasi protokol eksternal pemerintah dengan pihak luar.',
-    ],
-    keyCompetencies: [
-      'Komunikasi eksekutif lintas pemangku kepentingan yang lugas dan diplomatis',
-      'Kemampuan sintesis laporan strategis dan ketepatan waktu tinggi',
-      'Kematangan koordinasi di bawah dinamika pimpinan puncak',
-    ],
-    idealDISC: { D: 76, I: 78, S: 54, C: 76 },
-    preferredCodes: ['DI', 'ID', 'DC', 'IC'],
-    discFitRationale:
-      'Profil dinamis Dominance (D) dan Influence (I) yang ditopang ketertiban Conscientiousness (C) ideal untuk mengarahkan koordinasi lintas kementerian dan menjaga protokol pimpinan.',
-    primaryPillar: 'pemahaman_dasar',
-  },
 ];
 
 export const RANK_MAP: Record<RankId, RankDefinition> = RANKS.reduce(
@@ -459,6 +459,47 @@ export const DEPARTMENT_MAP: Record<DepartmentId, DepartmentDefinition> = DEPART
   },
   {} as Record<DepartmentId, DepartmentDefinition>
 );
+
+export const DEPARTMENT_ORDER_INDEX: Record<DepartmentId, number> = DEPARTMENTS.reduce(
+  (acc, dept, idx) => {
+    acc[dept.id] = idx;
+    return acc;
+  },
+  {} as Record<DepartmentId, number>
+);
+
+export function getDepartmentSortOrder(deptId: DepartmentId | null | undefined): number {
+  if (!deptId) return DEPARTMENTS.length;
+  const idx = DEPARTMENT_ORDER_INDEX[deptId];
+  return typeof idx === 'number' ? idx : DEPARTMENTS.length;
+}
+
+export function getRankSortOrder(rankId: RankId | string | undefined): number {
+  if (!rankId) return RANKS.length + 1;
+  const def = RANK_MAP[rankId as RankId];
+  return def ? def.level : RANKS.length + 1;
+}
+
+export function compareEmployeesByHierarchy(
+  a: { rankId: RankId; departmentId: DepartmentId | null; nip: string; fullName: string },
+  b: { rankId: RankId; departmentId: DepartmentId | null; nip: string; fullName: string },
+  mode: 'division_rank' | 'rank_global' = 'division_rank'
+): number {
+  const deptDiff = getDepartmentSortOrder(a.departmentId) - getDepartmentSortOrder(b.departmentId);
+  const rankDiff = getRankSortOrder(a.rankId) - getRankSortOrder(b.rankId);
+
+  if (mode === 'rank_global') {
+    if (rankDiff !== 0) return rankDiff;
+    if (deptDiff !== 0) return deptDiff;
+  } else {
+    if (deptDiff !== 0) return deptDiff;
+    if (rankDiff !== 0) return rankDiff;
+  }
+
+  const nipDiff = (a.nip || '').localeCompare(b.nip || '', undefined, { numeric: true });
+  if (nipDiff !== 0) return nipDiff;
+  return (a.fullName || '').localeCompare(b.fullName || '');
+}
 
 export const SOP_REFERENCE = {
   radioChannels: [

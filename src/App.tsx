@@ -34,6 +34,7 @@ import { SelfAssessmentModal } from './components/SelfAssessmentModal';
 import { TapIdAttendanceView } from './components/TapIdAttendanceView';
 import { WeeklyDutyRecapPanel } from './components/WeeklyDutyRecapPanel';
 import { COMPETENCY_QUESTIONS, DISC_BLOCKS } from './data/assessmentQuestions';
+import { compareEmployeesByHierarchy } from './data/handbookData';
 import {
   AssessmentQuestionBank,
   AttendanceMethod,
@@ -1420,7 +1421,7 @@ function PortalShell() {
     const saved = res.json.employee;
     setEmployees((prev) =>
       [...prev.filter((e) => e.id !== saved.id), saved].sort((a, b) =>
-        a.fullName.localeCompare(b.fullName)
+        compareEmployeesByHierarchy(a, b, 'division_rank')
       )
     );
   };
@@ -1439,7 +1440,11 @@ function PortalShell() {
       throw new Error(res.json?.error || 'Gagal memperbarui data pegawai di Google Sheet.');
     }
     const saved = res.json.employee;
-    setEmployees((prev) => prev.map((e) => (e.id === saved.id ? saved : e)));
+    setEmployees((prev) =>
+      prev
+        .map((e) => (e.id === saved.id ? saved : e))
+        .sort((a, b) => compareEmployeesByHierarchy(a, b, 'division_rank'))
+    );
   };
 
   const handleDeleteEmployee = async (employeeId: string) => {

@@ -1,6 +1,6 @@
 import type { SavedAssessmentSession } from '../components/AssessmentView.tsx';
 import { COMPETENCY_QUESTIONS, DISC_BLOCKS } from '../data/assessmentQuestions.ts';
-import { DEPARTMENTS, RANKS } from '../data/handbookData.ts';
+import { compareEmployeesByHierarchy, DEPARTMENTS, RANKS } from '../data/handbookData.ts';
 import type {
   AssessmentQuestionBank,
   AttendanceMethod,
@@ -728,7 +728,7 @@ export function parsePegawaiRowsToEmployees(
     });
   }
 
-  return imported.sort((a, b) => a.fullName.localeCompare(b.fullName));
+  return imported.sort((a, b) => compareEmployeesByHierarchy(a, b, 'division_rank'));
 }
 
 export function parseAbsensiRowsToAttendance(
