@@ -1067,7 +1067,7 @@ export const handler = async (event: NetlifyEvent) => {
   }
 
   if (method === 'POST' && normalizedPath === '/hr/employees/import') {
-    const authRes = await authenticateAdmin(event.headers);
+    const authRes = await authenticateRequest(event.headers);
     if (authRes.errorResponse) return authRes.errorResponse;
     try {
       const body = parseJsonBody<{ employees?: EmployeeRecord[] }>(event);

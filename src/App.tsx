@@ -1459,6 +1459,30 @@ function PortalShell() {
     setAssessments((prev) => prev.filter((a) => a.employeeId !== employeeId));
   };
 
+  const handleBatchImportEmployees = async (list: EmployeeRecord[]) => {
+    const headers = getAuthHeaders(true);
+    const CHUNK_SIZE = 15;
+    for (let i = 0; i < list.length; i += CHUNK_SIZE) {
+      const chunk = list.slice(i, i + CHUNK_SIZE);
+      const res = await safeFetchJson<{
+        ok?: boolean;
+        importedCount?: number;
+        error?: string;
+      }>('/api/hr/employees/import', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ employees: chunk }),
+      });
+      if (!res.ok || !res.json?.ok) {
+        throw new Error(
+          res.json?.error ||
+            `Gagal mengimpor data pegawai ke Google Sheet (baris ${i + 1}–${i + chunk.length}).`
+        );
+      }
+    }
+    await loadWorkspaceData(false, true);
+  };
+
   const handleSaveAssessment = async (payload: {
     mode: 'existing' | 'new';
     existingEmployeeId?: string;
@@ -2969,6 +2993,8 @@ function PortalShell() {
                   onCreateEmployee={handleCreateEmployee}
                   onUpdateEmployee={handleUpdateEmployee}
                   onDeleteEmployee={handleDeleteEmployee}
+                  onBatchImportEmployees={handleBatchImportEmployees}
+                  authHeaders={getAuthHeaders(false)}
                   onInspectCareer={(id) => {
                     setSelectedCareerEmployeeId(id);
                     setActiveSection('career');

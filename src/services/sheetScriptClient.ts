@@ -261,6 +261,8 @@ export function employeeToSheetRow(emp: EmployeeRecord): string[] {
       ? 1
       : 0;
   const extraJson = JSON.stringify({
+    citizenId: (emp.citizenId || '').trim().toUpperCase().slice(0, 32),
+    employmentStatus: emp.employmentStatus || 'AKTIF',
     discResult: emp.discResult ?? null,
     competencyScores: emp.competencyScores ?? null,
     infractionHistory: Array.isArray(emp.infractionHistory) ? emp.infractionHistory : [],
@@ -621,6 +623,8 @@ export function parsePegawaiRowsToEmployees(
 
     const notes = (row[16] ?? '').slice(0, 1000);
 
+    let extraCitizenId = '';
+    let extraEmploymentStatus: 'AKTIF' | 'NON AKTIF' | undefined;
     let extraDisc: DISCProfileResult | null = null;
     let extraComp: CompetencyScores | null = null;
     let extraInfractions: InfractionItem[] = [];
@@ -631,6 +635,8 @@ export function parsePegawaiRowsToEmployees(
     if (extraRaw.startsWith('{')) {
       try {
         const parsedExtra = JSON.parse(extraRaw) as {
+          citizenId?: string;
+          employmentStatus?: 'AKTIF' | 'NON AKTIF';
           discResult?: DISCProfileResult | null;
           competencyScores?: CompetencyScores | null;
           infractionHistory?: InfractionItem[];
@@ -638,6 +644,19 @@ export function parsePegawaiRowsToEmployees(
           assessmentRetakeAllowed?: boolean;
           lastAssessmentAt?: string | null;
         };
+        if (typeof parsedExtra.citizenId === 'string') {
+          extraCitizenId = parsedExtra.citizenId
+            .trim()
+            .toUpperCase()
+            .replace(/[^A-Z0-9-]/g, '')
+            .slice(0, 32);
+        }
+        if (
+          parsedExtra.employmentStatus === 'AKTIF' ||
+          parsedExtra.employmentStatus === 'NON AKTIF'
+        ) {
+          extraEmploymentStatus = parsedExtra.employmentStatus;
+        }
         if (parsedExtra.discResult && typeof parsedExtra.discResult === 'object') {
           extraDisc = parsedExtra.discResult;
         }
@@ -677,6 +696,8 @@ export function parsePegawaiRowsToEmployees(
     imported.push({
       id: empId,
       nip,
+      citizenId: extraCitizenId,
+      employmentStatus: extraEmploymentStatus ?? 'AKTIF',
       fullName,
       rankId,
       departmentId,

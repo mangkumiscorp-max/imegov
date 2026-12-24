@@ -4,6 +4,7 @@ import {
   Calendar,
   CheckCircle2,
   Edit3,
+  FileSpreadsheet,
   Plus,
   Search,
   Trash2,
@@ -22,6 +23,7 @@ import {
   RankId,
   SPStatus,
 } from '../types/hr';
+import { EmployeeExcelImportModal } from './EmployeeExcelImportModal';
 import { GovIdOcrPayload, GovIdUploadScanner } from './GovIdUploadScanner';
 import { LeaveAttendanceReviewPanel } from './LeaveAttendanceReviewPanel';
 import { makeUniqueId } from '../utils/portalAuth';
@@ -43,6 +45,8 @@ interface EmployeesViewProps {
   ) => Promise<void>;
   onUpdateEmployee: (employee: EmployeeRecord) => Promise<void>;
   onDeleteEmployee: (employeeId: string) => Promise<void>;
+  onBatchImportEmployees: (list: EmployeeRecord[]) => Promise<void>;
+  authHeaders: Record<string, string>;
   onInspectCareer: (employeeId: string) => void;
 }
 
@@ -62,6 +66,8 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
   onCreateEmployee,
   onUpdateEmployee,
   onDeleteEmployee,
+  onBatchImportEmployees,
+  authHeaders,
   onInspectCareer,
 }) => {
   const [activeTab, setActiveTab] = useState<'directory' | 'review'>('directory');
@@ -70,6 +76,7 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
   const [rankFilter, setRankFilter] = useState<string>('all');
 
   const [showAddModal, setShowAddModal] = useState(false);
+  const [showExcelImportModal, setShowExcelImportModal] = useState(false);
   const [editingEmployee, setEditingEmployee] = useState<EmployeeRecord | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -79,6 +86,7 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
   // Add Form State
   const [newName, setNewName] = useState('');
   const [newNip, setNewNip] = useState('');
+  const [newCitizenId, setNewCitizenId] = useState('');
   const [newRankId, setNewRankId] = useState<RankId>('intern');
   const [newDeptId, setNewDeptId] = useState<DepartmentId | ''>('');
   const [newDutyHours, setNewDutyHours] = useState(0);
@@ -102,7 +110,8 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
       if (
         q &&
         !emp.fullName.toLowerCase().includes(q) &&
-        !emp.nip.toLowerCase().includes(q)
+        !emp.nip.toLowerCase().includes(q) &&
+        !(emp.citizenId || '').toLowerCase().includes(q)
       ) {
         return false;
       }
@@ -112,7 +121,10 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
 
   const handleGovIdExtracted = (ocr: GovIdOcrPayload) => {
     if (ocr.fullName) setNewName(ocr.fullName);
-    if (ocr.nip) setNewNip(ocr.nip);
+    if (ocr.nip) {
+      setNewCitizenId(ocr.nip.toUpperCase());
+      setNewNip((prev) => (prev.trim() ? prev : ocr.nip.toUpperCase()));
+    }
     if (ocr.rankTitle) setNewRankId(ocr.mappedRankId);
     if (ocr.departmentName) {
       const norm = ocr.departmentName.toLowerCase();
@@ -130,21 +142,24 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
     setFormError(null);
     const trimmedName = newName.trim();
     const trimmedNip = newNip.trim().toUpperCase();
+    const trimmedCitizenId = newCitizenId.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 32);
     if (trimmedName.length < 2 || trimmedName.length > 100) {
       setFormError('Nama lengkap harus terdiri dari 2 sampai 100 karakter.');
       return;
     }
-    if (trimmedNip.length < 3 || trimmedNip.length > 32 || !/^[A-Z0-9-]+$/.test(trimmedNip)) {
-      setFormError('NIP harus 3–32 karakter dan hanya menggunakan huruf kapital, angka, atau tanda hubung (-).');
+    if (trimmedNip.length < 2 || trimmedNip.length > 32 || !/^[A-Z0-9-]+$/.test(trimmedNip)) {
+      setFormError('NIP harus 2–32 karakter dan hanya menggunakan huruf kapital, angka, atau tanda hubung (-).');
       return;
     }
     setSaving(true);
     try {
       await onCreateEmployee({
         nip: trimmedNip,
+        citizenId: trimmedCitizenId,
         fullName: trimmedName,
         rankId: newRankId,
         departmentId: newDeptId || null,
+        employmentStatus: 'AKTIF',
         joinDate: new Date().toISOString().slice(0, 10),
         activeDaysInRank: Number(newActiveDays) || 0,
         weeklyDutyHours: Number(newDutyHours) || 0,
@@ -168,6 +183,7 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
       setShowAddModal(false);
       setNewName('');
       setNewNip('');
+      setNewCitizenId('');
       setNewDeptId('');
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Gagal menyimpan pegawai baru.');
@@ -224,9 +240,23 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
     e.preventDefault();
     if (!editingEmployee) return;
     setEditError(null);
+    const cleanedNip = editingEmployee.nip.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 32);
+    if (cleanedNip.length < 2) {
+      setEditError('NIP wajib minimal 2 karakter (huruf kapital, angka, atau tanda hubung).');
+      return;
+    }
+    const cleanedCitizenId = (editingEmployee.citizenId || '')
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9-]/g, '')
+      .slice(0, 32);
     setSaving(true);
     try {
-      await onUpdateEmployee(editingEmployee);
+      await onUpdateEmployee({
+        ...editingEmployee,
+        nip: cleanedNip,
+        citizenId: cleanedCitizenId,
+      });
       setEditingEmployee(null);
     } catch (err) {
       setEditError(err instanceof Error ? err.message : 'Gagal memperbarui data pegawai.');
@@ -284,7 +314,7 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Cari nama atau NIP..."
+              placeholder="Cari nama, NIP, atau Citizen ID..."
               className="w-full min-h-[44px] pl-9 pr-3 py-2 border border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#0D1117] font-mono text-xs text-[#111113] dark:text-[#F3F1EC]"
             />
           </div>
@@ -317,14 +347,25 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
           </select>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setShowAddModal(true)}
-          className="min-h-[44px] w-full md:w-auto inline-flex items-center justify-center gap-1.5 px-4 py-2.5 bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white font-display uppercase tracking-wider text-xs font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer shrink-0"
-        >
-          <Plus className="w-3.5 h-3.5" />
-          Tambah Pegawai Baru
-        </button>
+        <div className="flex flex-col sm:flex-row gap-2 w-full md:w-auto shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowExcelImportModal(true)}
+            className="min-h-[44px] w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 border-2 border-[#111113] dark:border-[#3B4659] bg-[#fff7ed] dark:bg-amber-950/40 text-[#d35400] dark:text-[#fb923c] font-display uppercase tracking-wider text-xs font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer shrink-0"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5" />
+            Import Excel / Link
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowAddModal(true)}
+            className="min-h-[44px] w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-4 py-2.5 bg-[#111113] dark:bg-[#ea6c1f] text-[#F8F7F4] dark:text-white font-display uppercase tracking-wider text-xs font-bold hover:bg-[#d35400] hover:text-white transition-colors cursor-pointer shrink-0"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Tambah Pegawai Baru
+          </button>
+        </div>
       </div>
 
       {/* Mobile Employee Cards */}
@@ -344,11 +385,20 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
-                    <div className="font-bold text-sm text-[#111113] dark:text-[#F3F1EC] truncate">
-                      {emp.fullName}
+                    <div className="font-bold text-sm text-[#111113] dark:text-[#F3F1EC] truncate flex items-center gap-1.5">
+                      <span className="truncate">{emp.fullName}</span>
+                      {emp.employmentStatus === 'NON AKTIF' && (
+                        <span className="px-1.5 py-0.5 bg-red-100 dark:bg-red-950/70 text-[#991b1b] dark:text-red-300 font-mono text-[9px] font-bold uppercase shrink-0">
+                          NON AKTIF
+                        </span>
+                      )}
                     </div>
-                    <div className="font-mono text-[11px] text-[#111113]/60 dark:text-[#F3F1EC]/65">
-                      {emp.nip} · {dept ? dept.shortName : 'Belum Ditentukan'}
+                    <div className="font-mono text-[11px] text-[#111113]/65 dark:text-[#F3F1EC]/65 flex flex-wrap gap-x-2">
+                      <span>NIP: {emp.nip}</span>
+                      <span>CID: {emp.citizenId || '—'}</span>
+                    </div>
+                    <div className="font-mono text-[10px] text-[#111113]/55 dark:text-[#F3F1EC]/55">
+                      {dept ? dept.shortName : 'Belum Ditentukan'}
                     </div>
                   </div>
                   <span className="font-mono font-bold px-2 py-1 border border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#1E2530] text-[#111113] dark:text-[#F3F1EC] shrink-0">
@@ -460,8 +510,18 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
                 return (
                   <tr key={emp.id} className="hover:bg-[#F8F7F4] dark:hover:bg-[#1E2530] transition-colors">
                     <td className="py-3 px-4">
-                      <div className="font-semibold text-[#111113] dark:text-[#F3F1EC]">{emp.fullName}</div>
-                      <div className="font-mono text-[#111113]/60 dark:text-[#F3F1EC]/65">{emp.nip}</div>
+                      <div className="font-semibold text-[#111113] dark:text-[#F3F1EC] flex items-center gap-1.5">
+                        <span>{emp.fullName}</span>
+                        {emp.employmentStatus === 'NON AKTIF' && (
+                          <span className="px-1.5 py-0.5 bg-red-100 dark:bg-red-950/70 text-[#991b1b] dark:text-red-300 font-mono text-[9px] font-bold uppercase">
+                            NON AKTIF
+                          </span>
+                        )}
+                      </div>
+                      <div className="font-mono text-[11px] text-[#111113]/65 dark:text-[#F3F1EC]/65 flex flex-wrap gap-x-2.5">
+                        <span>NIP: {emp.nip}</span>
+                        <span>CID: {emp.citizenId || '—'}</span>
+                      </div>
                     </td>
                     <td className="py-3 px-3">
                       <div className="font-semibold text-[#111113] dark:text-[#F3F1EC] flex items-center gap-1.5">
@@ -605,12 +665,23 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
               </div>
 
               <div>
-                <label className="v1-label block mb-1">Citizen ID / NIP</label>
+                <label className="v1-label block mb-1">NIP *</label>
                 <input
                   type="text"
                   required
                   value={newNip}
                   onChange={(e) => setNewNip(e.target.value.toUpperCase())}
+                  placeholder="Contoh: 111007 / J019"
+                  className="w-full min-h-[44px] p-2.5 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-sm text-[#111113] dark:text-[#F3F1EC]"
+                />
+              </div>
+
+              <div>
+                <label className="v1-label block mb-1">Citizen ID (Opsional)</label>
+                <input
+                  type="text"
+                  value={newCitizenId}
+                  onChange={(e) => setNewCitizenId(e.target.value.toUpperCase())}
                   placeholder="Contoh: ETVWV64O"
                   className="w-full min-h-[44px] p-2.5 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-sm text-[#111113] dark:text-[#F3F1EC]"
                 />
@@ -631,9 +702,9 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
                 </select>
               </div>
 
-              <div className="sm:col-span-2">
+              <div>
                 <label className="v1-label block mb-1">
-                  Divisi Aktif / Penempatan (Opsional — Bisa Kosong)
+                  Divisi Aktif (Opsional)
                 </label>
                 <select
                   value={newDeptId}
@@ -648,6 +719,8 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
                   ))}
                 </select>
               </div>
+
+
 
               <div>
                 <label className="v1-label block mb-1">Jam Duty / Minggu</label>
@@ -707,7 +780,9 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
                 <h3 className="text-lg font-bold text-[#111113] dark:text-[#F3F1EC]">
                   Evaluasi Kinerja &amp; Kode Etik — {editingEmployee.fullName}
                 </h3>
-                <p className="font-mono text-xs text-[#111113]/65 dark:text-[#F3F1EC]/65 mt-0.5">{editingEmployee.nip}</p>
+                <p className="font-mono text-xs text-[#111113]/65 dark:text-[#F3F1EC]/65 mt-0.5">
+                  NIP: {editingEmployee.nip} · Citizen ID: {editingEmployee.citizenId || '—'}
+                </p>
               </div>
               <button
                 type="button"
@@ -725,6 +800,55 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
             )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <div>
+                <label className="v1-label block mb-1">NIP *</label>
+                <input
+                  type="text"
+                  required
+                  value={editingEmployee.nip}
+                  onChange={(e) =>
+                    setEditingEmployee({
+                      ...editingEmployee,
+                      nip: e.target.value.toUpperCase(),
+                    })
+                  }
+                  className="w-full min-h-[44px] p-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-xs text-[#111113] dark:text-[#F3F1EC]"
+                />
+              </div>
+
+              <div>
+                <label className="v1-label block mb-1">Citizen ID (Opsional)</label>
+                <input
+                  type="text"
+                  value={editingEmployee.citizenId || ''}
+                  onChange={(e) =>
+                    setEditingEmployee({
+                      ...editingEmployee,
+                      citizenId: e.target.value.toUpperCase(),
+                    })
+                  }
+                  placeholder="Contoh: ETVWV64O"
+                  className="w-full min-h-[44px] p-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-xs text-[#111113] dark:text-[#F3F1EC]"
+                />
+              </div>
+
+              <div className="sm:col-span-2">
+                <label className="v1-label block mb-1">Status Kepegawaian</label>
+                <select
+                  value={editingEmployee.employmentStatus || 'AKTIF'}
+                  onChange={(e) =>
+                    setEditingEmployee({
+                      ...editingEmployee,
+                      employmentStatus: e.target.value as 'AKTIF' | 'NON AKTIF',
+                    })
+                  }
+                  className="w-full min-h-[44px] p-2 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-xs text-[#111113] dark:text-[#F3F1EC]"
+                >
+                  <option value="AKTIF">AKTIF</option>
+                  <option value="NON AKTIF">NON AKTIF</option>
+                </select>
+              </div>
+
               <div>
                 <label className="v1-label block mb-1">Jabatan Saat Ini</label>
                 <select
@@ -979,6 +1103,13 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
           </form>
         </div>
       )}
+      <EmployeeExcelImportModal
+        open={showExcelImportModal}
+        onClose={() => setShowExcelImportModal(false)}
+        employees={employees}
+        authHeaders={authHeaders}
+        onBatchImportEmployees={onBatchImportEmployees}
+      />
         </>
       )}
     </div>

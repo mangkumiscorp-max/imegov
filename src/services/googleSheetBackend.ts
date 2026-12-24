@@ -239,7 +239,8 @@ export async function fetchSheetSnapshot(
 
 async function callSheetAction<T extends object = Record<string, unknown>>(
   scriptUrl: string,
-  payload: Record<string, unknown>
+  payload: Record<string, unknown>,
+  timeoutMs = 30000
 ): Promise<T & { snapshot?: AppsScriptSnapshotPayload }> {
   let res: Response;
   try {
@@ -250,7 +251,7 @@ async function callSheetAction<T extends object = Record<string, unknown>>(
       },
       body: JSON.stringify(payload),
       redirect: 'follow',
-      signal: AbortSignal.timeout(25000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
     throw new DomainError(
@@ -1050,9 +1051,12 @@ export async function createEmployeeRecord(
 ): Promise<EmployeeRecord> {
   const scriptUrl = requireScriptUrl(headerScriptUrl);
   const cleanNip = emp.nip.trim().toUpperCase().slice(0, 32);
+  const cleanCitizenId = (emp.citizenId || '').trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 32);
   const cleanEmp: EmployeeRecord = {
     ...emp,
     nip: cleanNip,
+    citizenId: cleanCitizenId,
+    employmentStatus: emp.employmentStatus === 'NON AKTIF' ? 'NON AKTIF' : 'AKTIF',
     fullName: emp.fullName.trim().slice(0, 100),
   };
   await callSheetAction(scriptUrl, {
@@ -1069,9 +1073,12 @@ export async function updateEmployeeRecord(
 ): Promise<EmployeeRecord> {
   const scriptUrl = requireScriptUrl(headerScriptUrl);
   const cleanNip = emp.nip.trim().toUpperCase().slice(0, 32);
+  const cleanCitizenId = (emp.citizenId || '').trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 32);
   const cleanEmp: EmployeeRecord = {
     ...emp,
     nip: cleanNip,
+    citizenId: cleanCitizenId,
+    employmentStatus: emp.employmentStatus === 'NON AKTIF' ? 'NON AKTIF' : 'AKTIF',
     fullName: emp.fullName.trim().slice(0, 100),
   };
   await callSheetAction(scriptUrl, {
@@ -1102,13 +1109,19 @@ export async function batchImportEmployees(
     employeeToSheetRow({
       ...e,
       nip: e.nip.trim().toUpperCase().slice(0, 32),
+      citizenId: (e.citizenId || '').trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 32),
+      employmentStatus: e.employmentStatus === 'NON AKTIF' ? 'NON AKTIF' : 'AKTIF',
       fullName: e.fullName.trim().slice(0, 100),
     })
   );
-  const res = await callSheetAction<{ count?: number }>(scriptUrl, {
-    action: 'batchUpsertEmployees',
-    rows,
-  });
+  const res = await callSheetAction<{ count?: number }>(
+    scriptUrl,
+    {
+      action: 'batchUpsertEmployees',
+      rows,
+    },
+    45000
+  );
   return typeof res.count === 'number' ? res.count : rows.length;
 }
 

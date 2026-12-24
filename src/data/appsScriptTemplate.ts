@@ -357,33 +357,54 @@ function doPost(e) {
       var empRows = Array.isArray(payload.rows) ? payload.rows : [];
       var batchSheet = ss.getSheetByName(TAB_PEGAWAI);
       var existing = readSheetRows_(batchSheet);
-      var idToRow = {};
-      var nipToId = {};
+      var colWidth = HEADERS.Pegawai.length;
+      var dataRows = [];
+      var idToIdx = {};
+      var nipToIdx = {};
       for (var b = 1; b < existing.length; b++) {
-        var bId = String(existing[b][0] || '').trim();
-        var bNip = String(existing[b][1] || '').trim().toUpperCase();
-        if (bId) idToRow[bId] = b + 1;
-        if (bNip) nipToId[bNip] = bId;
+        var normExisting = [];
+        for (var ec = 0; ec < colWidth; ec++) {
+          normExisting.push(existing[b][ec] === undefined || existing[b][ec] === null ? '' : String(existing[b][ec]));
+        }
+        var dataIdx = dataRows.length;
+        dataRows.push(normExisting);
+        var bId = String(normExisting[0] || '').trim();
+        var bNip = String(normExisting[1] || '').trim().toUpperCase();
+        if (bId) idToIdx[bId] = dataIdx;
+        if (bNip) nipToIdx[bNip] = dataIdx;
       }
+      var writtenCount = 0;
       for (var k = 0; k < empRows.length; k++) {
         var row = empRows[k];
         if (!Array.isArray(row) || row.length < 18) continue;
-        var rowId = String(row[0] || '').trim();
-        var rowNip = String(row[1] || '').trim().toUpperCase();
-        var matchedIdx = idToRow[rowId];
-        if (!matchedIdx && nipToId[rowNip]) {
-          matchedIdx = idToRow[nipToId[rowNip]];
+        var normRow = [];
+        for (var rc = 0; rc < colWidth; rc++) {
+          normRow.push(row[rc] === undefined || row[rc] === null ? '' : String(row[rc]));
         }
-        if (matchedIdx) {
-          writeTextRow_(batchSheet, matchedIdx, row);
+        var rowId = String(normRow[0] || '').trim();
+        var rowNip = String(normRow[1] || '').trim().toUpperCase();
+        var targetIdx = idToIdx[rowId];
+        if (targetIdx === undefined && rowNip && nipToIdx[rowNip] !== undefined) {
+          targetIdx = nipToIdx[rowNip];
+        }
+        if (targetIdx !== undefined) {
+          dataRows[targetIdx] = normRow;
+          if (rowId) idToIdx[rowId] = targetIdx;
+          if (rowNip) nipToIdx[rowNip] = targetIdx;
         } else {
-          var appendedIdx = batchSheet.getLastRow() + 1;
-          writeTextRow_(batchSheet, appendedIdx, row);
-          idToRow[rowId] = appendedIdx;
-          nipToId[rowNip] = rowId;
+          var newIdx = dataRows.length;
+          dataRows.push(normRow);
+          if (rowId) idToIdx[rowId] = newIdx;
+          if (rowNip) nipToIdx[rowNip] = newIdx;
         }
+        writtenCount++;
       }
-      return jsonOut_({ ok: true, count: empRows.length, snapshot: buildSnapshot_(ss) });
+      if (dataRows.length > 0) {
+        var bulkRange = batchSheet.getRange(2, 1, dataRows.length, colWidth);
+        bulkRange.setNumberFormat('@');
+        bulkRange.setValues(dataRows);
+      }
+      return jsonOut_({ ok: true, count: writtenCount, snapshot: buildSnapshot_(ss) });
     }
 
     if (action === 'clockIn') {

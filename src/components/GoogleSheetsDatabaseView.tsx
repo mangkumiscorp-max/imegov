@@ -1343,7 +1343,7 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="border-b-2 border-[#111113] dark:border-[#3B4659] bg-[#F8F7F4] dark:bg-[#1E2530] font-mono text-[10px] font-bold uppercase tracking-[0.12em] text-[#111113]/75 dark:text-[#F3F1EC]/75">
-                  <th className="py-2.5 px-3">{PEGAWAI_HEADERS[1]}</th>
+                  <th className="py-2.5 px-3">{PEGAWAI_HEADERS[1]} / Citizen ID</th>
                   <th className="py-2.5 px-3">{PEGAWAI_HEADERS[2]}</th>
                   <th className="py-2.5 px-3">Jabatan</th>
                   <th className="py-2.5 px-3">Divisi</th>
@@ -1367,7 +1367,43 @@ export const GoogleSheetsDatabaseView: React.FC<GoogleSheetsDatabaseViewProps> =
                     const isEditing = editingRowId === emp.id && draftEmployee;
                     return (
                       <tr key={emp.id} className="hover:bg-[#F8F7F4]/70 dark:hover:bg-[#1E2530]/60">
-                        <td className="py-2 px-3 font-mono text-[#111113]/75 dark:text-[#F3F1EC]/75">{emp.nip}</td>
+                        <td className="py-2 px-3 font-mono text-[#111113]/75 dark:text-[#F3F1EC]/75">
+                          {isEditing ? (
+                            <div className="space-y-1 min-w-[115px]">
+                              <input
+                                type="text"
+                                value={draftEmployee.nip}
+                                onChange={(e) =>
+                                  setDraftEmployee({
+                                    ...draftEmployee,
+                                    nip: e.target.value.toUpperCase(),
+                                  })
+                                }
+                                placeholder="NIP"
+                                className="w-full min-h-[30px] px-1.5 py-0.5 border border-[#111113] dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-[11px] text-[#111113] dark:text-[#F3F1EC]"
+                              />
+                              <input
+                                type="text"
+                                value={draftEmployee.citizenId || ''}
+                                onChange={(e) =>
+                                  setDraftEmployee({
+                                    ...draftEmployee,
+                                    citizenId: e.target.value.toUpperCase(),
+                                  })
+                                }
+                                placeholder="Citizen ID"
+                                className="w-full min-h-[30px] px-1.5 py-0.5 border border-[#111113]/60 dark:border-[#3B4659] bg-white dark:bg-[#0D1117] font-mono text-[11px] text-[#111113] dark:text-[#F3F1EC]"
+                              />
+                            </div>
+                          ) : (
+                            <div className="space-y-0.5">
+                              <div className="font-bold text-[#111113] dark:text-[#F3F1EC]">{emp.nip}</div>
+                              <div className="text-[10px] text-[#111113]/60 dark:text-[#F3F1EC]/60">
+                                CID: {emp.citizenId || '—'}
+                              </div>
+                            </div>
+                          )}
+                        </td>
                         <td className="py-2 px-3">
                           {isEditing ? (
                             <input

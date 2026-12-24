@@ -96,9 +96,11 @@ export interface InfractionItem {
 export interface EmployeeRecord {
   id: string;
   nip: string;
+  citizenId?: string;
   fullName: string;
   rankId: RankId;
   departmentId: DepartmentId | null;
+  employmentStatus?: 'AKTIF' | 'NON AKTIF';
   joinDate: string;
   activeDaysInRank: number;
   weeklyDutyHours: number;

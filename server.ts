@@ -1881,7 +1881,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/hr/employees/import', requireAdmin, async (req: AuthRequest, res) => {
+  app.post('/api/hr/employees/import', requireHrOrAdmin, async (req: AuthRequest, res) => {
     try {
       const body = req.body as { employees?: EmployeeRecord[] };
       if (!Array.isArray(body?.employees)) {
@@ -1893,6 +1893,122 @@ async function startServer() {
       res.json({ ok: true, importedCount: count });
     } catch (error) {
       handleRouteError(res, error, 'Gagal mengimpor data pegawai ke Google Sheet.');
+    }
+  });
+
+  app.post('/api/hr/employees/fetch-sheet-url', requireHrOrAdmin, async (req: AuthRequest, res) => {
+    try {
+      const body = req.body as { url?: string };
+      const rawUrl = typeof body?.url === 'string' ? body.url.trim() : '';
+      if (!rawUrl) {
+        res.status(400).json({ error: 'Link Google Sheet / Excel wajib diisi.' });
+        return;
+      }
+
+      let parsed: URL;
+      try {
+        parsed = new URL(rawUrl);
+      } catch {
+        res.status(400).json({ error: 'Format URL tidak valid. Pastikan diawali https://...' });
+        return;
+      }
+
+      if (parsed.protocol !== 'https:') {
+        res.status(400).json({ error: 'Link harus menggunakan HTTPS.' });
+        return;
+      }
+
+      const host = parsed.hostname.toLowerCase();
+      // Only allow trusted spreadsheet hosts to prevent SSRF
+      let targetUrl = parsed.toString();
+      const gsMatch = parsed.pathname.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/);
+      if (host === 'docs.google.com' && gsMatch) {
+        const sheetId = gsMatch[1];
+        const gidFromQuery = parsed.searchParams.get('gid');
+        const gidFromHash = parsed.hash.match(/gid=(\d+)/)?.[1];
+        const gid = gidFromQuery || gidFromHash || '';
+        const exportUrl = new URL(`https://docs.google.com/spreadsheets/d/${sheetId}/export`);
+        exportUrl.searchParams.set('format', 'csv');
+        if (gid && /^\d+$/.test(gid)) {
+          exportUrl.searchParams.set('gid', gid);
+        }
+        targetUrl = exportUrl.toString();
+      } else if (host === 'docs.google.com' && parsed.pathname.includes('/spreadsheets/')) {
+        // Published CSV links (e.g. /d/e/.../pub?output=csv)
+        if (!parsed.searchParams.has('output')) {
+          parsed.searchParams.set('output', 'csv');
+          targetUrl = parsed.toString();
+        }
+      } else if (host === 'raw.githubusercontent.com' || host === 'drive.google.com') {
+        if (host === 'drive.google.com') {
+          const driveMatch = parsed.pathname.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
+          const idParam = parsed.searchParams.get('id');
+          const fileId = driveMatch?.[1] || idParam;
+          if (!fileId) {
+            res.status(400).json({ error: 'Format link Google Drive tidak dikenali.' });
+            return;
+          }
+          targetUrl = `https://drive.google.com/uc?export=download&id=${encodeURIComponent(fileId)}`;
+        }
+      } else {
+        res.status(400).json({
+          error:
+            'Gunakan link Google Sheets (docs.google.com/spreadsheets/...), Google Drive file Excel, atau raw GitHub CSV. Atau upload file Excel (.xlsx/.csv) langsung dari komputer.',
+        });
+        return;
+      }
+
+      const fetchRes = await fetch(targetUrl, {
+        method: 'GET',
+        redirect: 'follow',
+        signal: AbortSignal.timeout(15000),
+      });
+
+      if (!fetchRes.ok) {
+        res.status(400).json({
+          error: `Gagal mengunduh file dari link (HTTP ${fetchRes.status}). Pastikan akses Google Sheet disetel ke "Siapa saja yang memiliki link dapat melihat (Viewer)".`,
+        });
+        return;
+      }
+
+      const arrayBuf = await fetchRes.arrayBuffer();
+      if (arrayBuf.byteLength > 2 * 1024 * 1024) {
+        res.status(400).json({ error: 'Ukuran file terlalu besar (maksimal 2 MB).' });
+        return;
+      }
+
+      const contentType = (fetchRes.headers.get('content-type') || '').toLowerCase();
+      const headText = Buffer.from(arrayBuf.slice(0, 300)).toString('utf8').trim();
+      if (
+        contentType.includes('text/html') ||
+        headText.startsWith('<!DOCTYPE') ||
+        headText.startsWith('<html')
+      ) {
+        res.status(400).json({
+          error:
+            'Link mengembalikan halaman login Google. Pastikan akses berbagi Google Sheet diubah ke: "Siapa saja yang memiliki link (Anyone with the link) → Pengakses lihat-saja (Viewer)".',
+        });
+        return;
+      }
+
+      const base64 = Buffer.from(arrayBuf).toString('base64');
+      const isBinaryExcel =
+        contentType.includes('spreadsheetml') ||
+        contentType.includes('ms-excel') ||
+        arrayBuf.byteLength >= 2 &&
+          new Uint8Array(arrayBuf)[0] === 0x50 &&
+          new Uint8Array(arrayBuf)[1] === 0x4b;
+
+      res.json({
+        ok: true,
+        fileName: isBinaryExcel ? 'sheet_import.xlsx' : 'sheet_import.csv',
+        contentType,
+        isBinaryExcel,
+        base64,
+        resolvedUrl: targetUrl,
+      });
+    } catch (error) {
+      handleRouteError(res, error, 'Gagal mengambil file Excel/CSV dari link yang diberikan.');
     }
   });
 
